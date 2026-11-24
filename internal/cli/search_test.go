@@ -634,3 +634,126 @@ func TestSearchHelp(t *testing.T) {
 		t.Fatalf("search --help wrote to stderr: %q", errb.String())
 	}
 }
+
+// Cases pinned by review 0025 for the task 2 diff.
+
+func TestGlobalsAfterCommandWord(t *testing.T) {
+	isolate(t)
+
+	// DESIGN §3: the global flags belong to every command, in either
+	// position. The stub commands keep M1's semantics for them.
+	t.Run("read --help", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "read", "--help")
+		if code != 0 {
+			t.Fatalf("read --help: exit code %d, want 0", code)
+		}
+		if text := out.String(); !strings.Contains(text, "Commands") {
+			t.Fatalf("read --help did not print usage: %q", text)
+		}
+	})
+
+	t.Run("doctor --version", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "doctor", "--version")
+		if code != 0 {
+			t.Fatalf("doctor --version: exit code %d, want 0", code)
+		}
+		if text := out.String(); !strings.Contains(text, "blip dev") {
+			t.Fatalf("doctor --version did not print version: %q", text)
+		}
+	})
+
+	t.Run("read --bogus", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "read", "--bogus")
+		if code != 2 {
+			t.Fatalf("read --bogus: exit code %d, want 2", code)
+		}
+		errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "invalid_flag" {
+			t.Fatalf("read --bogus: error code %q, want invalid_flag", errCode)
+		}
+	})
+
+	t.Run("doctor honours a post-word --url", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "doctor", "--url", "http://x.example")
+		if code != 2 {
+			t.Fatalf("doctor --url http://x.example: exit code %d, want 2 (flag honoured, command still a stub)", code)
+		}
+	})
+
+	t.Run("doctor unconfigured", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "doctor")
+		if code != 4 {
+			t.Fatalf("doctor unconfigured: exit code %d, want 4", code)
+		}
+		errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "no_url" {
+			t.Fatalf("doctor unconfigured: error code %q, want no_url", errCode)
+		}
+	})
+}
+
+func TestHelpWinsOverURLValidation(t *testing.T) {
+	isolate(t)
+
+	// M1's order: --help/--version are checked before --url validation.
+	// A garbage --url must not hide the help, wherever either appears.
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "--url=garbage", "--help")
+	if code != 0 {
+		t.Fatalf("--url=garbage --help: exit code %d, want 0", code)
+	}
+	if text := out.String(); !strings.Contains(text, "Commands") {
+		t.Fatalf("--url=garbage --help did not print usage: %q", text)
+	}
+
+	var out2, errb2 bytes.Buffer
+	code = runCLI(t, &out2, &errb2, "--url=garbage", "search", "--help")
+	if code != 0 {
+		t.Fatalf("--url=garbage search --help: exit code %d, want 0", code)
+	}
+	if text := out2.String(); !strings.Contains(text, "--limit") {
+		t.Fatalf("--url=garbage search --help did not print search usage: %q", text)
+	}
+}
+
+func TestExternalBangNoLocation(t *testing.T) {
+	isolate(t)
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusFound)
+	})
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "search", "!!g", "x", "--url", s.URL)
+	if code != 2 {
+		t.Fatalf("302 without Location: exit code %d, want 2", code)
+	}
+	errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "external_bang" {
+		t.Fatalf("302 without Location: error code %q, want external_bang", errCode)
+	}
+	if !strings.Contains(message, "302") {
+		t.Fatalf("302 without Location: message %q does not name the status", message)
+	}
+}
+
+func TestSearchTimeRangeEmpty(t *testing.T) {
+	isolate(t)
+	s := testutil.Start(t)
+	canned(s)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "search", "nerdctl", "--url", s.URL, "--time-range", "")
+	if code != 2 {
+		t.Fatalf("--time-range '': exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("--time-range '': error code %q, want invalid_flag", errCode)
+	}
+}
