@@ -152,6 +152,11 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 
 		resp, err := f.client.Do(req)
 		if err != nil {
+			// The client parses Location before consulting CheckRedirect,
+			// so a malformed one surfaces here instead of below.
+			if isBadLocationError(err) {
+				return nil, badLocationRefusal(u)
+			}
 			if errors.Is(err, egress.ErrPrivate) {
 				return nil, &Error{Code: CodeBlockedTarget, Message: fmt.Sprintf("target %s is a private address", u.Redacted())}
 			}
@@ -163,14 +168,14 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 			next, perr := u.Parse(location)
 			resp.Body.Close()
 			if perr != nil {
-				return nil, &Error{Code: CodeRedirectBlocked, Target: location, Message: fmt.Sprintf("unusable redirect target %q: %v", location, perr)}
+				return nil, badLocationRefusal(u)
 			}
 			hops++
 			if hops > maxHops {
-				return nil, &Error{Code: CodeRedirectBlocked, Target: next.Redacted(), Message: fmt.Sprintf("refused hop %d: at most %d redirects are followed", hops, maxHops)}
+				return nil, &Error{Code: CodeRedirectBlocked, Target: targetName(next), Message: fmt.Sprintf("refused hop %d: at most %d redirects are followed", hops, maxHops)}
 			}
 			if reason := f.refuseHop(u, next); reason != "" {
-				return nil, &Error{Code: CodeRedirectBlocked, Target: next.Redacted(), Message: reason}
+				return nil, &Error{Code: CodeRedirectBlocked, Target: targetName(next), Message: reason}
 			}
 			referer = ""
 			if sameOrigin(u, next) {
@@ -209,15 +214,45 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 // call's site rule. It returns "" when the hop may be followed.
 func (f *Fetcher) refuseHop(cur, next *url.URL) string {
 	if next.Scheme != "http" && next.Scheme != "https" {
-		return fmt.Sprintf("redirect to non-http(s) target %s", next.Redacted())
+		return fmt.Sprintf("redirect to non-http(s) target %s", targetName(next))
 	}
 	if cur.Scheme == "https" && next.Scheme == "http" {
-		return fmt.Sprintf("refusing https→http downgrade to %s", next.Redacted())
+		return fmt.Sprintf("refusing https→http downgrade to %s", targetName(next))
 	}
 	if !f.rule.Allows(next.Hostname()) {
-		return fmt.Sprintf("hop to %s is outside the named sites", next.Redacted())
+		return fmt.Sprintf("hop to %s is outside the named sites", targetName(next))
 	}
 	return ""
+}
+
+// targetName renders a URL for an error without its userinfo: scheme, host,
+// port and path only. url.Redacted keeps the username, which can itself be a
+// bearer token, so the userinfo is dropped entirely rather than masked.
+func targetName(u *url.URL) string {
+	return u.Scheme + "://" + u.Host + u.EscapedPath()
+}
+
+// badLocationRefusal is the one refusal for a Location that does not parse:
+// redirect_blocked, no target (the raw header may carry credentials) and a
+// message that names only the referring URL.
+func badLocationRefusal(cur *url.URL) *Error {
+	return &Error{
+		Code:    CodeRedirectBlocked,
+		Message: fmt.Sprintf("refusing redirect from %s: the Location header is malformed", targetName(cur)),
+	}
+}
+
+// isBadLocationError reports whether err is net/http's refusal of a redirect
+// whose Location header does not parse. The client parses Location before it
+// consults CheckRedirect, so the response never reaches Fetch; the error is
+// the only signal, and its text (which carries the raw header) is matched,
+// never surfaced.
+func isBadLocationError(err error) bool {
+	var uerr *url.Error
+	if !errors.As(err, &uerr) || uerr.Err == nil {
+		return false
+	}
+	return strings.HasPrefix(uerr.Err.Error(), "failed to parse Location header ")
 }
 
 // isRedirect reports whether status is a redirect Fetch follows.
