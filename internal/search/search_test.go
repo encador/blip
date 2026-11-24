@@ -688,3 +688,75 @@ func TestWhitespaceAroundNullResultsIsUnreachable(t *testing.T) {
 		t.Fatalf("200 with whitespace-padded null results: error %v, want unreachable", err)
 	}
 }
+
+// Cases pinned by review 0022 for the fix-forward 0021 diff.
+
+func TestTrailingJunkAfterJSONIsUnreachable(t *testing.T) {
+	// The body is read once and unmarshalled strictly: one JSON value is
+	// the whole response, and bytes after it mean the instance did not
+	// answer a clean format=json response.
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"query":"x","results":[]}junk`)
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal("200 with trailing junk after the JSON value: no error, want unreachable")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+		t.Fatalf("trailing junk: error %v, want unreachable", err)
+	}
+}
+
+func TestEntityEncodedIntroducerStrips(t *testing.T) {
+	// Entities decode before the ANSI pass, so an entity-encoded ESC
+	// introduces a real CSI sequence.
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title: "t", URL: "https://example.com/x",
+		Content: "fl&#27;[31é après", Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if want := "fl"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (entity-encoded introducer strips as CSI)", env.Results[0].Content, want)
+	}
+}
+
+func TestTerminatedC1KeepsMultibyteText(t *testing.T) {
+	// The consume-to-end tail only applies to an unterminated sequence:
+	// a terminated one strips exactly itself and multibyte text after
+	// the final byte survives.
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title: "t", URL: "https://example.com/x",
+		Content: "fl\u009b31mé après", Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if want := "flé après"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (terminated C1 strips exactly itself)", env.Results[0].Content, want)
+	}
+}
+
+func TestShortBodyIsUnreachable(t *testing.T) {
+	// The transport lies about Content-Length and closes early: the
+	// body read fails, which is an unreachable instance, not a search.
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.Write([]byte(`{"query":"x","results":[`))
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal("short body: no error, want unreachable")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+		t.Fatalf("short body: error %v, want unreachable", err)
+	}
+}
