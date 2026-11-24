@@ -112,3 +112,7 @@ Blocked: -
 - ran: acceptance - go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 - fully green, all 13 cases and every earlier pin
 - commit: c5a0a54 task 3 (worker 0059's read.go + log); diff at /tmp/0059/diff.patch (192 lines)
 - changed: work/0060-review-t0059.review/job.md - review of task 3
+- dispatch: 0060 review-t0059 from a25642d - the tree was clean; on return the tree held only its log; findings: none; triage in D13
+- commit: 0b8f... review 0060 log; 55d9fdc the five pins - four green (malformed-in-multi fails the whole call as a bad argument; stdin-single keeps single-URL exits; multi-all-blocked exits 7 with blocked_target entries; --max-chars 0 is the default), one fails (positional URLs are not trimmed)
+- changed: work/0061-fix-review-0060.worker/job.md - fix-forward for the trim asymmetry
+- D13: 0059 worker + 0060 review - fix-forward 0061 for the single real finding (positional vs stdin trim asymmetry). The four decided behaviours are pinned green: a malformed URL in a multi-URL call is a bad argument failing the whole call before any fetch (DESIGN §4's never-fall-through family - the per-URL error entries are for fetch and extraction outcomes, not for caller argument mistakes); one URL from stdin keeps the single-URL exit shape (the count decides, not the source); multi-URL all-blocked exits 7 with blocked_target entries (the multi-URL exit rule trumps the per-code mapping); --max-chars 0 is the default run. Evidence: 55d9fdc (1 failing), 0060 log.
