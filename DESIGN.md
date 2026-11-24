@@ -72,7 +72,15 @@ when it is. Exceptions, always:
 - `--help`/`--version` are always text.
 
 stdout carries only the payload. stderr carries hints, warnings and errors —
-single-line JSON in JSON mode. Nothing ever prompts.
+in JSON mode as a single-line object of the shape
+`{"error":{"code":"…","message":"…"}}`, in human mode as plain text;
+the mode is decided by stdout. Error codes in v1: `unknown_command`,
+`invalid_flag` (unknown or malformed flag or value, including a bad `--url`
+value), and `no_url` (nothing configured, exit 4). `--version` prints
+three text lines — `blip <version>`, `commit <commit>`, `date <date>`,
+ldflags-injected with `dev` defaults — and is always text.
+
+Nothing ever prompts.
 
 Only `instance up` and `instance down` mutate anything (the container and
 `instance.json`). `search` and `read` are pure request/response: no cache, no
@@ -91,9 +99,19 @@ history, nothing to purge.
 ## 4. Configuration precedence
 
 1. `--url` flag
-2. `BLIP_SEARXNG_URL` env (alias `SEARXNG_URL`)
+2. `BLIP_SEARXNG_URL` env (alias `SEARXNG_URL`; when both are set,
+   `BLIP_SEARXNG_URL` wins)
 3. `instance.json` from a previous `blip instance up`
-4. exit `4`, with a hint naming both fixes (set the env or run `instance up`)
+4. exit `4`, with a hint naming both fixes (set `BLIP_SEARXNG_URL`, or run
+   `blip instance up`)
+
+A `--url` that was passed — even empty — must parse as an http(s) URL with
+a non-empty host; anything else (empty, hostless, port-only, scheme-less)
+is exit 2 `invalid_flag`. A bad passed `--url` never falls through to env
+or state: a silent destination change is the one behaviour blip must not
+have. An unreadable or malformed `instance.json` is ignored for resolution
+(the exit-4 hint stands); surfacing state inconsistencies is `doctor`'s
+job (§8).
 
 ## 5. Exit codes
 
