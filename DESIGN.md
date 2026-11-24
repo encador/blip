@@ -212,8 +212,7 @@ blip read <url…>                # 1..N URLs, or - (one URL per line)
 exclusive.** Any two in one call is exit `2`. `--max-chars` composes with any
 of them. An agent that wants two views makes two calls.
 
-JSON form — one object per URL, a bare object for a single URL, an array for
-several:
+JSON form — an array always, one object per URL, whatever the count:
 
 ```json
 {"url": "…", "final_url": "…", "title": "…", "published": null, "modified": null,
@@ -246,7 +245,6 @@ several:
 - **Structural truncation marker**: `… 7 sections omitted (14,300 chars)` —
   a marker, never a split word.
 - **Links** are filtered to the main content region.
-- In human mode each page is preceded by `=== <url> ===`.
 
 **Redirects stay within the named site.** A hop is followed when its hostname
 shares the registrable domain (eTLD+1) of a URL the caller named in that
@@ -273,7 +271,7 @@ instead of guessing):
 | code | meaning | exit |
 |---|---|---|
 | `http_error` | non-2xx final status | 5 |
-| `paywall` | paywalled content detected | 5 |
+| `paywall` | reserved — never emitted in v1 (DECISIONS 2026-11-24); a paywalled page surfaces as whatever a plain fetch yields | — |
 | `too_large` | body over the internal 5 MiB cap | 5 |
 | `redirect_blocked` | hop outside the named site's registrable domain | 5 |
 | `needs_js` | extracted body below threshold while the page carries scripts | 3 |

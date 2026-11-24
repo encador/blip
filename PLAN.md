@@ -61,9 +61,10 @@ target; followed hops in `final_url`; private/link-local target refused
 threshold; extraction emits markdown with outline/sections/links in the
 model; structural truncation (whole sections dropped, `… N sections omitted
 (N chars)` marker, leading sections + outline on an oversize default);
-multi-URL array with per-URL `{url, error:{code,message}}` entries, exit 0
-if ≥1 produced content, 7 if none; single-URL keeps 3/4/5; `-` from stdin,
-empty stdin → 2; human mode `=== <url> ===` separators; UA sent.
+array always (one object per URL, single URL included) with per-URL
+`{url, error:{code,message}}` entries, exit 0 if ≥1 produced content, 7 if
+none; single-URL failure keeps 3/4/5 on stderr; `-` from stdin,
+empty stdin → 2; UA sent.
 
 Acceptance: `go test ./...` against `httptest` servers; no request dials
 outside the call's rule (egress assertion).
