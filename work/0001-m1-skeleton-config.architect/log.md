@@ -5,8 +5,8 @@ status: working
 Base: 302c29b
 Dispatch: -
 Milestones: M1 active; M2–M6 remaining
-Done: task 1 (0002 cli-skeleton, commit b4f4107; review 0003 triaged, cases pinned at 4940c92)
-Remaining: tasks 2–3 (config precedence, egress)
+Done: task 1 (0002, commit b4f4107; review 0003 triaged, cases at 4940c92); task 2 (0004 + fix-forwards 0006/0008, commits 8d0a5c6/b59f898/64c09e4; reviews 0005/0007/0009 triaged, cases at 76e2329/e489bdf/2795d94 and the 0009 pins)
+Remaining: task 3 (egress)
 Tree: clean
 Blocked: -
 ## Work
@@ -28,6 +28,9 @@ Blocked: -
 - dispatch: 0007 review-t0006 from <next> - patch at /tmp/0006/diff.patch (39 lines)
 - dispatch: 0007 review-t0006 from 3204a53 - patch at /tmp/0006/diff.patch (39 lines); tree clean on return; finding 1 (port-only http://:8080 passes validation) confirmed by probe and pinned; finding 2 (deleted hasHTTPScheme may have callers) refuted - build clean, no references; four more cases pinned, three green on pin
 - commit: e489bdf pinned cases; TestPortOnlyURLFlagIsInvalidFlag fails against b59f898 -> fix-forward 0008. Spec gap was the architect's: 0006 said 'host non-empty' without naming Hostname()
+- dispatch: 0008 fix-port-only-url from bf12cc5 - the tree was clean; checks clean on return; acceptance (build/vet/test -count=1/gofmt + probe) -> green; commit 64c09e4
+- dispatch: 0009 review-t0008 from f6b4e3c - patch at /tmp/0008/diff.patch (13 lines); no findings; all five uncovered probed correct; two new reject forms pinned green, env-set variant discarded (composition of two pinned cases), accept-side cases deferred to M2 (their only M1 observable is the transitional not_implemented; M2 gives them a durable form)
+- commit: d27d9fe 0009 pins + task 2 accepted
 ## Decisions
 - D1: three tasks — cli skeleton & build info, config precedence, egress client. Why: one decision boundary each (CLI surface, precedence semantics, network rule), and egress is independent of config so its cases cannot fail for config's reasons. Alternative: single task rejected — two unrelated failure classes in one dispatch.
 - D2: 0002 worker + 0003 review — accepted. Evidence: b4f4107, all six frozen cases green on the architect's run. Finding 1 (`blip -h` exits 2 invalid_flag instead of help) confirmed by probe but discarded: neither DESIGN §3 nor the task names `-h`; the contract is `--help`. If an alias is wanted it is a contract change (DESIGN edit + DECISIONS entry) in a later job. Uncovered: 4 in-scope cases pinned as tests (help-before-version precedence, --url value error shape, --bogus error shape, global flag before command + bare `instance`), all green on probe and on the frozen run; the -h case discarded for the same reason as the finding.

@@ -208,3 +208,29 @@ func TestMalformedBracketHostURLFlagIsInvalidFlag(t *testing.T) {
 		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
 	}
 }
+
+// Cases pinned by review 0009 for the port-only fix.
+
+func TestEmptyBracketedHostURLFlagIsInvalidFlag(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "--url=http://[]:8080", "search", "x")
+	if code != 2 {
+		t.Fatalf("--url=http://[]:8080: exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
+	}
+}
+
+func TestUserinfoOnlyURLFlagIsInvalidFlag(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "--url=http://user@:8080", "search", "x")
+	if code != 2 {
+		t.Fatalf("--url=http://user@:8080: exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
+	}
+}
