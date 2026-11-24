@@ -896,3 +896,97 @@ func TestStubCommandURLPrecedence(t *testing.T) {
 		}
 	})
 }
+
+// Cases pinned by review 0029 for the fix-forward 0028 diff.
+
+func TestInstanceSubcommandWithGlobalsBeforeWord(t *testing.T) {
+	isolate(t)
+
+	// A global flag may sit between "instance" and its subcommand word:
+	// M1's interspersed parse reached the up/down dispatch that way, and
+	// "instance up" is a known command whatever precedes the word.
+	t.Run("valid url before up", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "--url", "http://ok.example", "up")
+		if code != 2 {
+			t.Fatalf("instance --url ok up: exit code %d, want 2 (the stub, not an unknown command)", code)
+		}
+		errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode == "unknown_command" {
+			t.Fatalf(`instance --url ok up: "instance up" is a known command, not unknown: %q`, message)
+		}
+		if !strings.Contains(message, "instance up") {
+			t.Fatalf("instance --url ok up: message %q does not name instance up", message)
+		}
+	})
+
+	t.Run("bad url before up", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "--url=garbage", "up")
+		if code != 2 {
+			t.Fatalf("instance --url=garbage up: exit code %d, want 2", code)
+		}
+		errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "invalid_flag" {
+			t.Fatalf("instance --url=garbage up: error code %q, want invalid_flag", errCode)
+		}
+	})
+
+	t.Run("help before up", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "--help", "up")
+		if code != 0 {
+			t.Fatalf("instance --help up: exit code %d, want 0", code)
+		}
+		if text := out.String(); !strings.Contains(text, "Commands") {
+			t.Fatalf("instance --help up did not print usage: %q", text)
+		}
+	})
+
+	t.Run("last-wins then unknown word", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "--url=garbage", "frobnicate", "--url", "http://ok.example")
+		if code != 2 {
+			t.Fatalf("--url=garbage frobnicate --url ok: exit code %d, want 2", code)
+		}
+		errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "unknown_command" || !strings.Contains(message, "frobnicate") {
+			t.Fatalf("--url=garbage frobnicate --url ok: error %q (%q), want unknown_command naming frobnicate", errCode, message)
+		}
+	})
+
+	t.Run("version after unknown word with bad url", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "frobnicate", "--url=garbage", "--version")
+		if code != 0 {
+			t.Fatalf("frobnicate --url=garbage --version: exit code %d, want 0", code)
+		}
+		if text := out.String(); !strings.Contains(text, "blip dev") {
+			t.Fatalf("frobnicate --url=garbage --version did not print version: %q", text)
+		}
+	})
+
+	t.Run("dangling url after unknown word", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "--url=http://ok.example", "frobnicate", "--url")
+		if code != 2 {
+			t.Fatalf("dangling --url after unknown word: exit code %d, want 2", code)
+		}
+		errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "invalid_flag" {
+			t.Fatalf("dangling --url after unknown word: error code %q, want invalid_flag", errCode)
+		}
+	})
+
+	t.Run("bare instance unconfigured", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance")
+		if code != 2 {
+			t.Fatalf("bare instance: exit code %d, want 2", code)
+		}
+		errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "unknown_command" || !strings.Contains(message, "instance") {
+			t.Fatalf("bare instance: error %q (%q), want unknown_command naming instance", errCode, message)
+		}
+	})
+}
