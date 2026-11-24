@@ -20,7 +20,8 @@ Blocked: -
 - commit: b4f4107 task 1 implementation
 - dispatch: 0003 review-t0002 from e4d2672 - patch at /tmp/0002/diff.patch (220 lines); tree held only its log (plus my own pre-dispatch log edit - my bookkeeping, not a review write); findings triaged below
 - commit: da1ded8 task 2 tests frozen
-- dispatch: 0004 config-precedence from <next> - the tree was clean
+- dispatch: 0004 config-precedence from b2a358f - the tree was clean; tree/history checks clean on return; acceptance (build/vet/test/gofmt + smoke) -> green; commit 8d0a5c6. Worker interpretation accepted: --url scheme validation is global (bad flag value = bad argument on every command); recorded here, not re-dispatched
+- dispatch: 0005 review-t0004 from <next> - patch at /tmp/0004/diff.patch (234 lines)
 ## Decisions
 - D1: three tasks — cli skeleton & build info, config precedence, egress client. Why: one decision boundary each (CLI surface, precedence semantics, network rule), and egress is independent of config so its cases cannot fail for config's reasons. Alternative: single task rejected — two unrelated failure classes in one dispatch.
 - D2: 0002 worker + 0003 review — accepted. Evidence: b4f4107, all six frozen cases green on the architect's run. Finding 1 (`blip -h` exits 2 invalid_flag instead of help) confirmed by probe but discarded: neither DESIGN §3 nor the task names `-h`; the contract is `--help`. If an alias is wanted it is a contract change (DESIGN edit + DECISIONS entry) in a later job. Uncovered: 4 in-scope cases pinned as tests (help-before-version precedence, --url value error shape, --bogus error shape, global flag before command + bare `instance`), all green on probe and on the frozen run; the -h case discarded for the same reason as the finding.
