@@ -1,0 +1,19 @@
+---
+status: working
+---
+## State
+Base: 2431b671a2ac468494cc5a9cebad2defca319f48
+Dispatch: -
+Milestones: M1 done, M2 done, contract change done; M3 active, M4–M6 remaining
+Done: -
+Remaining: phase 0 contract edits; tasks 1–3 (fetch/redirect/egress, extraction/truncation, CLI multi-URL); closing
+Tree: clean
+Blocked: -
+## Work
+- read: DESIGN.md §3/§5/§7/§11/§12, PLAN.md rows, DECISIONS.md, internal/cli/cli.go, internal/cli/search.go, internal/search/search.go, internal/egress/egress.go, internal/cli/search_test.go, internal/testutil/testutil.go - grounded the M3 draft in code, not just the plan documents
+- read: internal/cli test greps - confirmed `read` is the notImplemented stub and no frozen test pins its payload shape, so the array-always contract change breaks nothing current
+- changed: work/0038-read-core.architect/job.md - the job this log runs (drafted with the user; paywall heuristic removed per their decision 2026-11-24, code reserved)
+## Decisions
+- D1: read's stdout payload is an array always, one object per URL, whatever the count; single-URL failure is the stderr error object with empty stdout. User decision 2026-11-24 - same family as 0032's JSON-always: one shape per command, no consumer-side branching. Alternative discarded: bare object for single (human-eyeball convenience, and that reader was established not to exist in 0032).
+- D2: `paywall` is reserved, never emitted in v1; paywalled pages surface as whatever a plain fetch yields. User decision 2026-11-24, overriding my draft's prose-marker heuristic - their counterargument was better: markers false-positive on CTA-only pages and miss teaser-bearing paywalls; the isAccessibleForFree declaration alternative covers too few pages to be worth code. Phase 0 edits DESIGN to mark the reservation.
+- D3: DESIGN was silent on these; fixed in the job so no worker invents them: read timeouts dial 5 s / 30 s per-URL chain; 6th redirect hop is redirect_blocked with the hop count in the message; needs_js = body < 500 chars with a script src present, else empty; tokenizer pre-scan bails at 50,000 start tags → too_large; `sections`/`links` payload keys always emitted, empty until M4 populates them; read's egress rule is exact IP-literal hosts plus eTLD+1 of named name-hosts, private-address guard post-resolution in the dialer.
