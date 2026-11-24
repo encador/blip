@@ -17,15 +17,21 @@ import (
 type Rule struct{ Hosts []string }
 
 // normaliseHost puts a host into its ASCII (punycode) form, lowercased, so
-// that unicode and punycode spellings of the same name compare equal. Hosts
-// IDNA cannot map (e.g. names with an underscore) are compared as written,
-// case-insensitively, rather than being refused outright.
+// that unicode and punycode spellings of the same name compare equal. The
+// mapping is per label: a label IDNA cannot map (e.g. a name with an
+// underscore) is lowercased on its own, so it does not keep the remaining
+// labels from being mapped.
 func normaliseHost(host string) string {
 	host = strings.TrimSuffix(host, ".")
-	if ascii, err := idna.Lookup.ToASCII(host); err == nil {
-		host = ascii
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		if ascii, err := idna.Lookup.ToASCII(label); err == nil {
+			labels[i] = ascii
+		} else {
+			labels[i] = strings.ToLower(label)
+		}
 	}
-	return strings.ToLower(host)
+	return strings.Join(labels, ".")
 }
 
 // Allows reports whether host is inside the rule. Both sides are
