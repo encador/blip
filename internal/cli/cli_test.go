@@ -139,3 +139,71 @@ func TestJSONModeForRegularFile(t *testing.T) {
 		t.Fatalf("error code %q, want %q", errCode, "unknown_command")
 	}
 }
+
+// Cases pinned by review 0003 for the task 1 diff.
+
+func TestHelpWinsOverVersion(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "--help", "--version")
+	if code != 0 {
+		t.Fatalf("--help --version: exit code %d, want 0", code)
+	}
+	text := out.String()
+	if !strings.Contains(text, "search") {
+		t.Fatalf("--help --version did not print usage: %q", text)
+	}
+	if strings.Contains(text, "commit dev") {
+		t.Fatalf("--version output won over --help: %q", text)
+	}
+	if errb.Len() != 0 {
+		t.Fatalf("--help --version wrote to stderr: %q", errb.String())
+	}
+}
+
+func TestFlagWithoutValueExits2(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "--url")
+	if code != 2 {
+		t.Fatalf("--url without value: exit code %d, want 2", code)
+	}
+	line := strings.TrimSpace(errb.String())
+	if strings.Count(line, "\n") != 0 {
+		t.Fatalf("JSON-mode stderr must be single-line: %q", errb.String())
+	}
+	errCode, _ := decodeErr(t, line)
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
+	}
+}
+
+func TestUnknownFlagErrorShape(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "--bogus")
+	if code != 2 {
+		t.Fatalf("unknown flag: exit code %d, want 2", code)
+	}
+	line := strings.TrimSpace(errb.String())
+	if strings.Count(line, "\n") != 0 {
+		t.Fatalf("JSON-mode stderr must be single-line: %q", errb.String())
+	}
+	errCode, _ := decodeErr(t, line)
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
+	}
+}
+
+func TestGlobalFlagBeforeCommandAndBareInstance(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "--url=http://x", "instance")
+	if code != 2 {
+		t.Fatalf("bare instance: exit code %d, want 2", code)
+	}
+	line := strings.TrimSpace(errb.String())
+	errCode, message := decodeErr(t, line)
+	if errCode != "unknown_command" {
+		t.Fatalf("error code %q, want %q", errCode, "unknown_command")
+	}
+	if !strings.Contains(message, "instance") {
+		t.Fatalf("error message %q does not name the command", message)
+	}
+}
