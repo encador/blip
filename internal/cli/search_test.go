@@ -60,8 +60,10 @@ func TestSearchPipedJSON(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("search: exit code %d, want 0", code)
 	}
-	if want := "blip: unknown bang \"!gihub\" searched as text\n"; errb.String() != want {
-		t.Fatalf("search stderr:\n got: %q\nwant: %q (the bang warning, nothing else)", errb.String(), want)
+	wantStderr := "blip: unknown bang \"!gihub\" searched as text\n" +
+		"blip: unresponsive engine brave: Suspended: too many requests\n"
+	if errb.String() != wantStderr {
+		t.Fatalf("search stderr:\n got: %q\nwant: %q (both warnings; the mode no longer suppresses either)", errb.String(), wantStderr)
 	}
 	blob := out.String()
 	if strings.Count(blob, "\n") != 1 || !strings.HasSuffix(blob, "\n") {
@@ -112,9 +114,11 @@ func TestSearchURLsMode(t *testing.T) {
 		if out.String() != want {
 			t.Fatalf("--urls piped: stdout %q, want %q", out.String(), want)
 		}
-		// Warnings are independent of the output mode of stdout: the
-		// canned fixture's unknown bang still warns on stderr.
-		if w := "blip: unknown bang \"!gihub\" searched as text\n"; errb.String() != w {
+		// Warnings are independent of the payload mode: the fixture's
+		// unknown bang and unresponsive engine both warn on stderr.
+		w := "blip: unknown bang \"!gihub\" searched as text\n" +
+			"blip: unresponsive engine brave: Suspended: too many requests\n"
+		if errb.String() != w {
 			t.Fatalf("--urls piped stderr:\n got: %q\nwant: %q", errb.String(), w)
 		}
 	})
@@ -173,8 +177,10 @@ func TestSearchUnknownBangsWarnOnStderr(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("unknown bangs: exit code %d, want 0 (a warning, not an error)", code)
 	}
-	if want := "blip: unknown bang \"!gihub\" searched as text\n"; errb.String() != want {
-		t.Fatalf("JSON-mode stderr:\n got: %q\nwant: %q", errb.String(), want)
+	want := "blip: unknown bang \"!gihub\" searched as text\n" +
+		"blip: unresponsive engine brave: Suspended: too many requests\n"
+	if errb.String() != want {
+		t.Fatalf("stderr:\n got: %q\nwant: %q (both warnings always)", errb.String(), want)
 	}
 	var env map[string]any
 	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
