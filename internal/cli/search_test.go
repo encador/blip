@@ -990,3 +990,80 @@ func TestInstanceSubcommandWithGlobalsBeforeWord(t *testing.T) {
 		}
 	})
 }
+
+// Green locks pinned by review 0031 (all pass against 0030's
+// implementation; they freeze the instance branch's uncovered corners).
+
+func TestInstanceBranchLocks(t *testing.T) {
+	isolate(t)
+
+	t.Run("valid pre-word url, bad post-word url", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "--url=http://ok.example", "instance", "--url=garbage", "up")
+		if code != 2 {
+			t.Fatalf("exit code %d, want 2", code)
+		}
+		errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "invalid_flag" {
+			t.Fatalf("error code %q, want invalid_flag (the last --url is the one in effect)", errCode)
+		}
+	})
+
+	t.Run("empty post-word url", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "up", "--url", "")
+		if code != 2 {
+			t.Fatalf("exit code %d, want 2", code)
+		}
+		errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "invalid_flag" {
+			t.Fatalf("error code %q, want invalid_flag (a passed empty --url is a bad value)", errCode)
+		}
+	})
+
+	t.Run("help wins over unknown instance word", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "xyz", "--help")
+		if code != 0 {
+			t.Fatalf("exit code %d, want 0", code)
+		}
+		if text := out.String(); !strings.Contains(text, "Commands") {
+			t.Fatalf("did not print usage: %q", text)
+		}
+	})
+
+	t.Run("down with unknown flag", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "down", "--bogus")
+		if code != 2 {
+			t.Fatalf("exit code %d, want 2", code)
+		}
+		errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "invalid_flag" {
+			t.Fatalf("error code %q, want invalid_flag", errCode)
+		}
+	})
+
+	t.Run("version before down", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "--version", "down")
+		if code != 0 {
+			t.Fatalf("exit code %d, want 0", code)
+		}
+		if text := out.String(); !strings.Contains(text, "blip dev") {
+			t.Fatalf("did not print version: %q", text)
+		}
+	})
+
+	t.Run("bad pre-word url beats unknown command", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "--url=garbage", "instance")
+		if code != 2 {
+			t.Fatalf("exit code %d, want 2", code)
+		}
+		errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "invalid_flag" {
+			t.Fatalf("error code %q, want invalid_flag", errCode)
+		}
+	})
+}
