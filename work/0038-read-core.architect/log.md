@@ -120,3 +120,5 @@ Blocked: -
 - ran: acceptance - go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 - fully green, the trim case included
 - commit: 9787bdd task 3 fix-forward (worker 0061's read.go + log); diff at /tmp/0061/diff.patch (20 lines)
 - changed: work/0062-review-t0061.review/job.md - review of the fix
+- dispatch: 0062 review-t0061 from be893ec - the tree was clean; on return the tree held only its log; both findings resolve to pins (NewFetcher, outside the reviewer's files, rejects the empty string and the bare dash - verified by running the proposed cases)
+- D14: 0061 worker + 0062 review - task 3 ACCEPTED. Five edge pins all green against 0061, no defects found: the trim rule's behaviour was already correct end to end; the reviewer's uncertainty was about a body outside its patch, and running the cases settled it. Evidence: the five pins (all green on my own run), 0062 log.
