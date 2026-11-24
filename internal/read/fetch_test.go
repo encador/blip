@@ -474,3 +474,140 @@ func portOf(t *testing.T, raw string) string {
 	}
 	return u.Port()
 }
+
+// Cases pinned by review 0043 (fix-forward triage).
+
+func TestFetchRedactsUserInfoEntirely(t *testing.T) {
+	// Redacted() keeps the username: a bearer token in userinfo is a
+	// credential and must not survive either.
+	first := &probe{}
+	srv1 := httptest.NewServer(first)
+	defer srv1.Close()
+	first.next = "http://token@127.0.0.9/x"
+
+	f := mustFetcher(t, srv1.URL+"/start")
+	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeRedirectBlocked {
+		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	}
+	if strings.Contains(rerr.Target, "token@") {
+		t.Fatalf("Target must not carry userinfo, got %q", rerr.Target)
+	}
+	if strings.Contains(rerr.Message, "token@") {
+		t.Fatalf("Message must not carry userinfo, got %q", rerr.Message)
+	}
+	if !strings.Contains(rerr.Target, "127.0.0.9") {
+		t.Fatalf("Target must still name the refused host, got %q", rerr.Target)
+	}
+}
+
+func TestFetchUnparseableLocationHidesRawTarget(t *testing.T) {
+	// A Location that cannot be parsed is refused without echoing the
+	// raw string: it may carry credentials.
+	first := &probe{}
+	srv1 := httptest.NewServer(first)
+	defer srv1.Close()
+	first.next = "http://user:pw@127.0.0.9:notaport/x"
+
+	f := mustFetcher(t, srv1.URL+"/start")
+	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeRedirectBlocked {
+		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	}
+	if strings.Contains(rerr.Target, "pw") || strings.Contains(rerr.Message, "pw") {
+		t.Fatalf("an unparseable Location must not be echoed raw - Target %q Message %q", rerr.Target, rerr.Message)
+	}
+}
+
+func TestFetchHopLimitRedactsCredentialedTarget(t *testing.T) {
+	mux := http.NewServeMux()
+	for i := 0; i <= 5; i++ {
+		i := i
+		mux.HandleFunc(fmt.Sprintf("/c%d", i), func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, fmt.Sprintf("/c%d", i+1), http.StatusFound)
+		})
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	// The sixth hop is in-site but over the limit, and credentialed.
+	mux.HandleFunc("/c6", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://user:pw@127.0.0.1/x", http.StatusFound)
+	})
+
+	f := mustFetcher(t, srv.URL+"/c0")
+	_, ferr := f.Fetch(context.Background(), srv.URL+"/c0")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeRedirectBlocked {
+		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	}
+	if !strings.Contains(rerr.Message, "6") {
+		t.Fatalf("the refusal must name the hop count: %q", rerr.Message)
+	}
+	if strings.Contains(rerr.Target, "user:pw") {
+		t.Fatalf("Target must not carry credentials, got %q", rerr.Target)
+	}
+}
+
+func TestFetchRefusesUnspecifiedRedirectTarget(t *testing.T) {
+	// A hop to 0.0.0.0 is outside the named site (127.0.0.1): the policy
+	// refuses it, and a wrongly-followed dial would hit the loopback
+	// server, so hits must stay zero.
+	victim := &probe{}
+	srv := httptest.NewServer(victim)
+	defer srv.Close()
+
+	first := &probe{}
+	srv1 := httptest.NewServer(first)
+	defer srv1.Close()
+	first.next = strings.Replace(srv.URL, "127.0.0.1", "0.0.0.0", 1) + "/x"
+
+	f := mustFetcher(t, srv1.URL+"/start")
+	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeRedirectBlocked {
+		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	}
+	if !strings.Contains(rerr.Target, "0.0.0.0") {
+		t.Fatalf("the refusal must name the unspecified target, got %q", rerr.Target)
+	}
+	if atomic.LoadInt64(&victim.hits) != 0 {
+		t.Fatal("the refused hop must not be dialled")
+	}
+}
+
+func TestFetchHTTPErrorWithTruncatedBody(t *testing.T) {
+	// A 404 whose announced body never arrives: the status has already
+	// decided, and no body is buffered, so the answer is http_error.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				c.Read(buf)
+				c.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 100\r\n\r\n"))
+			}(conn)
+		}
+	}()
+	defer ln.Close()
+	dead := fmt.Sprintf("http://127.0.0.1:%d/x", ln.Addr().(*net.TCPAddr).Port)
+
+	f := mustFetcher(t, dead)
+	_, ferr := f.Fetch(context.Background(), dead)
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeHTTPError {
+		t.Fatalf("code %q, want http_error: the status decides before any body is read", rerr.Code)
+	}
+	if rerr.Status != http.StatusNotFound {
+		t.Fatalf("status %d, want 404", rerr.Status)
+	}
+}

@@ -384,3 +384,30 @@ func TestSiteClientRefusesUnspecifiedWithoutAllow(t *testing.T) {
 		t.Fatal("the guard must refuse before the connection is made")
 	}
 }
+
+func TestSiteClientRefusesUnspecifiedIPv6(t *testing.T) {
+	// :: is the IPv6 unspecified address: the same guard rule.
+	rec := &recorder{}
+	srv := httptest.NewServer(rec)
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := egress.NewSiteWithTimeout(time.Second, 5*time.Second, false, "::")
+	req, err := egress.NewRequest(context.Background(), "GET", "http://[::]:"+u.Port()+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, doErr := client.Do(req)
+	if doErr == nil {
+		t.Fatal("an unspecified IPv6 target must be refused without allowPrivate")
+	}
+	if !errors.Is(doErr, egress.ErrPrivate) {
+		t.Fatalf("the refusal must wrap egress.ErrPrivate, got: %v", doErr)
+	}
+	if atomic.LoadInt64(&rec.hits) != 0 {
+		t.Fatal("the guard must refuse before the connection is made")
+	}
+}
