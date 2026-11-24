@@ -119,14 +119,16 @@ func failAs(m mode, stderr io.Writer, exitCode int, code, message string) int {
 // stdout and diagnostics (hints, warnings, errors) to stderr, and returns the
 // process exit code.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	// ctx is threaded through for cancellation; nothing here blocks yet.
-	_ = ctx
+	// ctx is threaded through to the search client for cancellation.
 
 	m := detectMode(stdout)
 
 	fs := pflag.NewFlagSet("blip", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.SortFlags = false
+	// Stop at the command word so the command's own flags (and the globals
+	// repeated after it) are left in Args for the command to parse.
+	fs.SetInterspersed(false)
 	url := fs.String("url", "", "instance URL")
 	help := fs.Bool("help", false, "show help")
 	version := fs.Bool("version", false, "print build information")
@@ -157,7 +159,9 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	switch positional[0] {
-	case "search", "doctor":
+	case "search":
+		return runSearch(ctx, positional[1:], *url, fs.Changed("url"), m, stdout, stderr)
+	case "doctor":
 		// Commands that talk to an instance resolve the URL first; read is
 		// direct egress and instance is a later milestone, so neither does.
 		if !requireInstance(m, stderr, *url) {
