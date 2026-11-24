@@ -198,7 +198,7 @@ func usableHTTPURL(raw string) bool {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return false
 	}
-	return u.Host != ""
+	return u.Hostname() != ""
 }
 
 // notImplemented is the transitional body of every command in this task.
