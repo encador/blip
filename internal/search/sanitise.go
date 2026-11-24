@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+
+	xhtml "golang.org/x/net/html"
 )
 
 // maxContentRunes caps a result's sanitised content (DESIGN §6). The cap
@@ -12,22 +14,37 @@ import (
 const maxContentRunes = 500
 
 var (
-	// tagRE matches HTML comments and tags. It requires a tag name after
-	// `<` or `</`, so a bare `<` in a snippet is not treated as markup.
-	tagRE = regexp.MustCompile(`(?s)<!--.*?-->|</?[a-zA-Z][^>]*>`)
-
-	// ansiRE matches ANSI escape sequences: CSI (`\x1b[…m` and friends)
-	// and OSC (`\x1b]…\x07` / `\x1b]…\x1b\\`). Whatever ESC remains after
-	// this is removed by the control-character pass.
-	ansiRE = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]`)
+	// ansiRE matches ANSI escape sequences: CSI (ESC `[…m` and friends, or
+	// its C1 form U+009B) and OSC (`\x1b]…\x07` / `\x1b]…\x1b\\`).
+	// Whatever ESC remains after this is removed by the control-character
+	// pass; a C1 CSI introducer is a control rune too, but its parameters
+	// must be matched so the whole sequence goes at once.
+	ansiRE = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|(?:\x1b\[|\x{009B})[0-?]*[ -/]*[@-~]`)
 )
+
+// stripTags removes markup with the HTML5 tokenizer (DESIGN §12) and keeps
+// only text tokens: tags and comments go, and a bare `<` that does not start
+// a tag stays visible text. Raw text is emitted, not Tokenizer.Text, so
+// entities are decoded exactly once below rather than twice.
+func stripTags(s string) string {
+	var b strings.Builder
+	z := xhtml.NewTokenizer(strings.NewReader(s))
+	for {
+		switch z.Next() {
+		case xhtml.ErrorToken:
+			return b.String()
+		case xhtml.TextToken:
+			b.Write(z.Raw())
+		}
+	}
+}
 
 // sanitiseText makes upstream text presentable: HTML tags stripped, HTML
 // entities decoded, ANSI escape sequences and remaining control characters
 // removed. Tags are stripped before entities are decoded so that an escaped
 // tag (`&lt;b&gt;`) stays visible text instead of becoming markup.
 func sanitiseText(s string) string {
-	s = tagRE.ReplaceAllString(s, "")
+	s = stripTags(s)
 	s = html.UnescapeString(s)
 	s = ansiRE.ReplaceAllString(s, "")
 	return strings.Map(func(r rune) rune {

@@ -100,11 +100,14 @@ type Envelope struct {
 }
 
 // rawEnvelope is the subset of the upstream format=json response the
-// client reads; every other key is dropped by not being decoded.
+// client reads; every other key is dropped by not being decoded. Results is
+// kept raw so its presence can be told from its content: a usable search
+// response carries the key (even as `[]`), while `{}`, `null` or an object
+// without it is not a search response at all.
 type rawEnvelope struct {
-	Query               string      `json:"query"`
-	Results             []rawResult `json:"results"`
-	UnresponsiveEngines [][]string  `json:"unresponsive_engines"`
+	Query               string          `json:"query"`
+	Results             json.RawMessage `json:"results"`
+	UnresponsiveEngines [][]string      `json:"unresponsive_engines"`
 }
 
 // rawResult is one upstream result. SearXNG returns many UI-only keys;
@@ -155,16 +158,21 @@ func Do(ctx context.Context, base string, p Params) (*Envelope, error) {
 	}
 
 	var raw rawEnvelope
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil || raw.Results == nil {
 		// A 2xx that is not a usable format=json response means the
-		// instance did not answer a search.
+		// instance did not answer a search. Decoding as JSON is not
+		// enough: a search response carries the upstream results key.
+		return nil, &Error{Kind: KindUnreachable}
+	}
+	var results []rawResult
+	if err := json.Unmarshal(raw.Results, &results); err != nil {
 		return nil, &Error{Kind: KindUnreachable}
 	}
 
 	env := &Envelope{
 		Schema:              1,
 		Query:               raw.Query,
-		Results:             make([]Result, 0, len(raw.Results)),
+		Results:             make([]Result, 0, len(results)),
 		UnresponsiveEngines: raw.UnresponsiveEngines,
 		UnknownBangs:        unknownBangs(raw.Query),
 	}
@@ -181,7 +189,7 @@ func Do(ctx context.Context, base string, p Params) (*Envelope, error) {
 		limit = 0
 	}
 
-	for _, r := range raw.Results {
+	for _, r := range results {
 		env.Results = append(env.Results, sanitiseResult(r))
 	}
 	if len(env.Results) > limit {
