@@ -6,7 +6,7 @@ Base: 32f4b3da63846e845bfdd75ffbf36e0990656cfa
 Dispatch: -
 Milestones: M1 done; M2 active; M3–M6 remaining
 Done: -
-Remaining: task 1 (search client + fake) frozen and dispatched; task 2 (CLI wiring), closing suite + podman smoke
+Remaining: task 1 dispatched; task 2 (CLI wiring), closing suite + podman smoke
 Tree: clean
 Blocked: -
 ## Work
@@ -15,6 +15,8 @@ Blocked: -
 - read: internal/egress/egress_test.go - confirmed egress.New(hosts...) is pinned by frozen M1 tests, so the dial-1s budget needs an additive constructor in the worker's scope
 - changed: internal/testutil/testutil.go (fake SearXNG: recorder + canned SearchBody with UI-only keys), internal/search/search.go (compile stub, no behaviour), internal/search/search_test.go - task 1 cases frozen; all 11 fail against the stub for the intended reason (no envelope/no error/no request), none passes trivially
 - ran: go build ./... && go vet ./... && gofmt -l . -> clean; go test ./internal/search/ -> 11 intended failures; go test ./... -> rest of suite green
+- commit: 058ec15 task 1 tests frozen
+- dispatch: 0015 search-client from 058ec15 - the tree was clean
 ## Decisions
 - D1: M2 split into two tasks — client (wire contract, typed errors) then CLI (validation order, exit codes, rendering). Why: one decision boundary each; exit-code mapping is the CLI's, the client's is the wire. Alternative: one task, rejected — the review patch would cross both the client and the dispatch and a failure would have two unrelated causes.
 - D2: smoke per user decision 2026-11-24 — ad-hoc podman container at close, fallback defer to M6.
