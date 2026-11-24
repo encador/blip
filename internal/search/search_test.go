@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -351,5 +352,168 @@ func TestZeroResults(t *testing.T) {
 	}
 	if len(env.Results) != 0 {
 		t.Fatalf("%d results, want 0", len(env.Results))
+	}
+}
+
+// Cases pinned by review 0016 for the task 1 diff.
+
+func TestBaseWithPathPrefix(t *testing.T) {
+	for _, base := range []string{
+		"http://127.0.0.1:1/searx", // placeholder, replaced below
+	} {
+		_ = base
+	}
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{Title: "t", URL: "https://example.com/x", Content: "c", Engines: []string{"google"}}}, nil)
+
+	for _, base := range []string{s.URL + "/searx", s.URL + "/searx/", s.URL + "/"} {
+		env := okDo(t, base, search.Params{Query: "x"})
+		if len(env.Results) != 1 {
+			t.Fatalf("base %q: %d results, want 1", base, len(env.Results))
+		}
+		seen := s.Requests()
+		last := seen[len(seen)-1]
+		wantPath := "/searx/search"
+		if base == s.URL+"/" {
+			wantPath = "/search"
+		}
+		if last.Path != wantPath {
+			t.Fatalf("base %q: request path %q, want %q", base, last.Path, wantPath)
+		}
+		if last.Params.Get("q") != "x" || last.Params.Get("format") != "json" {
+			t.Fatalf("base %q: params %v", base, last.Params)
+		}
+	}
+}
+
+func TestHTMLOnly200IsUnreachable(t *testing.T) {
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte("<html><body>not json</body></html>"))
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal("html-only 200: no error, want unreachable (not a usable format=json response)")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+		t.Fatalf("error %v, want unreachable", err)
+	}
+}
+
+func TestNonSearchJSON200IsUnreachable(t *testing.T) {
+	for _, body := range []string{"{}", "null", `{"query":"x"}`} {
+		s := testutil.Start(t)
+		s.Respond(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, body)
+		})
+
+		_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+		if err == nil {
+			t.Fatalf("200 body %s: no error, want unreachable (a usable search response carries results)", body)
+		}
+		var se *search.Error
+		if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+			t.Fatalf("200 body %s: error %v, want unreachable", body, err)
+		}
+	}
+}
+
+func TestEmptyListsMarshalledNeverNull(t *testing.T) {
+	s := testutil.Start(t)
+	// No engines on the result, no unresponsive_engines, no bangs left.
+	s.RespondSearch("x", []testutil.Result{{Title: "t", URL: "https://example.com/x", Content: "c"}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	blob, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(blob, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got, ok := out["unresponsive_engines"].([]any); !ok || got == nil {
+		t.Fatalf("unresponsive_engines marshalled as %T, want []", out["unresponsive_engines"])
+	}
+	if got, ok := out["unknown_bangs"].([]any); !ok || got == nil {
+		t.Fatalf("unknown_bangs marshalled as %T, want []", out["unknown_bangs"])
+	}
+	res := out["results"].([]any)
+	r0 := res[0].(map[string]any)
+	if got, ok := r0["engines"].([]any); !ok || got == nil {
+		t.Fatalf("result engines marshalled as %T, want []", r0["engines"])
+	}
+
+	// The zero-results envelope too: results itself never null.
+	s2 := testutil.Start(t)
+	s2.RespondSearch("zzz", nil, nil)
+	env2 := okDo(t, s2.URL, search.Params{Query: "zzz"})
+	blob2, err := json.Marshal(env2)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(blob2), `"results":[]`) {
+		t.Fatalf("zero results marshalled %s, want results:[] never null", blob2)
+	}
+}
+
+func TestSanitiseOrder(t *testing.T) {
+	s := testutil.Start(t)
+	// 120 runes of tags + 480 runes of text: after sanitising the content
+	// is 480 runes, under the cap, so not truncated. The cap counts the
+	// sanitised text, not the raw field.
+	s.RespondSearch("x", []testutil.Result{
+		{Title: "t", URL: "https://example.com/a", Content: strings.Repeat("<b>", 40) + strings.Repeat("x", 480)},
+		{Title: "t", URL: "https://example.com/b", Content: "&lt;b&gt;x"},
+	}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+
+	if got := env.Results[0].Content; got != strings.Repeat("x", 480) {
+		t.Fatalf("content after tag strip is %d runes, want exactly the 480 x's (cap applies to sanitised text)", len([]rune(got)))
+	}
+	if env.Results[0].Truncated {
+		t.Fatal("480 sanitised runes: truncated = true, want false")
+	}
+	// An escaped tag is visible text: tags are stripped before entities
+	// are decoded, and decoding must not resurrect markup for stripping.
+	if got := env.Results[1].Content; got != "<b>x" {
+		t.Fatalf("escaped-tag content %q, want the decoded literal %q", got, "<b>x")
+	}
+}
+
+func TestTagWithQuotedGTStrips(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title:   "t",
+		URL:     "https://example.com/x",
+		Content: `See <a title="a>b">link</a> here`,
+		Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if want := "See link here"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (a quoted > is part of the tag, not text)", env.Results[0].Content, want)
+	}
+}
+
+func TestC1CSIIsStripped(t *testing.T) {
+	s := testutil.Start(t)
+	// U+009B is the 8-bit C1 form of CSI; the whole escape sequence,
+	// parameters and terminator, must go, not just the control rune.
+	s.RespondSearch("x", []testutil.Result{{
+		Title:   "t",
+		URL:     "https://example.com/x",
+		Content: "fl\u009b31mred text",
+		Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if want := "flred text"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (C1 CSI sequence stripped with its parameters)", env.Results[0].Content, want)
 	}
 }
