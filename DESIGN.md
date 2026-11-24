@@ -62,23 +62,27 @@ Commands: `blip search`, `blip read`, `blip doctor`,
 not subcommands. Global flags on every command: `--url`, `--help`,
 `--version`.
 
-**Output encoding** is decided by stdout: JSON when stdout is not a TTY
-(`os.Stdout.Stat()` + `ModeCharDevice`; no isatty dependency), human text
-when it is. Exceptions, always:
+**Output encoding is JSON always.** stdout carries the payload as one
+single-line JSON value per call (`search`, and later `read` and
+`doctor`), whatever the stdout type — blip's consumers are agents and
+they always exec it through a pipe; there is no TTY branch and no
+isatty check. Exceptions, always text, never JSON:
 
-- `instance up` prints **only the URL line** to stdout (progress and warnings
-  are text on stderr), so `SEARXNG_URL=$(blip instance up)` works;
+- `instance up` prints **only the URL line** to stdout (progress and
+  warnings are text on stderr), so `SEARXNG_URL=$(blip instance up)`
+  works;
 - `--urls` always prints one URL per line;
 - `--help`/`--version` are always text.
 
-stdout carries only the payload. stderr carries hints, warnings and errors —
-in JSON mode as a single-line object of the shape
-`{"error":{"code":"…","message":"…"}}`, in human mode as plain text;
-the mode is decided by stdout. Error codes in v1: `unknown_command`,
-`invalid_flag` (unknown or malformed flag or value, including a bad `--url`
-value), and `no_url` (nothing configured, exit 4). `--version` prints
-three text lines — `blip <version>`, `commit <commit>`, `date <date>`,
-ldflags-injected with `dev` defaults — and is always text.
+stdout carries only the payload. stderr carries hints, warnings and
+errors — errors always as a single-line object of the shape
+`{"error":{"code":"…","message":"…"}}`, warnings always as plain
+text lines; the mode does not exist. Error codes in v1:
+`unknown_command`, `invalid_flag` (unknown or malformed flag or value,
+including a bad `--url` value), and `no_url` (nothing configured,
+exit 4). `--version` prints three text lines — `blip <version>`,
+`commit <commit>`, `date <date>`, ldflags-injected with `dev`
+defaults — and is always text.
 
 Nothing ever prompts.
 
