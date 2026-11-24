@@ -5,6 +5,7 @@
 package search
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -102,8 +103,9 @@ type Envelope struct {
 // rawEnvelope is the subset of the upstream format=json response the
 // client reads; every other key is dropped by not being decoded. Results is
 // kept raw so its presence can be told from its content: a usable search
-// response carries the key (even as `[]`), while `{}`, `null` or an object
-// without it is not a search response at all.
+// response carries the key with a non-null value (even as `[]`), while `{}`,
+// `{"results":null}` or an object without it is not a search response at
+// all.
 type rawEnvelope struct {
 	Query               string          `json:"query"`
 	Results             json.RawMessage `json:"results"`
@@ -158,10 +160,12 @@ func Do(ctx context.Context, base string, p Params) (*Envelope, error) {
 	}
 
 	var raw rawEnvelope
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil || raw.Results == nil {
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil || !usableResults(raw.Results) {
 		// A 2xx that is not a usable format=json response means the
 		// instance did not answer a search. Decoding as JSON is not
-		// enough: a search response carries the upstream results key.
+		// enough: a search response carries the upstream results key,
+		// and a null value for it is an instance anomaly, not an empty
+		// search.
 		return nil, &Error{Kind: KindUnreachable}
 	}
 	var results []rawResult
@@ -197,6 +201,15 @@ func Do(ctx context.Context, base string, p Params) (*Envelope, error) {
 	}
 
 	return env, nil
+}
+
+// usableResults reports whether the upstream results value can hold a
+// result list: the key must be present (not a nil RawMessage) and must not
+// be JSON null, which unmarshals cleanly but carries no list. A wrongly
+// shaped value is rejected by the caller's unmarshal.
+func usableResults(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 // searchURL builds the endpoint for one call: <base>/search with the query

@@ -18,8 +18,10 @@ var (
 	// its C1 form U+009B) and OSC (`\x1b]…\x07` / `\x1b]…\x1b\\`).
 	// Whatever ESC remains after this is removed by the control-character
 	// pass; a C1 CSI introducer is a control rune too, but its parameters
-	// must be matched so the whole sequence goes at once.
-	ansiRE = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|(?:\x1b\[|\x{009B})[0-?]*[ -/]*[@-~]`)
+	// must be matched so the whole sequence goes at once. The CSI final byte
+	// is optional: an unterminated sequence consumes to the end of the text
+	// (terminal semantics), so its parameters never leak into the snippet.
+	ansiRE = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|(?:\x1b\[|\x{009B})[0-?]*[ -/]*[@-~]?`)
 )
 
 // stripTags removes markup with the HTML5 tokenizer (DESIGN §12) and keeps
