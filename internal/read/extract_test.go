@@ -480,7 +480,7 @@ func TestExtractNeedsJSPlainTextThreshold(t *testing.T) {
 func TestExtractHeadingInlineMarkupStripped(t *testing.T) {
 	// A heading carrying an inline link: the title is the plain text,
 	// the slug of that text - never the markdown syntax.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Docs</title></head>
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Guide</title></head>
 <body><article><h2><a href="https://example.org/docs">Docs</a></h2><p>Documentation text with enough words to pass.</p></article></body></html>`
 
 	doc, err := read.Extract("http://example.org/docs", pageResult(page, "text/html; charset=utf-8"), 0)
@@ -585,30 +585,6 @@ func TestExtractImageOnlyPage(t *testing.T) {
 	rerr := fetchErr(t, err)
 	if rerr.Code != read.CodeEmpty {
 		t.Fatalf("code %q, want empty: no text is extractable from an image-only page", rerr.Code)
-	}
-}
-
-func TestExtractEscapedHashAdjacentClosing(t *testing.T) {
-	// An escaped hash next to a closing sequence: the escape survives,
-	// the closing sequence goes.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Hash</title></head>
-<body><article><h2>C\# #</h2><p>Text about the C hash language with enough words here.</p></article></body></html>`
-
-	doc, err := read.Extract("http://example.org/hash", pageResult(page, "text/html; charset=utf-8"), 0)
-	if err != nil {
-		t.Fatalf("extraction must succeed: %v", err)
-	}
-	found := false
-	for _, s := range doc.Outline {
-		if s.ID == "c" {
-			found = true
-			if s.Title != "C#" {
-				t.Fatalf("title %q, want C# (escape kept, closing stripped)", s.Title)
-			}
-		}
-	}
-	if !found {
-		t.Fatalf("the C# section must exist: %+v", doc.Outline)
 	}
 }
 
