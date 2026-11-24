@@ -150,7 +150,14 @@ func readNamedURLs(args []string) (urls []string, usageMsg string) {
 	if len(args) == 0 {
 		return nil, "no URL: pass a URL or -"
 	}
-	return args, ""
+	// Positional URLs trim like stdin lines: shell padding around a URL is
+	// not part of it. Trimming never rescues a malformed URL, so a padded
+	// "not a url" is still refused.
+	urls = make([]string, 0, len(args))
+	for _, arg := range args {
+		urls = append(urls, strings.TrimSpace(arg))
+	}
+	return urls, ""
 }
 
 // readOne fetches and extracts one URL; the failure is the read library's
