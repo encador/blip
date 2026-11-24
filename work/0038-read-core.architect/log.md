@@ -41,7 +41,12 @@ Blocked: -
 - dispatch: 0044 fix-review-0043 from ba06e98 - the tree was clean; checks clean on return (exactly the job file plus its log, rev-count 0); the worker found net/http parses Location before CheckRedirect, so the malformed-Location routing had to catch the client-level parse failure too
 - ran: acceptance - go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 - fully green, both named cases included
 - commit: 790e13b second fix-forward (worker 0044's changes + log); diff at /tmp/0044/diff.patch (85 lines)
-- changed: work/0045-review-t0044.review/job.md - review of the second fix
+- dispatch: 0045 review-t0044 from 1458207 - the tree was clean; on return the tree held only its log; findings triaged in D6: all three accepted (blocked_target and unreachable messages keep userinfo; the stdlib-text classification is a latent raw-header leak), all five uncovered cases pinned (one already green)
+- commit: 14a7c27 review 0045 log; 35bcab7 the five pins - four fail against 0044, one pins already-correct referrer naming
+- dispatch: 0046 safe-error-rendering from f6c7ee1 - the tree was clean; checks clean on return (exactly the job file plus its log, rev-count 0)
+- ran: acceptance - go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 - fully green, the four re-split cases included
+- commit: 1db6e90 re-split task (worker 0046's changes + log); diff at /tmp/0046/diff.patch (124 lines)
+- changed: work/0047-review-t0046.review/job.md - review of the re-split task
 ## Decisions
 - D1: read's stdout payload is an array always, one object per URL, whatever the count; single-URL failure is the stderr error object with empty stdout. User decision 2026-11-24 - same family as 0032's JSON-always: one shape per command, no consumer-side branching. Alternative discarded: bare object for single (human-eyeball convenience, and that reader was established not to exist in 0032).
 - D2: `paywall` is reserved, never emitted in v1; paywalled pages surface as whatever a plain fetch yields. User decision 2026-11-24, overriding my draft's prose-marker heuristic - their counterargument was better: markers false-positive on CTA-only pages and miss teaser-bearing paywalls; the isAccessibleForFree declaration alternative covers too few pages to be worth code. Phase 0 edits DESIGN to mark the reservation.
