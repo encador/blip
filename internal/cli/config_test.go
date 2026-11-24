@@ -144,3 +144,67 @@ func TestDirectoryStateExits4WithHint(t *testing.T) {
 		t.Fatalf("error code %q, want %q", errCode, "no_url")
 	}
 }
+
+// Cases pinned by review 0007 for the fix-forward diff.
+
+func TestPortOnlyURLFlagIsInvalidFlag(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "--url=http://:8080", "search", "x")
+	if code != 2 {
+		t.Fatalf("--url=http://:8080: exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
+	}
+}
+
+func TestPathOnlyHTTPSURLFlagIsInvalidFlag(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "--url=https:///q", "search", "x")
+	if code != 2 {
+		t.Fatalf("--url=https:///q: exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
+	}
+}
+
+func TestVersionWinsOverBadURLFlag(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "--url=garbage", "--version")
+	if code != 0 {
+		t.Fatalf("--url=garbage --version: exit code %d, want 0", code)
+	}
+	if !strings.Contains(out.String(), "blip dev") {
+		t.Fatalf("no version output: %q", out.String())
+	}
+	if errb.Len() != 0 {
+		t.Fatalf("--version wrote to stderr: %q", errb.String())
+	}
+}
+
+func TestBadURLFlagInvalidAlsoForRead(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "--url=garbage", "read", "http://x")
+	if code != 2 {
+		t.Fatalf("--url=garbage read: exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
+	}
+}
+
+func TestMalformedBracketHostURLFlagIsInvalidFlag(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "--url=http://[::1", "search", "x")
+	if code != 2 {
+		t.Fatalf("--url=http://[::1: exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
+	}
+}
