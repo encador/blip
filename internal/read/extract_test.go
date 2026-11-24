@@ -298,3 +298,179 @@ func TestExtractMetadataAbsent(t *testing.T) {
 		t.Fatalf("modified must be present and null without metadata, got %v", v)
 	}
 }
+
+// Cases pinned by review 0052 (task 2 triage).
+
+func TestExtractIDCollisionSuffixing(t *testing.T) {
+	// "Service 2" slugs to service-2 naturally; the second "Service"
+	// must not collide with it - ids are unique within the run.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Ids</title></head>
+<body><article>
+<h2>Service</h2><p>First service text with enough words to matter.</p>
+<h2>Service 2</h2><p>Second service text with enough words to matter.</p>
+<h2>Service</h2><p>Third service text with enough words to matter.</p>
+<h2>Details</h2><p>Detail text with enough words to matter here.</p>
+</article></body></html>`
+
+	doc, err := read.Extract("http://example.org/ids", pageResult(page, "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("extraction must succeed: %v", err)
+	}
+	want := []string{"service", "service-2", "service-3", "details"}
+	if len(doc.Outline) != len(want) {
+		t.Fatalf("outline has %d entries, want %d", len(doc.Outline), len(want))
+	}
+	for i, id := range want {
+		if doc.Outline[i].ID != id {
+			t.Fatalf("outline[%d].ID %q, want %q", i, doc.Outline[i].ID, id)
+		}
+	}
+}
+
+func TestExtractOversizeFirstSectionMarker(t *testing.T) {
+	// The preamble plus the first section exceed the cap and more
+	// sections follow: the first section is kept whole and the dropped
+	// rest is counted in a marker.
+	first := strings.Repeat("a", 24900) + " end1"
+	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Big</title></head><body><article>" +
+		"<p>" + strings.Repeat("i", 200) + "</p>" +
+		"<h2>Big</h2><p>" + first + "</p>" +
+		"<h2>Tail</h2><p>A short tail section.</p>" +
+		"</article></body></html>"
+
+	doc, err := read.Extract("http://example.org/mix", pageResult(page, "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("extraction must succeed: %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatal("the page exceeds the cap and must be marked truncated")
+	}
+	if !strings.Contains(doc.Content, "end1") {
+		t.Fatal("the first section must be kept whole")
+	}
+	if !strings.Contains(doc.Content, "1 sections omitted (") {
+		t.Fatalf("the dropped tail section must be counted in a marker: %q", doc.Content)
+	}
+	if len(doc.Outline) != 2 {
+		t.Fatalf("outline has %d entries, want 2", len(doc.Outline))
+	}
+}
+
+func TestExtractHeadingTitlesParseCorrectly(t *testing.T) {
+	// A heading "C#" keeps its hash (a closing ATX sequence needs a
+	// preceding space), and a section's title is right even when a
+	// blockquoted heading breaks DOM/markdown alignment elsewhere.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Lang</title></head>
+<body><article>
+<p>Intro text for the page.</p>
+<blockquote><h2>Quoted</h2></blockquote>
+<h2>C#</h2><p>Language notes with enough words to extract.</p>
+</article></body></html>`
+
+	doc, err := read.Extract("http://example.org/lang", pageResult(page, "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("extraction must succeed: %v", err)
+	}
+	found := false
+	for _, s := range doc.Outline {
+		if s.ID == "c" {
+			found = true
+			if s.Title != "C#" {
+				t.Fatalf("the C# heading must keep its hash, title %q", s.Title)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("the C# section must exist in the outline: %+v", doc.Outline)
+	}
+}
+
+func TestExtractCJKSlug(t *testing.T) {
+	// CJK letters are letters: unicode.IsLetter, not an ASCII fold.
+	page := `<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>JP</title></head>
+<body><article><h2>日本語 見出し</h2><p>本文のテキストはここにあります。</p></article></body></html>`
+
+	doc, err := read.Extract("http://example.org/jp", pageResult(page, "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("extraction must succeed: %v", err)
+	}
+	if len(doc.Outline) == 0 {
+		t.Fatal("the heading must produce a section")
+	}
+	if doc.Outline[0].ID != "日本語-見出し" {
+		t.Fatalf("id %q, want the CJK slug 日本語-見出し", doc.Outline[0].ID)
+	}
+}
+
+func TestExtractHeadinglessOversizePage(t *testing.T) {
+	// No headings: no structural boundary exists, and a mid-sentence
+	// cut is forbidden, so the body is returned whole and unmarked.
+	body := strings.Repeat("w", 30000)
+	page := "<!doctype html><html><head><meta charset=\"utf-8\"><title>Plain</title></head><body><article><p>" +
+		body + "</p></article></body></html>"
+
+	doc, err := read.Extract("http://example.org/plain", pageResult(page, "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a headingless page must extract: %v", err)
+	}
+	if doc.Truncated {
+		t.Fatal("nothing was droppable, so the page is not marked truncated")
+	}
+	if strings.Contains(doc.Content, "omitted") {
+		t.Fatalf("no marker without dropped sections: %q", doc.Content)
+	}
+	if len([]rune(doc.Content)) < 30000 {
+		t.Fatal("the body must be returned whole - never a mid-sentence cut")
+	}
+}
+
+func TestExtractCharsetDefaultUTF8(t *testing.T) {
+	// No charset declared anywhere: UTF-8 is the web default and must
+	// not be sniffed into a legacy single-byte encoding.
+	page := "<!doctype html><html><head><title>Zuri</title></head>" +
+		"<body><article><h1>Zuri</h1><p>Zürich ist eine Stadt am Wasser.</p></article></body></html>"
+
+	doc, err := read.Extract("http://example.org/zuri", pageResult(page, "text/html"), 0)
+	if err != nil {
+		t.Fatalf("extraction must succeed: %v", err)
+	}
+	if !strings.Contains(doc.Content, "Zürich") {
+		t.Fatalf("an undeclared charset must decode as UTF-8, content %q", doc.Content)
+	}
+}
+
+func TestExtractEmptyMetaContentIgnored(t *testing.T) {
+	// An empty meta value is absent, not an empty string - and it does
+	// not block a later non-empty tag.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Meta</title>
+<meta property="article:published_time" content="">
+<meta property="article:published_time" content="2024-05-06">
+</head><body><article><h1>Meta</h1><p>Body text with enough words to pass the threshold comfortably.</p></article></body></html>`
+
+	doc, err := read.Extract("http://example.org/meta", pageResult(page, "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("extraction must succeed: %v", err)
+	}
+	if doc.Published != "2024-05-06" {
+		t.Fatalf("published %v, want the later non-empty meta value", doc.Published)
+	}
+}
+
+func TestExtractNeedsJSPlainTextThreshold(t *testing.T) {
+	// The needs_js threshold measures extracted prose, not markdown
+	// syntax: a page whose links would inflate the markdown over 500
+	// chars, but whose prose is short, still classifies needs_js with
+	// a script present.
+	var b strings.Builder
+	b.WriteString(`<!doctype html><html><head><meta charset="utf-8"><title>Links</title><script src="/app.js"></script></head><body><article>`)
+	for i := 0; i < 12; i++ {
+		fmt.Fprintf(&b, `<p><a href="http://example.org/very/long/path/segment/%d">link</a> words in a row here.</p>`, i)
+	}
+	b.WriteString(`</article></body></html>`)
+
+	_, err := read.Extract("http://example.org/links", pageResult(b.String(), "text/html; charset=utf-8"), 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNeedsJS {
+		t.Fatalf("code %q, want needs_js: the threshold counts prose, not markdown syntax", rerr.Code)
+	}
+}
