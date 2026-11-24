@@ -475,6 +475,125 @@ func portOf(t *testing.T, raw string) string {
 	return u.Port()
 }
 
+// Cases pinned by review 0045 (task 1 re-split: uniform safe error
+// rendering). One rule covers every error path: the target is named as
+// scheme://host[:port]/path[?query] with no userinfo and no fragment;
+// a hostless or malformed target is not named at all and the message
+// names the referring URL; messages never embed raw transport errors or
+// raw Location text.
+
+func TestFetchUnreachableMessageHasNoUserInfo(t *testing.T) {
+	// An in-site hop to a closed port, credentialed: the transport
+	// failure names the target without echoing url.Error raw text.
+	first := &probe{}
+	srv1 := httptest.NewServer(first)
+	defer srv1.Close()
+	first.next = "http://token@127.0.0.1:1/x" // port 1: nothing listens
+
+	f := mustFetcher(t, srv1.URL+"/start")
+	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeUnreachable {
+		t.Fatalf("code %q, want unreachable", rerr.Code)
+	}
+	if strings.Contains(rerr.Message, "token@") {
+		t.Fatalf("Message must not carry userinfo, got %q", rerr.Message)
+	}
+	if !strings.Contains(rerr.Message, "127.0.0.1") {
+		t.Fatalf("Message must still name the target host, got %q", rerr.Message)
+	}
+}
+
+func TestFetchMalformedLocationAfterHop(t *testing.T) {
+	// The malformed Location arrives on a followed hop: the refusal
+	// names the URL that carried it, never the raw header text.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/b", http.StatusFound)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	mux.HandleFunc("/b", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "http://[bad")
+		w.WriteHeader(http.StatusFound)
+	})
+
+	f := mustFetcher(t, srv.URL+"/a")
+	_, ferr := f.Fetch(context.Background(), srv.URL+"/a")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeRedirectBlocked {
+		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	}
+	if rerr.Target != "" {
+		t.Fatalf("a malformed target is not named, got Target %q", rerr.Target)
+	}
+	if !strings.Contains(rerr.Message, srv.URL+"/b") {
+		t.Fatalf("the message must name the referring URL, got %q", rerr.Message)
+	}
+	if strings.Contains(rerr.Message, "bad") {
+		t.Fatalf("the raw Location must not be echoed, got %q", rerr.Message)
+	}
+}
+
+func TestFetchHostOnlyLocationCanonical(t *testing.T) {
+	// A Location with no path still names a canonical target.
+	first := &probe{}
+	srv1 := httptest.NewServer(first)
+	defer srv1.Close()
+	first.next = "http://user:pw@127.0.0.9"
+
+	f := mustFetcher(t, srv1.URL+"/start")
+	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeRedirectBlocked {
+		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	}
+	if rerr.Target != "http://127.0.0.9/" {
+		t.Fatalf("Target must be the canonical host-only form, got %q", rerr.Target)
+	}
+}
+
+func TestFetchOpaqueLocationRefusedCleanly(t *testing.T) {
+	// "http:user:pw@host/x" parses but carries no host: refused like a
+	// malformed one, with no raw text in Target or Message.
+	first := &probe{}
+	srv1 := httptest.NewServer(first)
+	defer srv1.Close()
+	first.next = "http:user:pw@127.0.0.9/x"
+
+	f := mustFetcher(t, srv1.URL+"/start")
+	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeRedirectBlocked {
+		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	}
+	if strings.Contains(rerr.Target+" "+rerr.Message, "pw") {
+		t.Fatalf("a hostless Location must not be echoed raw - Target %q Message %q", rerr.Target, rerr.Message)
+	}
+	if !strings.Contains(rerr.Message, srv1.URL+"/start") {
+		t.Fatalf("the message must name the referring URL, got %q", rerr.Message)
+	}
+}
+
+func TestFetchTargetKeepsQueryDropsFragment(t *testing.T) {
+	// The agent must be able to fetch a refused target explicitly, so
+	// the query stays; a fragment is never transmitted and is dropped.
+	first := &probe{}
+	srv1 := httptest.NewServer(first)
+	defer srv1.Close()
+	first.next = "http://user:pw@127.0.0.9/x?token=abc#frag"
+
+	f := mustFetcher(t, srv1.URL+"/start")
+	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeRedirectBlocked {
+		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	}
+	if rerr.Target != "http://127.0.0.9/x?token=abc" {
+		t.Fatalf("Target must keep the query and drop userinfo and fragment, got %q", rerr.Target)
+	}
+}
+
 // Cases pinned by review 0043 (fix-forward triage).
 
 func TestFetchRedactsUserInfoEntirely(t *testing.T) {
