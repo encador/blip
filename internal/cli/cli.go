@@ -5,19 +5,25 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 
 	"github.com/spf13/pflag"
 
 	"github.com/encador/blip/internal/build"
+	"github.com/encador/blip/internal/config"
 )
 
 // exitOK is a successful run.
 const exitOK = 0
 
-// exitError is the exit code for every failure this task can produce: usage
-// errors, unknown commands and the not-implemented stubs.
+// exitError is the exit code for usage errors, unknown commands and the
+// not-implemented stubs.
 const exitError = 2
+
+// exitNoConfig is the exit code for a command that needs an instance when
+// nothing is configured: set the env var or run `blip instance up`.
+const exitNoConfig = 4
 
 // error codes reported in the JSON error object.
 const (
@@ -25,7 +31,11 @@ const (
 	codeInvalidFlag    = "invalid_flag"
 	codeUsage          = "usage"
 	codeNotImplemented = "not_implemented"
+	codeNoURL          = "no_url"
 )
+
+// msgNoURL is the not-configured hint; it names both fixes.
+const msgNoURL = "no SearXNG instance configured: set BLIP_SEARXNG_URL or run 'blip instance up'"
 
 const usageText = `Usage:
   blip [global flags] <command> [args]
@@ -38,7 +48,7 @@ Commands:
   instance down   stop the local instance
 
 Global flags:
-  --url string    instance URL (parsed and carried, unused for now)
+  --url string    instance URL (overrides $BLIP_SEARXNG_URL and state)
   --help          show this help
   --version       print build information
 `
@@ -86,17 +96,23 @@ func detectMode(stdout io.Writer) mode {
 }
 
 // fail renders an error on stderr in the mode selected by stdout and returns
-// the failure exit code.
+// the generic failure exit code.
 func fail(m mode, stderr io.Writer, code, message string) int {
+	return failAs(m, stderr, exitError, code, message)
+}
+
+// failAs renders an error on stderr in the mode selected by stdout and returns
+// exitCode.
+func failAs(m mode, stderr io.Writer, exitCode int, code, message string) int {
 	if m == modeJSON {
 		payload, err := json.Marshal(errorPayload{Error: errorBody{Code: code, Message: message}})
 		if err == nil {
 			fmt.Fprintf(stderr, "%s\n", payload)
-			return exitError
+			return exitCode
 		}
 	}
 	fmt.Fprintf(stderr, "blip: %s\n", message)
-	return exitError
+	return exitCode
 }
 
 // Run executes the blip CLI with the given arguments, writing the payload to
@@ -128,8 +144,11 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 
-	// --url is parsed and carried but unused in this task.
-	_ = url
+	// A --url value without an http/https scheme is a bad flag value; the
+	// flag is optional, so only a present-and-unusable value fails here.
+	if *url != "" && !hasHTTPScheme(*url) {
+		return fail(m, stderr, codeInvalidFlag, fmt.Sprintf("invalid --url %q: want an http or https URL", *url))
+	}
 
 	positional := fs.Args()
 	if len(positional) == 0 {
@@ -137,7 +156,14 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	switch positional[0] {
-	case "search", "read", "doctor":
+	case "search", "doctor":
+		// Commands that talk to an instance resolve the URL first; read is
+		// direct egress and instance is a later milestone, so neither does.
+		if !requireInstance(m, stderr, *url) {
+			return exitNoConfig
+		}
+		return notImplemented(m, stderr, positional[0])
+	case "read":
 		return notImplemented(m, stderr, positional[0])
 	case "instance":
 		if len(positional) >= 2 {
@@ -149,6 +175,25 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	default:
 		return fail(m, stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", positional[0]))
 	}
+}
+
+// requireInstance resolves the instance URL for a command that needs one,
+// writing the exit-4 hint and returning false when nothing is configured.
+func requireInstance(m mode, stderr io.Writer, flagURL string) bool {
+	if _, _, ok := config.Resolve(flagURL); ok {
+		return true
+	}
+	failAs(m, stderr, exitNoConfig, codeNoURL, msgNoURL)
+	return false
+}
+
+// hasHTTPScheme reports whether raw carries an http or https scheme.
+func hasHTTPScheme(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return u.Scheme == "http" || u.Scheme == "https"
 }
 
 // notImplemented is the transitional body of every command in this task.
