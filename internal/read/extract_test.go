@@ -474,3 +474,164 @@ func TestExtractNeedsJSPlainTextThreshold(t *testing.T) {
 		t.Fatalf("code %q, want needs_js: the threshold counts prose, not markdown syntax", rerr.Code)
 	}
 }
+
+// Cases pinned by review 0054 (task 2 fix triage).
+
+func TestExtractHeadingInlineMarkupStripped(t *testing.T) {
+	// A heading carrying an inline link: the title is the plain text,
+	// the slug of that text - never the markdown syntax.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Docs</title></head>
+<body><article><h2><a href="https://example.org/docs">Docs</a></h2><p>Documentation text with enough words to pass.</p></article></body></html>`
+
+	doc, err := read.Extract("http://example.org/docs", pageResult(page, "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("extraction must succeed: %v", err)
+	}
+	if len(doc.Outline) == 0 {
+		t.Fatal("the heading must produce a section")
+	}
+	if doc.Outline[0].Title != "Docs" {
+		t.Fatalf("title %q, want the plain text Docs", doc.Outline[0].Title)
+	}
+	if doc.Outline[0].ID != "docs" {
+		t.Fatalf("id %q, want the plain-text slug docs", doc.Outline[0].ID)
+	}
+}
+
+func TestExtractCombiningMarksSlug(t *testing.T) {
+	// Combining marks belong to their base letters: नमस्ते slugs as one
+	// word, not split at the virama.
+	page := `<!doctype html><html lang="hi"><head><meta charset="utf-8"><title>HI</title></head>
+<body><article><h2>नमस्ते दुनिया</h2><p>यह एक परीक्षण पृष्ठ है जिसमें पर्याप्त शब्द हैं।</p></article></body></html>`
+
+	doc, err := read.Extract("http://example.org/hi", pageResult(page, "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("extraction must succeed: %v", err)
+	}
+	if len(doc.Outline) == 0 {
+		t.Fatal("the heading must produce a section")
+	}
+	if doc.Outline[0].ID != "नमस्ते-दुनिया" {
+		t.Fatalf("id %q, want नमस्ते-दुनिया (combining marks stay with their base letters)", doc.Outline[0].ID)
+	}
+}
+
+func TestExtractMetaContentTrimmed(t *testing.T) {
+	// A meta value with surrounding whitespace trims to its content.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Trim</title>
+<meta property="article:published_time" content="  2024-06-07  ">
+</head><body><article><h1>Trim</h1><p>Body text with enough words to pass the threshold comfortably.</p></article></body></html>`
+
+	doc, err := read.Extract("http://example.org/trim", pageResult(page, "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("extraction must succeed: %v", err)
+	}
+	if doc.Published != "2024-06-07" {
+		t.Fatalf("published %v, want the trimmed value 2024-06-07", doc.Published)
+	}
+}
+
+func TestExtractOversizePreambleOneSection(t *testing.T) {
+	// An undroppable oversize preamble with a real section after it:
+	// the content comes back whole, truncated is true (the page exceeds
+	// the cap and sections exist), and nothing is counted as dropped.
+	preamble := strings.Repeat("i", 25000)
+	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mix</title></head><body><article>" +
+		"<p>" + preamble + "</p>" +
+		"<h2>Only</h2><p>short</p>" +
+		"</article></body></html>"
+
+	doc, err := read.Extract("http://example.org/pre", pageResult(page, "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("extraction must succeed: %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatal("the page exceeds the cap and has sections: truncated is true")
+	}
+	if strings.Contains(doc.Content, "omitted") {
+		t.Fatalf("nothing was dropped, so no marker: %q", doc.Content)
+	}
+	if !strings.Contains(doc.Content, "## Only") || !strings.Contains(doc.Content, "short") {
+		t.Fatal("the section must be present whole")
+	}
+}
+
+func TestExtractLinkHeavyProsePasses(t *testing.T) {
+	// The flip side of the prose threshold: link-heavy prose that is
+	// long enough stays a normal document even with a script present.
+	var b strings.Builder
+	b.WriteString(`<!doctype html><html><head><meta charset="utf-8"><title>Prose</title><script src="/app.js"></script></head><body><article>`)
+	for i := 0; i < 30; i++ {
+		fmt.Fprintf(&b, `<p>Sentence number %d carries <a href="http://example.org/very/long/path/segment/%d">a link</a> plus enough plain prose to keep the measure honest here.</p>`, i, i)
+	}
+	b.WriteString(`</article></body></html>`)
+
+	doc, err := read.Extract("http://example.org/prose", pageResult(b.String(), "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("real prose over the threshold is a normal document: %v", err)
+	}
+	if doc.Truncated {
+		t.Fatal("the page is small enough not to truncate")
+	}
+}
+
+func TestExtractImageOnlyPage(t *testing.T) {
+	// A page that is only an image: the extractor yields no text, and
+	// empty is the honest answer for a text consumer.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Img</title></head>
+<body><article><img src="http://example.org/a.png"></article></body></html>`
+
+	_, err := read.Extract("http://example.org/img", pageResult(page, "text/html; charset=utf-8"), 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeEmpty {
+		t.Fatalf("code %q, want empty: no text is extractable from an image-only page", rerr.Code)
+	}
+}
+
+func TestExtractEscapedHashAdjacentClosing(t *testing.T) {
+	// An escaped hash next to a closing sequence: the escape survives,
+	// the closing sequence goes.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Hash</title></head>
+<body><article><h2>C\# #</h2><p>Text about the C hash language with enough words here.</p></article></body></html>`
+
+	doc, err := read.Extract("http://example.org/hash", pageResult(page, "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("extraction must succeed: %v", err)
+	}
+	found := false
+	for _, s := range doc.Outline {
+		if s.ID == "c" {
+			found = true
+			if s.Title != "C#" {
+				t.Fatalf("title %q, want C# (escape kept, closing stripped)", s.Title)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("the C# section must exist: %+v", doc.Outline)
+	}
+}
+
+func TestExtractBaseIsStrippedFinalURL(t *testing.T) {
+	// Relative links resolve against the userinfo-stripped FinalURL - a
+	// credentialed named URL never leaks into resolved targets.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Rel</title></head>
+<body><article><h1>Rel</h1><p><a href="next">Next page</a> plus enough prose around the link to pass the threshold measure.</p></article></body></html>`
+
+	fr := &read.FetchResult{
+		FinalURL:    "http://user:pw@example.org/dir/page",
+		Status:      200,
+		ContentType: "text/html; charset=utf-8",
+		Body:        []byte(page),
+	}
+	doc, err := read.Extract("http://example.org/dir/page", fr, 0)
+	if err != nil {
+		t.Fatalf("extraction must succeed: %v", err)
+	}
+	if !strings.Contains(doc.Content, "(http://example.org/dir/next)") {
+		t.Fatalf("the relative link must resolve against the stripped FinalURL: %q", doc.Content)
+	}
+	if strings.Contains(doc.Content, "user:pw") {
+		t.Fatalf("credentials must never reach content: %q", doc.Content)
+	}
+}
