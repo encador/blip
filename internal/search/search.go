@@ -151,7 +151,7 @@ func Do(ctx context.Context, base string, p Params) (*Envelope, error) {
 
 	switch {
 	case resp.StatusCode >= 300 && resp.StatusCode < 400:
-		return nil, &Error{Kind: KindExternalBang, Target: resp.Header.Get("Location")}
+		return nil, &Error{Kind: KindExternalBang, Target: resp.Header.Get("Location"), Status: resp.StatusCode}
 	case resp.StatusCode == http.StatusForbidden:
 		return nil, &Error{Kind: KindFormatRefused}
 	case resp.StatusCode < 200 || resp.StatusCode > 299:

@@ -12,7 +12,6 @@ import (
 
 	"github.com/spf13/pflag"
 
-	"github.com/encador/blip/internal/build"
 	"github.com/encador/blip/internal/config"
 	"github.com/encador/blip/internal/search"
 )
@@ -90,18 +89,19 @@ func runSearch(ctx context.Context, args []string, globalURL string, globalURLSe
 		return exitOK
 	}
 	if *version {
-		fmt.Fprintf(stdout, "blip %s\ncommit %s\ndate %s\n", build.Version, build.Commit, build.Date)
-		return exitOK
+		return writeVersion(stdout)
 	}
 
-	// The post-command --url wins over the pre-command one; a flag that was
-	// passed, even empty, must still name a usable instance.
+	// A --url passed after the command word replaces the one passed before
+	// it. Either position is validated the same way: a passed --url, even
+	// empty or host-less, must name a usable instance, so a bad one in either
+	// position is exit 2 invalid_flag.
 	flagURL, flagURLSet := globalURL, globalURLSet
 	if fs.Changed("url") {
 		flagURL, flagURLSet = *url, true
 	}
-	if flagURLSet && !usableHTTPURL(flagURL) {
-		return fail(m, stderr, codeInvalidFlag, fmt.Sprintf("invalid --url %q: want an http or https URL", flagURL))
+	if !checkURLFlag(m, stderr, flagURL, flagURLSet) {
+		return exitError
 	}
 	if *limit < 1 {
 		return fail(m, stderr, codeInvalidFlag, fmt.Sprintf("invalid --limit %d: want at least 1", *limit))

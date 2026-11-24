@@ -142,44 +142,105 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 	if *version {
-		fmt.Fprintf(stdout, "blip %s\ncommit %s\ndate %s\n", build.Version, build.Commit, build.Date)
-		return exitOK
-	}
-
-	// A passed --url must be a usable http(s) URL, host included; empty means
-	// "passed but empty" and is a bad value too. An absent flag is not
-	// validated and falls through to env/state resolution.
-	if fs.Changed("url") && !usableHTTPURL(*url) {
-		return fail(m, stderr, codeInvalidFlag, fmt.Sprintf("invalid --url %q: want an http or https URL", *url))
+		return writeVersion(stdout)
 	}
 
 	positional := fs.Args()
 	if len(positional) == 0 {
+		// M1's order: a bad --url is reported before the missing command.
+		if !checkURLFlag(m, stderr, *url, fs.Changed("url")) {
+			return exitError
+		}
 		return fail(m, stderr, codeUsage, "no command given\n"+usageText)
 	}
 
 	switch positional[0] {
 	case "search":
+		// The --url validation is deferred to the command: search parses its
+		// own flagset first, so --help in either position wins over a bad
+		// --url (M1's order).
 		return runSearch(ctx, positional[1:], *url, fs.Changed("url"), m, stdout, stderr)
 	case "doctor":
 		// Commands that talk to an instance resolve the URL first; read is
 		// direct egress and instance is a later milestone, so neither does.
-		if !requireInstance(m, stderr, *url) {
-			return exitNoConfig
-		}
-		return notImplemented(m, stderr, positional[0])
+		return runStubCommand(positional[0], positional[1:], *url, fs.Changed("url"), true, m, stdout, stderr)
 	case "read":
-		return notImplemented(m, stderr, positional[0])
+		return runStubCommand(positional[0], positional[1:], *url, fs.Changed("url"), false, m, stdout, stderr)
 	case "instance":
 		if len(positional) >= 2 {
 			if positional[1] == "up" || positional[1] == "down" {
-				return notImplemented(m, stderr, "instance "+positional[1])
+				return runStubCommand("instance "+positional[1], positional[2:], *url, fs.Changed("url"), false, m, stdout, stderr)
 			}
+		}
+		if !checkURLFlag(m, stderr, *url, fs.Changed("url")) {
+			return exitError
 		}
 		return fail(m, stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", joinCommand(positional)))
 	default:
+		if !checkURLFlag(m, stderr, *url, fs.Changed("url")) {
+			return exitError
+		}
 		return fail(m, stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", positional[0]))
 	}
+}
+
+// runStubCommand runs a command with no flags of its own (read, doctor,
+// instance up|down) with M1's handling of the global flags: the arguments
+// after the command word are parsed by a globals-only flagset, interspersed
+// as the top-level one was in M1, so --help, --version, --url and an unknown
+// flag behave the same in either position. needsInstance selects the M1 flow
+// for commands that talk to an instance: resolve first, then the stub.
+func runStubCommand(name string, args []string, globalURL string, globalURLSet, needsInstance bool, m mode, stdout, stderr io.Writer) int {
+	fs := pflag.NewFlagSet("blip", pflag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.SortFlags = false
+	url := fs.String("url", "", "instance URL")
+	help := fs.Bool("help", false, "show help")
+	version := fs.Bool("version", false, "print build information")
+	if err := fs.Parse(args); err != nil {
+		return fail(m, stderr, codeInvalidFlag, err.Error())
+	}
+
+	// --help and --version are always text, and win over any --url.
+	if *help {
+		fmt.Fprint(stdout, usageText)
+		return exitOK
+	}
+	if *version {
+		return writeVersion(stdout)
+	}
+
+	// A post-word --url takes the same precedence as search's: it replaces
+	// the one parsed before the command word.
+	flagURL, flagURLSet := globalURL, globalURLSet
+	if fs.Changed("url") {
+		flagURL, flagURLSet = *url, true
+	}
+	if !checkURLFlag(m, stderr, flagURL, flagURLSet) {
+		return exitError
+	}
+	if needsInstance && !requireInstance(m, stderr, flagURL) {
+		return exitNoConfig
+	}
+	return notImplemented(m, stderr, name)
+}
+
+// writeVersion prints the --version payload, which is always text.
+func writeVersion(stdout io.Writer) int {
+	fmt.Fprintf(stdout, "blip %s\ncommit %s\ndate %s\n", build.Version, build.Commit, build.Date)
+	return exitOK
+}
+
+// checkURLFlag validates a --url that was passed, in either position. An
+// absent flag is not validated and falls through to env/state resolution; a
+// passed one, even empty or host-less, must name a usable instance and is a
+// usage error otherwise. It writes the error and reports false when bad.
+func checkURLFlag(m mode, stderr io.Writer, raw string, changed bool) bool {
+	if !changed || usableHTTPURL(raw) {
+		return true
+	}
+	fail(m, stderr, codeInvalidFlag, fmt.Sprintf("invalid --url %q: want an http or https URL", raw))
+	return false
 }
 
 // requireInstance resolves the instance URL for a command that needs one,
