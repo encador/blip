@@ -35,7 +35,7 @@ func deadURL(t *testing.T) string {
 }
 
 const readBodyPage = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Service Page</title></head>
+<html lang="en"><head><meta charset="utf-8"><title>Manual</title></head>
 <body><article>
 <h2>Service</h2>
 <p>The service handles requests with care and answers politely every single time it is called by a client.</p>
