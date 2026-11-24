@@ -99,7 +99,10 @@ func TestUnknownFlagExits2(t *testing.T) {
 	}
 }
 
-func TestHumanModeForCharDevice(t *testing.T) {
+// Pinned by job 0032: the output encoding no longer depends on stdout.
+// A character device gets the same single-line JSON error object as a
+// pipe; there is no human mode.
+func TestCharDeviceErrorIsJSON(t *testing.T) {
 	devnull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatalf("open %s: %v", os.DevNull, err)
@@ -108,14 +111,15 @@ func TestHumanModeForCharDevice(t *testing.T) {
 	var errb bytes.Buffer
 	code := runCLI(t, devnull, &errb, "frobnicate")
 	if code != 2 {
-		t.Fatalf("unknown command (human mode): exit code %d, want 2", code)
+		t.Fatalf("unknown command (char-device stdout): exit code %d, want 2", code)
 	}
-	msg := errb.String()
-	if strings.HasPrefix(strings.TrimSpace(msg), "{") {
-		t.Fatalf("char-device stdout must select human rendering, got JSON: %q", msg)
+	line := strings.TrimSpace(errb.String())
+	if strings.Count(line, "\n") != 0 {
+		t.Fatalf("stderr must be single-line: %q", errb.String())
 	}
-	if strings.TrimSpace(msg) == "" {
-		t.Fatal("unknown command: no message on stderr")
+	errCode, _ := decodeErr(t, line)
+	if errCode != "unknown_command" {
+		t.Fatalf("char-device stdout: error code %q, want the JSON object with unknown_command", errCode)
 	}
 }
 
