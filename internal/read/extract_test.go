@@ -611,3 +611,100 @@ func TestExtractBaseIsStrippedFinalURL(t *testing.T) {
 		t.Fatalf("credentials must never reach content: %q", doc.Content)
 	}
 }
+
+// Cases pinned by review 0056 (task 2 re-split: heading plain-text
+// reduction, complete spec).
+
+func headingPage(title, heading string) string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>` + title +
+		`</title></head><body><article><h2>` + heading +
+		`</h2><p>Body text with enough words to pass the threshold measure.</p></article></body></html>`
+}
+
+func extractHeading(t *testing.T, title, heading string) read.Section {
+	t.Helper()
+	doc, err := read.Extract("http://example.org/h", pageResult(headingPage(title, heading), "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("extraction must succeed: %v", err)
+	}
+	if len(doc.Outline) == 0 {
+		t.Fatalf("the heading %q must survive extraction", heading)
+	}
+	return doc.Outline[0]
+}
+
+func TestExtractUnderscoreHeadingKeptLiteral(t *testing.T) {
+	// A mid-word underscore is literal text, not an emphasis marker.
+	s := extractHeading(t, "Cfg", "config_load options")
+	if s.Title != "config_load options" {
+		t.Fatalf("title %q, want the literal underscores kept", s.Title)
+	}
+	if s.ID != "config-load-options" {
+		t.Fatalf("id %q, want config-load-options (the slug folds the underscore)", s.ID)
+	}
+}
+
+func TestExtractLoneAsteriskKeptLiteral(t *testing.T) {
+	// A lone * is arithmetic, not emphasis.
+	s := extractHeading(t, "Math", "5 * 3 arithmetic")
+	if s.Title != "5 * 3 arithmetic" {
+		t.Fatalf("title %q, want the lone asterisk kept", s.Title)
+	}
+	if s.ID != "5-3-arithmetic" {
+		t.Fatalf("id %q, want 5-3-arithmetic", s.ID)
+	}
+}
+
+func TestExtractUnmatchedBacktickKeptLiteral(t *testing.T) {
+	// A backtick with no pair is literal text.
+	s := extractHeading(t, "Keys", "Press `S to save")
+	if s.Title != "Press `S to save" {
+		t.Fatalf("title %q, want the unmatched backtick kept", s.Title)
+	}
+	if s.ID != "press-s-to-save" {
+		t.Fatalf("id %q, want press-s-to-save", s.ID)
+	}
+}
+
+func TestExtractCodeSpanWithBacktick(t *testing.T) {
+	// A code span with a doubled delimiter keeps its inner backtick.
+	s := extractHeading(t, "Code", "the ``a`b`` flag")
+	if s.Title != "the a`b flag" {
+		t.Fatalf("title %q, want the code span's text with its backtick", s.Title)
+	}
+}
+
+func TestExtractLinkDestinationWithParens(t *testing.T) {
+	// A destination with balanced parens stays inside the link; the
+	// title is the label.
+	s := extractHeading(t, "Wiki", `<a href="http://en.wikipedia.org/wiki/Foo_(bar)">Foo (bar)</a>`)
+	if s.Title != "Foo (bar)" {
+		t.Fatalf("title %q, want the link label Foo (bar)", s.Title)
+	}
+	if s.ID != "foo-bar" {
+		t.Fatalf("id %q, want foo-bar", s.ID)
+	}
+}
+
+func TestExtractEscapedBracketInLabel(t *testing.T) {
+	// An escaped bracket inside a label does not close it.
+	s := extractHeading(t, "Esc", `<a href="http://x">a]b</a>`)
+	if s.Title != "a]b" {
+		t.Fatalf("title %q, want a]b", s.Title)
+	}
+}
+
+func TestExtractBareMarkSlugFallsBack(t *testing.T) {
+	// A heading that is only a combining mark: the slug is empty and
+	// the section fallback fires.
+	doc, err := read.Extract("http://example.org/m", pageResult(headingPage("Mark", "́"), "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("extraction must succeed: %v", err)
+	}
+	if len(doc.Outline) == 0 {
+		t.Fatal("the heading must produce a section")
+	}
+	if doc.Outline[0].ID != "section" {
+		t.Fatalf("id %q, want the section fallback", doc.Outline[0].ID)
+	}
+}
