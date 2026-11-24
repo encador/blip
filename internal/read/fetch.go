@@ -40,8 +40,9 @@ const (
 )
 
 // Error is one fetch failure. Code is the taxonomy code; Target names the
-// refused redirect target for CodeRedirectBlocked in redacted form (no
-// credentials); Status carries the final HTTP status for CodeHTTPError.
+// refused redirect target for CodeRedirectBlocked in rendered form (no
+// userinfo, no fragment), or is empty when the target cannot be rendered;
+// Status carries the final HTTP status for CodeHTTPError.
 type Error struct {
 	Code    string
 	Target  string
@@ -132,7 +133,8 @@ func parseHTTPURL(raw string) (*url.URL, error) {
 func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error) {
 	u, err := parseHTTPURL(rawURL)
 	if err != nil {
-		return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("unusable URL %q: %v", rawURL, err)}
+		// The input cannot be rendered safely, so no URL text is echoed.
+		return nil, &Error{Code: CodeUnreachable, Message: "unusable URL: it is not an http(s) URL with a host"}
 	}
 
 	// One budget for the whole chain: the redirect hops are one fetch.
@@ -144,7 +146,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 	for {
 		req, err := egress.NewRequest(ctx, http.MethodGet, u.String())
 		if err != nil {
-			return nil, &Error{Code: CodeUnreachable, Message: err.Error()}
+			return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: the request could not be built", targetName(u))}
 		}
 		if referer != "" {
 			req.Header.Set("Referer", referer)
@@ -158,21 +160,21 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 				return nil, badLocationRefusal(u)
 			}
 			if errors.Is(err, egress.ErrPrivate) {
-				return nil, &Error{Code: CodeBlockedTarget, Message: fmt.Sprintf("target %s is a private address", u.Redacted())}
+				return nil, &Error{Code: CodeBlockedTarget, Message: fmt.Sprintf("target %s is a private address", targetName(u))}
 			}
-			return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: %v", u.Redacted(), err)}
+			return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: the request failed", targetName(u))}
 		}
 
 		location := resp.Header.Get("Location")
 		if isRedirect(resp.StatusCode) && location != "" {
 			next, perr := u.Parse(location)
 			resp.Body.Close()
-			if perr != nil {
+			if perr != nil || next.Hostname() == "" {
 				return nil, badLocationRefusal(u)
 			}
 			hops++
 			if hops > maxHops {
-				return nil, &Error{Code: CodeRedirectBlocked, Target: targetName(next), Message: fmt.Sprintf("refused hop %d: at most %d redirects are followed", hops, maxHops)}
+				return nil, &Error{Code: CodeRedirectBlocked, Target: targetName(next), Message: fmt.Sprintf("refused hop %d to %s: at most %d redirects are followed", hops, targetName(next), maxHops)}
 			}
 			if reason := f.refuseHop(u, next); reason != "" {
 				return nil, &Error{Code: CodeRedirectBlocked, Target: targetName(next), Message: reason}
@@ -190,15 +192,15 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 		// never buffered and the cap never applies to it.
 		if resp.StatusCode < 200 || resp.StatusCode > 299 {
 			resp.Body.Close()
-			return nil, &Error{Code: CodeHTTPError, Status: resp.StatusCode, Message: fmt.Sprintf("%s: status %d", u.Redacted(), resp.StatusCode)}
+			return nil, &Error{Code: CodeHTTPError, Status: resp.StatusCode, Message: fmt.Sprintf("%s: status %d", targetName(u), resp.StatusCode)}
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, bodyCap+1))
 		resp.Body.Close()
 		if err != nil {
-			return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: %v", u.Redacted(), err)}
+			return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: the response body could not be read", targetName(u))}
 		}
 		if len(body) > bodyCap {
-			return nil, &Error{Code: CodeTooLarge, Message: fmt.Sprintf("%s: body exceeds %d bytes", u.Redacted(), bodyCap)}
+			return nil, &Error{Code: CodeTooLarge, Message: fmt.Sprintf("%s: body exceeds %d bytes", targetName(u), bodyCap)}
 		}
 		return &FetchResult{
 			FinalURL:    u.String(),
@@ -225,20 +227,35 @@ func (f *Fetcher) refuseHop(cur, next *url.URL) string {
 	return ""
 }
 
-// targetName renders a URL for an error without its userinfo: scheme, host,
-// port and path only. url.Redacted keeps the username, which can itself be a
-// bearer token, so the userinfo is dropped entirely rather than masked.
+// targetName renders a URL for an error as scheme://host[:port]/path[?query],
+// with no userinfo and no fragment. url.Redacted keeps the username, which can
+// itself be a bearer token, so the userinfo is dropped entirely rather than
+// masked. The query stays so a refused hop can still be fetched explicitly; a
+// fragment is never transmitted, so it is dropped. A path-less URL renders the
+// canonical trailing-slash form; a URL with no host renders nothing (the raw
+// input may carry credentials, so it is never a fallback).
 func targetName(u *url.URL) string {
-	return u.Scheme + "://" + u.Host + u.EscapedPath()
+	if u.Hostname() == "" {
+		return ""
+	}
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	name := u.Scheme + "://" + u.Host + path
+	if u.RawQuery != "" {
+		name += "?" + u.RawQuery
+	}
+	return name
 }
 
-// badLocationRefusal is the one refusal for a Location that does not parse:
-// redirect_blocked, no target (the raw header may carry credentials) and a
-// message that names only the referring URL.
+// badLocationRefusal is the one refusal for a Location that does not parse or
+// names no host: redirect_blocked, no target (the raw header may carry
+// credentials) and a message that names only the referring URL.
 func badLocationRefusal(cur *url.URL) *Error {
 	return &Error{
 		Code:    CodeRedirectBlocked,
-		Message: fmt.Sprintf("refusing redirect from %s: the Location header is malformed", targetName(cur)),
+		Message: fmt.Sprintf("refusing redirect from %s: the redirect target is not usable", targetName(cur)),
 	}
 }
 
