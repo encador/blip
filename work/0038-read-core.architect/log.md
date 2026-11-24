@@ -38,6 +38,10 @@ Blocked: -
 - dispatch: 0043 review-t0042 from d67e994 - the tree was clean; on return the tree held only its log; both findings accepted (holes in my own redaction rule: Redacted() keeps usernames, and the unparseable-Location branch echoes raw text), all four uncovered cases pinned
 - commit: a61259f review 0043 log; e30e390 the six pins - two fail against 0042 (userinfo survives, raw unparseable Location), four pin already-correct behaviour
 - changed: work/0044-fix-review-0043.worker/job.md - second fix-forward; the decision sharpened: Target/Message never carry userinfo at all (Redacted() was my under-specification - the host is the name the agent needs), and an unparseable Location is refused without echoing raw text
+- dispatch: 0044 fix-review-0043 from ba06e98 - the tree was clean; checks clean on return (exactly the job file plus its log, rev-count 0); the worker found net/http parses Location before CheckRedirect, so the malformed-Location routing had to catch the client-level parse failure too
+- ran: acceptance - go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 - fully green, both named cases included
+- commit: 790e13b second fix-forward (worker 0044's changes + log); diff at /tmp/0044/diff.patch (85 lines)
+- changed: work/0045-review-t0044.review/job.md - review of the second fix
 ## Decisions
 - D1: read's stdout payload is an array always, one object per URL, whatever the count; single-URL failure is the stderr error object with empty stdout. User decision 2026-11-24 - same family as 0032's JSON-always: one shape per command, no consumer-side branching. Alternative discarded: bare object for single (human-eyeball convenience, and that reader was established not to exist in 0032).
 - D2: `paywall` is reserved, never emitted in v1; paywalled pages surface as whatever a plain fetch yields. User decision 2026-11-24, overriding my draft's prose-marker heuristic - their counterargument was better: markers false-positive on CTA-only pages and miss teaser-bearing paywalls; the isAccessibleForFree declaration alternative covers too few pages to be worth code. Phase 0 edits DESIGN to mark the reservation.
