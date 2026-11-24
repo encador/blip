@@ -6,7 +6,7 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 
 | id | milestone | scope | status |
 |---|---|---|---|
-| M1 | Skeleton & configuration | CLI dispatch, `--help`/`--version`, config precedence, egress client | open |
+| M1 | Skeleton & configuration | CLI dispatch, `--help`/`--version`, config precedence, egress client | done |
 | M2 | `search` | full search command per DESIGN §6 | open |
 | M3 | `read` core | fetch, redirect policy, extraction, truncation, multi-URL per DESIGN §7 | open |
 | M4 | `read` views | `--outline`, `--section`, `--for`, `--links` per DESIGN §7 | open |

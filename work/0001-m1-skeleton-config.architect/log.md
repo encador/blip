@@ -1,12 +1,12 @@
 ---
-status: working
+status: done
 ---
 ## State
 Base: 302c29b
 Dispatch: -
-Milestones: M1 active; M2–M6 remaining
+Milestones: M1 done; M2–M6 remaining
 Done: task 1 (0002, commit b4f4107; review 0003 triaged, cases at 4940c92); task 2 (0004 + fix-forwards 0006/0008, commits 8d0a5c6/b59f898/64c09e4; reviews 0005/0007/0009 triaged, cases at 76e2329/e489bdf/2795d94 and the 0009 pins); task 3 (0010 + fix-forward 0012, commits 912494c/d2615a6; reviews 0011/0013 triaged, cases at 83d2124/febd198)
-Remaining: milestone close
+Remaining: -
 Tree: clean
 Blocked: -
 ## Work
@@ -45,3 +45,5 @@ Blocked: -
 - D3: 0004 worker + 0005 review — rejected on two cases, fixed forward as 0006. Evidence: 8d0a5c6; probes confirmed review findings 1 and 2 (--url=http:// and --url= accepted as flag source instead of exit 2). Findings 3 (env/state unvalidated) and 4 (unreadable state -> generic hint) discarded: both are decided M1 behaviour (env/state fail terminally at request time; state surfacing is M5 doctor's job). Uncovered: HOME fallback, bad-flag-beats-env, doctor-exits-4, directory-state pinned and green; read-does-not-resolve deferred to M3 — pinning not_implemented would freeze transitional surface. Decision: a flag that was passed, empty or host-less, is exit 2 invalid_flag (pflag Visit distinguishes present from unset); a silent destination change is the one behaviour blip must never have.
 - D4: 0010 worker + 0011 review + 0012 fix + 0013 review — accepted. Evidence: 912494c, d2615a6; full suite green. Review 0011: finding 1 discarded (raw-spelling dial is the same destination, fails closed, unicode hosts fail DNS in every Go client); finding 2 accepted (whole-host fallback broke IDNA equivalence for mixed hosts) → per-label fix 0012. Review 0013: finding discarded (probe refuted as stated; residual is fails-closed and undialable), four boundary cases pinned green. Decision: three IDNA rounds (0010, 0012, plus 0013's discarded edge) is the limit — any further normalisation refinement is a contract change with a DECISIONS entry, not another quiet fix.
 - D5: DESIGN.md §3/§4 amended at close with M1's decided contract details; four DECISIONS.md entries added. Why: M2+ tests against these shapes (error JSON, code registry, --url validation, state fall-through); leaving them only in the log would make the contract unenforceable. Alternative: leaving DESIGN silent — rejected.
+- ran: closing run -> go build/vet/gofmt clean, go test ./... -count=1 all four packages ok; CLI acceptance: --version three lines, --help piped is text, search x unconfigured exits 4 with the no_url hint, env resolution reaches the stub
+- commit: closing commit (PLAN.md M1 row done, this log status: done)
