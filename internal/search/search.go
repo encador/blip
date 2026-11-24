@@ -2,12 +2,35 @@
 // mapping, response verification and sanitising (DESIGN §6). It builds its
 // own egress client from the base URL's host, never follows redirects, and
 // never dials outside the instance's host.
-//
-// This file is the compile stub for the task 1 test freeze: the types and
-// signatures the frozen tests need, with no behaviour.
 package search
 
-import "context"
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/encador/blip/internal/egress"
+)
+
+// errBadScheme and errNoHost reject a base URL the client cannot search.
+var (
+	errBadScheme = errors.New("search: base URL scheme must be http or https")
+	errNoHost    = errors.New("search: base URL has no host")
+)
+
+// dialTimeout and requestTimeout are the client's own bounds (DESIGN §6):
+// one second to connect, thirty seconds for the whole call.
+const (
+	dialTimeout    = 1 * time.Second
+	requestTimeout = 30 * time.Second
+)
+
+// defaultLimit is the result count when Params.Limit is 0.
+const defaultLimit = 10
 
 // ErrorKind classifies a failed search; the CLI maps it to an exit code
 // and a JSON error code.
@@ -76,8 +99,122 @@ type Envelope struct {
 	UnknownBangs        []string   `json:"unknown_bangs"`
 }
 
+// rawEnvelope is the subset of the upstream format=json response the
+// client reads; every other key is dropped by not being decoded.
+type rawEnvelope struct {
+	Query               string      `json:"query"`
+	Results             []rawResult `json:"results"`
+	UnresponsiveEngines [][]string  `json:"unresponsive_engines"`
+}
+
+// rawResult is one upstream result. SearXNG returns many UI-only keys;
+// only these survive into Result.
+type rawResult struct {
+	Title         string   `json:"title"`
+	URL           string   `json:"url"`
+	Content       string   `json:"content"`
+	Engines       []string `json:"engines"`
+	PublishedDate any      `json:"publishedDate"`
+	Score         float64  `json:"score"`
+}
+
 // Do performs one search against the SearXNG instance at base and returns
 // the sanitised envelope. All failures are *Error values.
 func Do(ctx context.Context, base string, p Params) (*Envelope, error) {
-	return nil, nil
+	endpoint, host, err := searchURL(base, p)
+	if err != nil {
+		return nil, &Error{Kind: KindUnreachable}
+	}
+
+	req, err := egress.NewRequest(ctx, http.MethodGet, endpoint)
+	if err != nil {
+		return nil, &Error{Kind: KindUnreachable}
+	}
+
+	client := egress.NewWithTimeout(dialTimeout, requestTimeout, host)
+	// A 3xx is an external bang reported to the caller, never a fetch:
+	// the Location host is outside the egress rule and must not be dialled.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		// Dial/connect failure, egress refusal, or the context deadline.
+		return nil, &Error{Kind: KindUnreachable}
+	}
+	defer resp.Body.Close()
+
+	switch {
+	case resp.StatusCode >= 300 && resp.StatusCode < 400:
+		return nil, &Error{Kind: KindExternalBang, Target: resp.Header.Get("Location")}
+	case resp.StatusCode == http.StatusForbidden:
+		return nil, &Error{Kind: KindFormatRefused}
+	case resp.StatusCode < 200 || resp.StatusCode > 299:
+		return nil, &Error{Kind: KindHTTPError, Status: resp.StatusCode}
+	}
+
+	var raw rawEnvelope
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		// A 2xx that is not a usable format=json response means the
+		// instance did not answer a search.
+		return nil, &Error{Kind: KindUnreachable}
+	}
+
+	env := &Envelope{
+		Schema:              1,
+		Query:               raw.Query,
+		Results:             make([]Result, 0, len(raw.Results)),
+		UnresponsiveEngines: raw.UnresponsiveEngines,
+		UnknownBangs:        unknownBangs(raw.Query),
+	}
+	if env.UnresponsiveEngines == nil {
+		// The CLI emits the envelope verbatim: an empty list, never null.
+		env.UnresponsiveEngines = [][]string{}
+	}
+
+	limit := p.Limit
+	if limit == 0 {
+		limit = defaultLimit
+	}
+	if limit < 0 {
+		limit = 0
+	}
+
+	for _, r := range raw.Results {
+		env.Results = append(env.Results, sanitiseResult(r))
+	}
+	if len(env.Results) > limit {
+		env.Results = env.Results[:limit]
+	}
+
+	return env, nil
+}
+
+// searchURL builds the endpoint for one call: <base>/search with the query
+// percent-encoded and the optional time_range, and returns the instance
+// host the egress rule is built from.
+func searchURL(base string, p Params) (endpoint, host string, err error) {
+	u, err := url.Parse(base)
+	if err != nil {
+		return "", "", err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", "", errBadScheme
+	}
+	if u.Hostname() == "" {
+		return "", "", errNoHost
+	}
+
+	u.Path = strings.TrimSuffix(u.Path, "/") + "/search"
+	values := url.Values{}
+	values.Set("q", p.Query)
+	values.Set("format", "json")
+	if p.TimeRange != "" {
+		values.Set("time_range", p.TimeRange)
+	}
+	u.RawQuery = values.Encode()
+	u.Fragment = ""
+
+	return u.String(), u.Hostname(), nil
 }

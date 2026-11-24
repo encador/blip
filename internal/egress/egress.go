@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"golang.org/x/net/idna"
 
@@ -70,6 +71,30 @@ func New(hosts ...string) *http.Client {
 		},
 	}
 	return &http.Client{Transport: transport}
+}
+
+// NewWithTimeout is New with the connect timeout dial and the overall
+// per-request timeout total (DESIGN §6: dial 1 s, whole call 30 s). The
+// rule, the proxy refusal and the dialer check are the same as New's; New
+// itself is unchanged.
+func NewWithTimeout(dial, total time.Duration, hosts ...string) *http.Client {
+	rule := Rule{Hosts: append([]string(nil), hosts...)}
+	dialer := &net.Dialer{Timeout: dial}
+	transport := &http.Transport{
+		// No proxy: HTTP(S)_PROXY must not divert or break a request.
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("egress: bad dial address %q: %w", addr, err)
+			}
+			if !rule.Allows(host) {
+				return nil, fmt.Errorf("egress: host %q is outside the rule", host)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
+		},
+	}
+	return &http.Client{Transport: transport, Timeout: total}
 }
 
 // NewRequest builds a request that carries blip's User-Agent
