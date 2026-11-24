@@ -719,6 +719,109 @@ func TestFetchUnreachableKeepsQueryDropsFragment(t *testing.T) {
 	}
 }
 
+// Cases pinned by review 0049 (0048 triage): pins of already-decided
+// behaviour the reviews questioned.
+
+func TestNewFetcherUnparseableNamedURLCleanly(t *testing.T) {
+	// The parse-failure branch of the constructor, credentialed: index
+	// and reason, never parser text or the input.
+	_, err := read.NewFetcher(true, "http://user:pw@127.0.0.1:notaport/x")
+	if err == nil {
+		t.Fatal("an unparseable named URL must be an error")
+	}
+	if strings.Contains(err.Error(), "pw") || strings.Contains(err.Error(), "notaport") {
+		t.Fatalf("the error must not echo input or parser text, got %q", err)
+	}
+	if !strings.Contains(err.Error(), "named URL 1") {
+		t.Fatalf("the error must name the failing URL's index, got %q", err)
+	}
+}
+
+func TestNewFetcherNamesSecondURL(t *testing.T) {
+	// The index is 1-based: a bad second URL names URL 2.
+	srv := httptest.NewServer(&probe{})
+	defer srv.Close()
+	_, err := read.NewFetcher(true, srv.URL, "ftp://user:pw@example.org/x")
+	if err == nil {
+		t.Fatal("a bad second named URL must be an error")
+	}
+	if !strings.Contains(err.Error(), "named URL 2") {
+		t.Fatalf("the error must name URL 2 (1-based), got %q", err)
+	}
+	if strings.Contains(err.Error(), "pw") {
+		t.Fatalf("the error must not echo the input, got %q", err)
+	}
+}
+
+func TestFetchFinalURLKeepsFragmentNoRedirect(t *testing.T) {
+	// final_url renders through the same userinfo-stripping form even
+	// when no redirect was followed.
+	p := &probe{body: []byte("ok")}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Sprintf("http://user:pw@127.0.0.1:%s/x#f", u.Port())
+
+	f := mustFetcher(t, raw)
+	res, ferr := f.Fetch(context.Background(), raw)
+	if ferr != nil {
+		t.Fatalf("fetch must succeed: %v", ferr)
+	}
+	want := fmt.Sprintf("http://127.0.0.1:%s/x#f", u.Port())
+	if res.FinalURL != want {
+		t.Fatalf("final_url %q, want %q", res.FinalURL, want)
+	}
+}
+
+func TestFetchFinalURLPathLessAsFetched(t *testing.T) {
+	// A path-less URL renders as fetched, without a forced trailing
+	// slash - error targets canonicalise to "/", final_url does not.
+	first := &probe{}
+	srv1 := httptest.NewServer(first)
+	defer srv1.Close()
+	u, err := url.Parse(srv1.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.next = fmt.Sprintf("http://user:pw@127.0.0.1:%s", u.Port())
+
+	f := mustFetcher(t, srv1.URL+"/a")
+	res, ferr := f.Fetch(context.Background(), srv1.URL+"/a")
+	if ferr != nil {
+		t.Fatalf("an in-site path-less hop must be followed: %v", ferr)
+	}
+	want := fmt.Sprintf("http://127.0.0.1:%s", u.Port())
+	if res.FinalURL != want {
+		t.Fatalf("final_url %q, want %q (as fetched, no forced slash)", res.FinalURL, want)
+	}
+}
+
+func TestFetchFinalURLKeepsFragmentVerbatim(t *testing.T) {
+	// The decided split: error targets drop fragments, final_url keeps
+	// them (informational, never transmitted anywhere).
+	first := &probe{}
+	srv1 := httptest.NewServer(first)
+	defer srv1.Close()
+	u, err := url.Parse(srv1.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.next = fmt.Sprintf("http://user:pw@127.0.0.1:%s/b?q=1#access_token=s3cret", u.Port())
+
+	f := mustFetcher(t, srv1.URL+"/a")
+	res, ferr := f.Fetch(context.Background(), srv1.URL+"/a")
+	if ferr != nil {
+		t.Fatalf("an in-site credentialed hop must be followed: %v", ferr)
+	}
+	want := fmt.Sprintf("http://127.0.0.1:%s/b?q=1#access_token=s3cret", u.Port())
+	if res.FinalURL != want {
+		t.Fatalf("final_url %q, want %q", res.FinalURL, want)
+	}
+}
+
 // Cases pinned by review 0043 (fix-forward triage).
 
 func TestFetchRedactsUserInfoEntirely(t *testing.T) {
