@@ -1,13 +1,13 @@
 ---
-status: working
+status: done
 ---
 ## State
 Base: 2431b671a2ac468494cc5a9cebad2defca319f48
 Dispatch: -
-Milestones: M1 done, M2 done, contract change done; M3 active, M4–M6 remaining
-Done: phase 0 contract edits; task 1 accepted (0040 + fixes 0042/0044, re-split 0046 + fix 0048; reviews 0041/0043/0045/0047/0049)
-Remaining: task 2 (extraction/truncation); task 3 (CLI multi-URL); closing
-Tree: dirty (log updates, uncommitted)
+Milestones: M1 done, M2 done, contract change done; M3 done; M4-M6 remaining
+Done: phase 0 contract edits; task 1 (0040 via 0039, fixes 0042/0044, re-split 0046, fix 0048; reviews 0041/0043/0045/0047/0049); task 2 (0051 via 0050, fix 0053, fix 0055, re-split 0057; reviews 0052/0054/0056/0058); task 3 (0059, fix 0061; reviews 0060/0062); closing run green
+Remaining: -
+Tree: clean
 Blocked: -
 ## Work
 - read: DESIGN.md §3/§5/§7/§11/§12, PLAN.md rows, DECISIONS.md, internal/cli/cli.go, internal/cli/search.go, internal/search/search.go, internal/egress/egress.go, internal/cli/search_test.go, internal/testutil/testutil.go - grounded the M3 draft in code, not just the plan documents
@@ -122,3 +122,7 @@ Blocked: -
 - changed: work/0062-review-t0061.review/job.md - review of the fix
 - dispatch: 0062 review-t0061 from be893ec - the tree was clean; on return the tree held only its log; both findings resolve to pins (NewFetcher, outside the reviewer's files, rejects the empty string and the bare dash - verified by running the proposed cases)
 - D14: 0061 worker + 0062 review - task 3 ACCEPTED. Five edge pins all green against 0061, no defects found: the trim rule's behaviour was already correct end to end; the reviewer's uncertainty was about a body outside its patch, and running the cases settled it. Evidence: the five pins (all green on my own run), 0062 log.
+- ran: closing run go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 -> fully green
+- ran: live smoke - /tmp/blip read https://example.org/ -> exit 3 needs_js (a 150-char scripted page: the taxonomy firing live, wrong fixture for the smoke); /tmp/blip read https://en.wikipedia.org/wiki/Go_(programming_language) -> exit 0, one-element array, markdown with complete outline, final_url correct, 4 of 5 sections dropped with the exact marker over an undroppable lead (the pinned oversize-first-section shape on a real page)
+- commit: closing commit (this log status: done, PLAN M3 row done)
+- D15: M3 closed. Every defect the reviews found in this run traces to my own frozen pins or job texts: three unsatisfiable fixtures (the probe self-redirect, the title-duplicate headings Big/Docs/Service Page - one readability rule, hit three times), one contradictory threshold rule (0050's block), one missing file in a write scope (0039), one misconceived pin (the escaped-hash markdown-internal edge). The workers' scope violations: zero; every worker stopped and asked when the contract was wrong. The re-split remedy worked twice (0046 safe-error-rendering, 0057 plain-heading-text) where three fix rounds showed a repeating failure. Evidence: this log, green suite.

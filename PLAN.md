@@ -8,7 +8,7 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 |---|---|---|---|
 | M1 | Skeleton & configuration | CLI dispatch, `--help`/`--version`, config precedence, egress client | done |
 | M2 | `search` | full search command per DESIGN §6 | done |
-| M3 | `read` core | fetch, redirect policy, extraction, truncation, multi-URL per DESIGN §7 | open |
+| M3 | `read` core | fetch, redirect policy, extraction, truncation, multi-URL per DESIGN §7 | done |
 | M4 | `read` views | `--outline`, `--section`, `--for`, `--links` per DESIGN §7 | open |
 | M5 | `doctor` | offline diagnosis + `--probe` per DESIGN §8 | open |
 | M6 | `instance up\|down` | runtime backends, settings provisioning, state, lock per DESIGN §9–10 | open |
