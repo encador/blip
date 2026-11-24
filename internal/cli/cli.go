@@ -144,9 +144,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 
-	// A --url value without an http/https scheme is a bad flag value; the
-	// flag is optional, so only a present-and-unusable value fails here.
-	if *url != "" && !hasHTTPScheme(*url) {
+	// A passed --url must be a usable http(s) URL, host included; empty means
+	// "passed but empty" and is a bad value too. An absent flag is not
+	// validated and falls through to env/state resolution.
+	if fs.Changed("url") && !usableHTTPURL(*url) {
 		return fail(m, stderr, codeInvalidFlag, fmt.Sprintf("invalid --url %q: want an http or https URL", *url))
 	}
 
@@ -187,13 +188,17 @@ func requireInstance(m mode, stderr io.Writer, flagURL string) bool {
 	return false
 }
 
-// hasHTTPScheme reports whether raw carries an http or https scheme.
-func hasHTTPScheme(raw string) bool {
+// usableHTTPURL reports whether raw parses and carries an http or https
+// scheme and a non-empty host, i.e. whether it can name an instance.
+func usableHTTPURL(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return false
 	}
-	return u.Scheme == "http" || u.Scheme == "https"
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return u.Host != ""
 }
 
 // notImplemented is the transitional body of every command in this task.
