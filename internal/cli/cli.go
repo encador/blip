@@ -74,7 +74,10 @@ func fail(stderr io.Writer, code, message string) int {
 func failAs(stderr io.Writer, exitCode int, code, message string) int {
 	payload, err := json.Marshal(errorPayload{Error: errorBody{Code: code, Message: message}})
 	if err != nil {
-		fmt.Fprintf(stderr, "blip: %s\n", message)
+		// Unreachable (a struct of two strings always marshals), but even this
+		// path emits a single-line JSON object rather than text. The code is
+		// one of the constants above, so %q yields a JSON string.
+		fmt.Fprintf(stderr, `{"error":{"code":%q,"message":"blip internal: error rendering failed"}}`+"\n", code)
 		return exitCode
 	}
 	fmt.Fprintf(stderr, "%s\n", payload)
