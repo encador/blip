@@ -172,16 +172,49 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				return runStubCommand("instance "+positional[1], positional[2:], *url, fs.Changed("url"), false, m, stdout, stderr)
 			}
 		}
-		if !checkURLFlag(m, stderr, *url, fs.Changed("url")) {
-			return exitError
-		}
-		return fail(m, stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", joinCommand(positional)))
+		return runUnknownCommand(positional[:1], positional[1:], *url, fs.Changed("url"), m, stdout, stderr)
 	default:
-		if !checkURLFlag(m, stderr, *url, fs.Changed("url")) {
-			return exitError
-		}
-		return fail(m, stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", positional[0]))
+		return runUnknownCommand(positional[:1], positional[1:], *url, fs.Changed("url"), m, stdout, stderr)
 	}
+}
+
+// runUnknownCommand reports an unknown command with M1's handling of the
+// global flags: the arguments after the command word are parsed by a
+// globals-only interspersed flagset, so --help, --version, --url and an
+// unknown flag behave the same in either position. Help and version win over
+// URL validation; a bad URL wins over the unknown command, as M1's top-level
+// parse did. The error names the command words only, never the flags.
+func runUnknownCommand(command []string, args []string, globalURL string, globalURLSet bool, m mode, stdout, stderr io.Writer) int {
+	fs := pflag.NewFlagSet("blip", pflag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.SortFlags = false
+	url := fs.String("url", "", "instance URL")
+	help := fs.Bool("help", false, "show help")
+	version := fs.Bool("version", false, "print build information")
+	if err := fs.Parse(args); err != nil {
+		return fail(m, stderr, codeInvalidFlag, err.Error())
+	}
+
+	// --help and --version are always text, and win over any --url.
+	if *help {
+		fmt.Fprint(stdout, usageText)
+		return exitOK
+	}
+	if *version {
+		return writeVersion(stdout)
+	}
+
+	// A post-word --url takes the same precedence as search's: it replaces
+	// the one parsed before the command word.
+	flagURL, flagURLSet := globalURL, globalURLSet
+	if fs.Changed("url") {
+		flagURL, flagURLSet = *url, true
+	}
+	if !checkURLFlag(m, stderr, flagURL, flagURLSet) {
+		return exitError
+	}
+	name := joinCommand(append(append([]string{}, command...), fs.Args()...))
+	return fail(m, stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", name))
 }
 
 // runStubCommand runs a command with no flags of its own (read, doctor,
