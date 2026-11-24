@@ -88,10 +88,12 @@ func NewFetcherWithTLSRoot(rootCAs *x509.CertPool, allowPrivate bool, namedURLs 
 // hosts and builds the one client every fetch of the call shares.
 func newFetcher(rootCAs *x509.CertPool, useTLSRoot, allowPrivate bool, namedURLs []string) (*Fetcher, error) {
 	hosts := make([]string, 0, len(namedURLs))
-	for _, raw := range namedURLs {
+	for i, raw := range namedURLs {
 		u, err := parseHTTPURL(raw)
 		if err != nil {
-			return nil, fmt.Errorf("read: named URL %q: %w", raw, err)
+			// The raw input may carry credentials, so the error names
+			// the argument by position and the reason, nothing more.
+			return nil, fmt.Errorf("read: named URL %d is not a usable http(s) URL", i+1)
 		}
 		hosts = append(hosts, u.Hostname())
 	}
@@ -203,7 +205,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 			return nil, &Error{Code: CodeTooLarge, Message: fmt.Sprintf("%s: body exceeds %d bytes", targetName(u), bodyCap)}
 		}
 		return &FetchResult{
-			FinalURL:    u.String(),
+			FinalURL:    finalURLName(u),
 			Status:      resp.StatusCode,
 			ContentType: resp.Header.Get("Content-Type"),
 			Body:        body,
@@ -247,6 +249,16 @@ func targetName(u *url.URL) string {
 		name += "?" + u.RawQuery
 	}
 	return name
+}
+
+// finalURLName renders the URL after the chain for FetchResult.FinalURL:
+// the URL with its userinfo stripped and everything else intact — path,
+// query and fragment. A fragment is informational and never transmitted,
+// but final_url reports the URL as it was named.
+func finalURLName(u *url.URL) string {
+	c := *u
+	c.User = nil
+	return c.String()
 }
 
 // badLocationRefusal is the one refusal for a Location that does not parse or
