@@ -115,9 +115,8 @@ func TestSearchPipedJSON(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("search: exit code %d, want 0", code)
 	}
-	if code, message := decodeErr(t, strings.TrimSpace(errb.String())); errb.Len() > 0 {
-		_ = code
-		t.Fatalf("search wrote to stderr: %q (%s)", errb.String(), message)
+	if want := "blip: unknown bang \"!gihub\" searched as text\n"; errb.String() != want {
+		t.Fatalf("search stderr:\n got: %q\nwant: %q (the bang warning, nothing else)", errb.String(), want)
 	}
 	blob := out.String()
 	if strings.Count(blob, "\n") != 1 || !strings.HasSuffix(blob, "\n") {
@@ -168,8 +167,10 @@ func TestSearchURLsMode(t *testing.T) {
 		if out.String() != want {
 			t.Fatalf("--urls piped: stdout %q, want %q", out.String(), want)
 		}
-		if errb.Len() != 0 {
-			t.Fatalf("--urls piped wrote to stderr: %q", errb.String())
+		// Warnings are independent of the output mode of stdout: the
+		// canned fixture's unknown bang still warns on stderr.
+		if w := "blip: unknown bang \"!gihub\" searched as text\n"; errb.String() != w {
+			t.Fatalf("--urls piped stderr:\n got: %q\nwant: %q", errb.String(), w)
 		}
 	})
 
@@ -204,7 +205,9 @@ func TestSearchHumanRendering(t *testing.T) {
 	}
 
 	var want strings.Builder
-	want.WriteString("nerdctl — 3 results\n")
+	// The header carries the echoed query, bangs included: what was
+	// actually searched is what the header says.
+	want.WriteString("!gihub nerdctl — 3 results\n")
 	want.WriteString("1. nerdctl\n")
 	want.WriteString("    https://example.com/nerdctl\n")
 	want.WriteString("    Docker-compatible CLI for containerd.\n")
