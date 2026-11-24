@@ -594,6 +594,131 @@ func TestFetchTargetKeepsQueryDropsFragment(t *testing.T) {
 	}
 }
 
+// Cases pinned by review 0047 (safe-rendering triage).
+
+func TestNewFetcherRejectsBadURLCleanly(t *testing.T) {
+	// The constructor's error names which URL failed and why - never
+	// the raw input, which may carry credentials.
+	_, err := read.NewFetcher(true, "ftp://user:pw@example.org/x")
+	if err == nil {
+		t.Fatal("a non-http(s) named URL must be an error")
+	}
+	if strings.Contains(err.Error(), "user:pw") || strings.Contains(err.Error(), "ftp://") {
+		t.Fatalf("the constructor's error must not echo the raw input, got %q", err)
+	}
+}
+
+func TestFetchHopLimitNamesRenderedSixthHop(t *testing.T) {
+	// The sixth hop's own Location is credentialed: the refusal names
+	// the hop count and the rendered target, never the credentials.
+	mux := http.NewServeMux()
+	for i := 0; i < 5; i++ {
+		i := i
+		mux.HandleFunc(fmt.Sprintf("/d%d", i), func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, fmt.Sprintf("/d%d", i+1), http.StatusFound)
+		})
+	}
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	mux.HandleFunc("/d5", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://user:pw@127.0.0.1/x", http.StatusFound)
+	})
+
+	f := mustFetcher(t, srv.URL+"/d0")
+	_, ferr := f.Fetch(context.Background(), srv.URL+"/d0")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeRedirectBlocked {
+		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	}
+	if !strings.Contains(rerr.Message, "6") {
+		t.Fatalf("the refusal must name the hop count: %q", rerr.Message)
+	}
+	if rerr.Target != "http://127.0.0.1/x" {
+		t.Fatalf("Target must be the rendered sixth hop, got %q", rerr.Target)
+	}
+	if strings.Contains(rerr.Message, "pw") {
+		t.Fatalf("Message must not carry credentials, got %q", rerr.Message)
+	}
+}
+
+func TestFetchRefusesNonHTTPLocationCleanly(t *testing.T) {
+	// A non-http(s) in-site Location with credentials: refused, target
+	// rendered without the credentials.
+	first := &probe{}
+	srv1 := httptest.NewServer(first)
+	defer srv1.Close()
+	first.next = "ftp://user:pw@127.0.0.1/x"
+
+	f := mustFetcher(t, srv1.URL+"/start")
+	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeRedirectBlocked {
+		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	}
+	if rerr.Target != "ftp://127.0.0.1/x" {
+		t.Fatalf("Target must be the rendered non-http target, got %q", rerr.Target)
+	}
+	if strings.Contains(rerr.Target+rerr.Message, "pw") {
+		t.Fatalf("no credentials in error output - Target %q Message %q", rerr.Target, rerr.Message)
+	}
+}
+
+func TestFetchUnreachableNamedURLRendered(t *testing.T) {
+	// A credentialed named URL that cannot be reached: the message
+	// names the rendered URL only.
+	f := mustFetcher(t, "http://user:pw@127.0.0.1:1/x")
+	_, ferr := f.Fetch(context.Background(), "http://user:pw@127.0.0.1:1/x")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeUnreachable {
+		t.Fatalf("code %q, want unreachable", rerr.Code)
+	}
+	if !strings.Contains(rerr.Message, "http://127.0.0.1:1/x") {
+		t.Fatalf("Message must name the rendered URL, got %q", rerr.Message)
+	}
+	if strings.Contains(rerr.Message, "pw") {
+		t.Fatalf("Message must not carry credentials, got %q", rerr.Message)
+	}
+}
+
+func TestFetchFinalURLStripsUserinfo(t *testing.T) {
+	// A credentialed but in-site hop is followed: final_url reports the
+	// URL with userinfo stripped (the fragment is informational and
+	// stays).
+	first := &probe{}
+	srv1 := httptest.NewServer(first)
+	defer srv1.Close()
+	u, err := url.Parse(srv1.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.next = fmt.Sprintf("http://user:pw@127.0.0.1:%s/b#sec", u.Port())
+
+	f := mustFetcher(t, srv1.URL+"/a")
+	res, ferr := f.Fetch(context.Background(), srv1.URL+"/a")
+	if ferr != nil {
+		t.Fatalf("an in-site credentialed hop must be followed: %v", ferr)
+	}
+	want := fmt.Sprintf("http://127.0.0.1:%s/b#sec", u.Port())
+	if res.FinalURL != want {
+		t.Fatalf("final_url %q, want %q", res.FinalURL, want)
+	}
+}
+
+func TestFetchUnreachableKeepsQueryDropsFragment(t *testing.T) {
+	f := mustFetcher(t, "http://127.0.0.1:1/x?token=abc#frag")
+	_, ferr := f.Fetch(context.Background(), "http://127.0.0.1:1/x?token=abc#frag")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeUnreachable {
+		t.Fatalf("code %q, want unreachable", rerr.Code)
+	}
+	if !strings.Contains(rerr.Message, "?token=abc") {
+		t.Fatalf("Message must keep the query, got %q", rerr.Message)
+	}
+	if strings.Contains(rerr.Message, "#frag") {
+		t.Fatalf("Message must drop the fragment, got %q", rerr.Message)
+	}
+}
+
 // Cases pinned by review 0043 (fix-forward triage).
 
 func TestFetchRedactsUserInfoEntirely(t *testing.T) {
