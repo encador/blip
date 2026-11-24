@@ -13,5 +13,8 @@ Blocked: -
 - read: DESIGN.md §2–§5, §11, §12; PLAN.md M1; main.go; go.mod; worker/reviewer role files
 - ran: go get pflag/x/net probe in /tmp/depcheck -> both resolve via proxy.golang.org
 - commit: 0001 job + log opened
+- changed: internal/cli/cli_test.go, internal/cli/cli.go (stub), internal/build/build.go (stub) - task 1 cases frozen; all six fail against the stub for the intended reason (run shown above)
+- changed: internal/build/build_test.go dropped from the job's test list - a dev-defaults pin would pass against the stub; the defaults are pinned by the exact-output --version case
+- commit: task 1 tests frozen
 ## Decisions
 - D1: three tasks — cli skeleton & build info, config precedence, egress client. Why: one decision boundary each (CLI surface, precedence semantics, network rule), and egress is independent of config so its cases cannot fail for config's reasons. Alternative: single task rejected — two unrelated failure classes in one dispatch.
