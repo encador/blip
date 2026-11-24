@@ -103,3 +103,25 @@ func TestNothingConfigured(t *testing.T) {
 		t.Fatal("no flag, env or state must resolve to not-configured")
 	}
 }
+
+// Pinned by review 0005: the ~/.local/state fallback when XDG_STATE_HOME is
+// unset (empty).
+func TestHomeFallbackWhenXDGUnset(t *testing.T) {
+	t.Setenv("BLIP_SEARXNG_URL", "")
+	t.Setenv("SEARXNG_URL", "")
+	home := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".local", "state", "blip")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "instance.json"), []byte(`{"url":"http://home.example"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	url, source, ok := config.Resolve("")
+	if !ok || url != "http://home.example" || source != "state" {
+		t.Fatalf("got (%q, %q, %v), want (http://home.example, state, true)", url, source, ok)
+	}
+}

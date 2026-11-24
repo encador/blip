@@ -67,3 +67,80 @@ func TestSearchWithMalformedStateExits4WithHint(t *testing.T) {
 		t.Fatalf("error code %q, want %q", errCode, "no_url")
 	}
 }
+
+// Cases pinned by review 0005 for the task 2 diff. The --url validation
+// cases pin the decided contract: a flag that was passed, even empty or
+// host-less, is a bad value -> exit 2 invalid_flag; it never falls through
+// to env or state.
+
+func TestURLFlagWithoutHostIsInvalidFlag(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "--url=http://", "search", "x")
+	if code != 2 {
+		t.Fatalf("--url=http://: exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
+	}
+}
+
+func TestEmptyURLFlagIsInvalidFlag(t *testing.T) {
+	t.Setenv("BLIP_SEARXNG_URL", "http://env.example")
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "--url=", "search", "x")
+	if code != 2 {
+		t.Fatalf("--url=: exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
+	}
+}
+
+func TestBadURLFlagBeatsEnv(t *testing.T) {
+	t.Setenv("BLIP_SEARXNG_URL", "http://env.example")
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "--url=garbage", "search", "x")
+	if code != 2 {
+		t.Fatalf("--url=garbage: exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
+	}
+}
+
+func TestDoctorWithoutURLExits4WithHint(t *testing.T) {
+	isolateConfigEnv(t)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "doctor")
+	if code != 4 {
+		t.Fatalf("doctor without URL: exit code %d, want 4", code)
+	}
+	errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "no_url" {
+		t.Fatalf("error code %q, want %q", errCode, "no_url")
+	}
+	if !strings.Contains(message, "BLIP_SEARXNG_URL") || !strings.Contains(message, "blip instance up") {
+		t.Fatalf("hint does not name both fixes: %q", message)
+	}
+}
+
+func TestDirectoryStateExits4WithHint(t *testing.T) {
+	dir := isolateConfigEnv(t)
+	if err := os.MkdirAll(filepath.Join(dir, "blip", "instance.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "search", "x")
+	if code != 4 {
+		t.Fatalf("search with directory state: exit code %d, want 4", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "no_url" {
+		t.Fatalf("error code %q, want %q", errCode, "no_url")
+	}
+}
