@@ -5,8 +5,8 @@ status: working
 Base: 32f4b3da63846e845bfdd75ffbf36e0990656cfa
 Dispatch: -
 Milestones: M1 done; M2 active; M3–M6 remaining
-Done: task 1 accepted (0021 + reviews 0016/0018/0020/0022; 31 search cases green); task 2 tests frozen, dispatch next
-Remaining: task 2 dispatch; closing suite + podman smoke
+Done: task 1 accepted (0021 + reviews 0016/0018/0020/0022; 31 search cases green); task 2 in flight - 0023 failed on three wrong cases (mine), corrected, retry 0024 dispatched
+Remaining: 0024 run + review; closing suite + podman smoke
 Tree: clean
 Blocked: -
 ## Work
@@ -38,7 +38,10 @@ Blocked: -
 - dispatch: 0022 review-t0021 from f295831 - patch at /tmp/0021/diff.patch (115 lines); tree held only its log; triage clean, 4 green locks pinned; commit 5270d71 closes task 1
 - ran: /dev/ptmx probe (syscall TIOCGPTN/TIOCSPTLCK, stdlib only) -> a pty slave Stat()s as ModeCharDevice and its output is readable from the master with CRLF translation; human-mode cases are testable without a new dependency
 - changed: internal/cli/search_test.go - task 2 cases frozen (15 test functions: piped envelope, --urls both modes, human rendering exact text + warnings via pty, --url positions, unknown-bang warning, external bang both modes, limit, time-range, --query - stdin, no query vs unconfigured, 500/501 runes, zero results x3, failure taxonomy x3, search help); all fail against the notImplemented stub for the intended reason, none passes trivially (invalid-value assertions are bundled behind valid-path assertions that fail first)
-- ran: go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 -> only the 15 new search cases fail; M1 and internal/search suites green
+- dispatch: 0023 cli-search from 34b359a - the tree was clean; checks clean on return; worker blocked on three wrong frozen cases (my authoring errors: a decodeErr if-init that always runs, an --urls-stderr contradiction with the bang-warning case, a header expectation ignoring the job's echoed-query rule); 12/15 cases passed, M1 all green
+- commit: ebfbacb failed attempt kept; commit b073888 reverts files: to the dispatch base
+- changed: internal/cli/search_test.go - the three wrong cases corrected (74b8d22): piped stderr asserts the mandatory bang warning, --urls piped asserts the same warning, human header carries the echoed query; all 15 fail against the reverted stub for the intended reason
+- dispatch: 0024 cli-search-retry - replacement job naming 0023
 ## Decisions
 - D1: M2 split into two tasks — client (wire contract, typed errors) then CLI (validation order, exit codes, rendering). Why: one decision boundary each; exit-code mapping is the CLI's, the client's is the wire. Alternative: one task, rejected — the review patch would cross both the client and the dispatch and a failure would have two unrelated causes.
 - D2: smoke per user decision 2026-11-24 — ad-hoc podman container at close, fallback defer to M6.
