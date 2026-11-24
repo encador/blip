@@ -41,14 +41,15 @@ func (s *idSink) id(title string) string {
 }
 
 // slugify lowercases a heading and folds every run of non-alphanumerics
-// into a single dash, trimming dashes at both ends. Letters and digits
-// are the stdlib's: CJK, Arabic and Hebrew letters and non-ASCII digits
-// are letters, not separators.
+// into a single dash, trimming dashes at both ends. Letters, digits and
+// combining marks are the stdlib's: CJK, Arabic and Hebrew letters,
+// non-ASCII digits and the marks that belong to their base letters are
+// letters, not separators.
 func slugify(title string) string {
 	var b strings.Builder
 	dash := false
 	for _, r := range strings.ToLower(strings.TrimSpace(title)) {
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) {
 			dash = true
 			continue
 		}
@@ -115,8 +116,11 @@ func splitSections(markdown string) (string, []mdSection) {
 }
 
 // atxHeading reports whether line is an ATX heading and returns its level
-// and text. A closing sequence of #s is stripped only when it is preceded
-// by a space or tab (CommonMark), so "## C#" keeps its hash.
+// and plain text. A closing sequence of #s is stripped only when it is
+// preceded by a space or tab (CommonMark), so "## C#" keeps its hash. The
+// text is the heading's plain text: inline markup is reduced to what it
+// renders as, so a title is never the markdown source and its slug is
+// never the link target.
 func atxHeading(line string) (int, string, bool) {
 	level := 0
 	for level < len(line) && line[level] == '#' {
@@ -143,23 +147,81 @@ func atxHeading(line string) (int, string, bool) {
 			text = strings.TrimRight(text[:i], " \t")
 		}
 	}
-	return level, unescapeMarkdown(strings.TrimSpace(text)), true
+	return level, plainHeadingText(text), true
 }
 
-// unescapeMarkdown removes CommonMark backslash escapes from a heading
-// text, so the rendered "C\#" reads back as the heading "C#".
-func unescapeMarkdown(s string) string {
-	const asciiPunct = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+const escapableASCII = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+
+// plainHeadingText reduces inline markdown to the text it renders as:
+// backslash escapes are resolved, a link or image label replaces its
+// destination, and code-span backticks and emphasis markers carry no
+// text. The heading's title and slug are built from this text, never
+// from the markdown source.
+func plainHeadingText(s string) string {
 	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) && strings.IndexByte(asciiPunct, s[i+1]) >= 0 {
+	for i := 0; i < len(s); {
+		switch c := s[i]; {
+		case c == '\\' && i+1 < len(s) && strings.IndexByte(escapableASCII, s[i+1]) >= 0:
 			b.WriteByte(s[i+1])
+			i += 2
+		case c == '`':
+			if j := strings.IndexByte(s[i+1:], '`'); j >= 0 {
+				b.WriteString(s[i+1 : i+1+j])
+				i += j + 2
+			} else {
+				i++
+			}
+		case c == '!' && i+1 < len(s) && s[i+1] == '[':
+			if label, next, ok := linkLabel(s, i+1); ok {
+				b.WriteString(label)
+				i = next
+			} else {
+				b.WriteByte(c)
+				i++
+			}
+		case c == '[':
+			if label, next, ok := linkLabel(s, i); ok {
+				b.WriteString(label)
+				i = next
+			} else {
+				b.WriteByte(c)
+				i++
+			}
+		case c == '*' || c == '_' || c == '~':
 			i++
-			continue
+		default:
+			b.WriteByte(c)
+			i++
 		}
-		b.WriteByte(s[i])
 	}
-	return b.String()
+	return strings.TrimSpace(b.String())
+}
+
+// linkLabel parses an inline link starting at the '[' at s[start] and
+// returns the plain text of its label and the index just past the
+// destination. ok is false when s[start:] is not an inline link.
+func linkLabel(s string, start int) (string, int, bool) {
+	depth := 0
+	for i := start; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth > 0 {
+				continue
+			}
+			if i+1 >= len(s) || s[i+1] != '(' {
+				return "", 0, false
+			}
+			closing := strings.IndexByte(s[i+2:], ')')
+			if closing < 0 {
+				return "", 0, false
+			}
+			return plainHeadingText(s[start+1 : i]), i + 2 + closing + 1, true
+		}
+	}
+	return "", 0, false
 }
 
 // assemble renders the final content under the char cap: sections are
