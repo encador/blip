@@ -328,3 +328,90 @@ func TestReadHelpStaysText(t *testing.T) {
 		t.Fatalf("read --help must print usage, got %q", out.String())
 	}
 }
+
+// Cases pinned by review 0060 (task 3 triage).
+
+func TestReadMalformedInMultiFailsWholeCall(t *testing.T) {
+	good := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", good, "not a url")
+	if code != 2 {
+		t.Fatalf("read: exit code %d, want 2 (a malformed URL is a bad argument, not a fetch failure)", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a bad-argument call writes nothing to stdout, got %q", out.String())
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+}
+
+func TestReadStdinSingleKeepsSingleExits(t *testing.T) {
+	dead := deadURL(t)
+	stdinOf(t, dead+"\n")
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "-")
+	if code != 4 {
+		t.Fatalf("read: exit code %d, want 4 (one URL is the single-URL shape whatever its source)", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("single-URL failure writes nothing to stdout, got %q", out.String())
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "unreachable" {
+		t.Fatalf("error code %q, want unreachable", errCode)
+	}
+}
+
+func TestReadMultiAllBlockedExit7(t *testing.T) {
+	dead1, dead2 := deadURL(t), deadURL(t)
+
+	var out, errb bytes.Buffer
+	// No --allow-private: both loopback targets are blocked, and the
+	// multi-URL rule decides the exit, not the per-code mapping.
+	code := runCLI(t, &out, &errb, "read", dead1, dead2)
+	if code != 7 {
+		t.Fatalf("read: exit code %d, want 7 (no URL produced content)", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 2 {
+		t.Fatalf("every URL is an entry, got %d", len(arr))
+	}
+	for i, doc := range arr {
+		e, ok := doc["error"].(map[string]any)
+		if !ok || e["code"] != "blocked_target" {
+			t.Fatalf("entry %d must carry a blocked_target error, got %v", i, doc)
+		}
+	}
+}
+
+func TestReadMaxCharsZeroIsDefault(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out1, out2, errb1, errb2 bytes.Buffer
+	code1 := runCLI(t, &out1, &errb1, "read", "--allow-private", "--max-chars", "0", page)
+	code2 := runCLI(t, &out2, &errb2, "read", "--allow-private", page)
+	if code1 != 0 || code2 != 0 {
+		t.Fatalf("exit codes %d/%d, want 0/0", code1, code2)
+	}
+	if out1.String() != out2.String() {
+		t.Fatalf("--max-chars 0 must behave exactly like the default run")
+	}
+}
+
+func TestReadPositionalURLTrimmed(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", " "+page+" ")
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 (positional URLs trim like stdin lines)", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 || arr[0]["url"] != page {
+		t.Fatalf("the padded positional must resolve to the page, got %v", arr)
+	}
+}
