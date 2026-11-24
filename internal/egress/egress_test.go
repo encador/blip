@@ -205,3 +205,35 @@ func TestMixedIDNAEquivalence(t *testing.T) {
 		t.Fatal("a_b.bücher.example must match its punycode form")
 	}
 }
+
+// Cases pinned by review 0013 for the per-label IDNA fix.
+
+func TestMixedIDNAReverseDirection(t *testing.T) {
+	rule := egress.Rule{Hosts: []string{"a_b.xn--bcher-kva.example"}}
+	if !rule.Allows("A_B.BÜCHER.EXAMPLE") {
+		t.Fatal("punycode rule must match the uppercase unicode form")
+	}
+}
+
+func TestTrailingDotWithInvalidLabel(t *testing.T) {
+	rule := egress.Rule{Hosts: []string{"a_b.example"}}
+	if !rule.Allows("A_B.example.") {
+		t.Fatal("trailing dot must be stripped before the label split")
+	}
+}
+
+func TestFallbackDoesNotMapFullwidthForms(t *testing.T) {
+	// An IDNA-invalid label is compared as written (lowercased), not
+	// IDNA-mapped: fullwidth characters do not become their ASCII forms.
+	rule := egress.Rule{Hosts: []string{"b_x.example"}}
+	if rule.Allows("Ｂ_x.example") {
+		t.Fatal("the fallback must not IDNA-map a rejected label")
+	}
+}
+
+func TestFallbackLowercasesUnicode(t *testing.T) {
+	rule := egress.Rule{Hosts: []string{"bü_x.example"}}
+	if !rule.Allows("Bü_x.example") {
+		t.Fatal("the fallback must lowercase non-ASCII labels")
+	}
+}

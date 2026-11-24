@@ -47,3 +47,4 @@ Blocked: -
 - D5: DESIGN.md §3/§4 amended at close with M1's decided contract details; four DECISIONS.md entries added. Why: M2+ tests against these shapes (error JSON, code registry, --url validation, state fall-through); leaving them only in the log would make the contract unenforceable. Alternative: leaving DESIGN silent — rejected.
 - ran: closing run -> go build/vet/gofmt clean, go test ./... -count=1 all four packages ok; CLI acceptance: --version three lines, --help piped is text, search x unconfigured exits 4 with the no_url hint, env resolution reaches the stub
 - commit: closing commit (PLAN.md M1 row done, this log status: done)
+- commit: follow-up after the closing commit - the review 0013 pins were verified green but left out of the closing commit by mistake; committed immediately after, tree clean. Why here: the closing run's green result included those tests, so the suite's claim was honest, but the frozen-case commit must be in history.
