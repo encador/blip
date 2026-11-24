@@ -1,14 +1,22 @@
 // Package read is blip's one-shot page fetch and extraction (DESIGN §7).
 //
-// This file is the compile-time stub for the frozen tests of job 0039
-// (task 1: fetch, redirect policy, egress extension); the task's writer
-// replaces its contents wholesale. Extraction (task 2) and the CLI
-// (task 3) are later jobs.
+// This file is the fetch engine: one GET per URL, manual redirects under
+// the call's site rule, the private-address guard and the 5 MiB body cap.
+// Extraction (task 2) and the CLI (task 3) are later jobs.
 package read
 
 import (
 	"context"
 	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/encador/blip/internal/egress"
 )
 
 // Failure codes, the read slice of DESIGN §7's taxonomy (paywall is
@@ -19,6 +27,16 @@ const (
 	CodeTooLarge        = "too_large"
 	CodeHTTPError       = "http_error"
 	CodeUnreachable     = "unreachable"
+)
+
+// Timeouts and bounds (DESIGN §7; the chain budget is this task's
+// decision): five seconds to connect, thirty seconds for the whole
+// redirect chain of one URL, a 5 MiB body, at most five redirect hops.
+const (
+	dialTimeout  = 5 * time.Second
+	chainTimeout = 30 * time.Second
+	bodyCap      = 5 << 20
+	maxHops      = 5
 )
 
 // Error is one fetch failure. Code is the taxonomy code; Target names the
@@ -47,21 +65,64 @@ type FetchResult struct {
 // Fetcher applies one call's egress rule: the sites of every URL the
 // caller named, plus redirect hops within those sites. It is built once
 // per `read` invocation.
-type Fetcher struct{}
+type Fetcher struct {
+	rule   egress.Rule
+	client *http.Client
+}
 
 // NewFetcher builds the fetcher for one call. namedURLs are every URL the
 // caller named in that call; a malformed named URL (not a parseable
 // http(s) URL with a non-empty host) is an error, not a skip.
 func NewFetcher(allowPrivate bool, namedURLs ...string) (*Fetcher, error) {
-	// stub (job 0039)
-	return &Fetcher{}, nil
+	return newFetcher(nil, false, allowPrivate, namedURLs)
 }
 
 // NewFetcherWithTLSRoot is NewFetcher with custom TLS roots (nil = system).
 // Test seam for self-signed httptest servers.
 func NewFetcherWithTLSRoot(rootCAs *x509.CertPool, allowPrivate bool, namedURLs ...string) (*Fetcher, error) {
-	// stub (job 0039)
-	return &Fetcher{}, nil
+	return newFetcher(rootCAs, true, allowPrivate, namedURLs)
+}
+
+// newFetcher parses the named URLs, derives the call's site rule from their
+// hosts and builds the one client every fetch of the call shares.
+func newFetcher(rootCAs *x509.CertPool, useTLSRoot, allowPrivate bool, namedURLs []string) (*Fetcher, error) {
+	hosts := make([]string, 0, len(namedURLs))
+	for _, raw := range namedURLs {
+		u, err := parseHTTPURL(raw)
+		if err != nil {
+			return nil, fmt.Errorf("read: named URL %q: %w", raw, err)
+		}
+		hosts = append(hosts, u.Hostname())
+	}
+
+	var client *http.Client
+	if useTLSRoot {
+		client = egress.NewSiteWithTLSRoot(dialTimeout, chainTimeout, rootCAs, allowPrivate, hosts...)
+	} else {
+		client = egress.NewSiteWithTimeout(dialTimeout, chainTimeout, allowPrivate, hosts...)
+	}
+	// Redirects are followed by Fetch under the per-hop policy, never by
+	// the client (the search client's precedent).
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	return &Fetcher{rule: egress.SiteRule(hosts...), client: client}, nil
+}
+
+// parseHTTPURL accepts only a parseable http(s) URL with a host.
+func parseHTTPURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("scheme %q is not http or https", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("no host")
+	}
+	return u, nil
 }
 
 // Fetch fetches one URL, following at most five redirect hops, each hop
@@ -69,6 +130,117 @@ func NewFetcherWithTLSRoot(rootCAs *x509.CertPool, allowPrivate bool, namedURLs 
 // Referer on same-origin hops only, the private-address guard on every
 // dial, the 5 MiB body cap.
 func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error) {
-	// stub (job 0039)
-	return nil, &Error{Code: "not_implemented", Message: "read fetch is job 0039"}
+	u, err := parseHTTPURL(rawURL)
+	if err != nil {
+		return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("unusable URL %q: %v", rawURL, err)}
+	}
+
+	// One budget for the whole chain: the redirect hops are one fetch.
+	ctx, cancel := context.WithTimeout(ctx, chainTimeout)
+	defer cancel()
+
+	hops := 0
+	referer := ""
+	for {
+		req, err := egress.NewRequest(ctx, http.MethodGet, u.String())
+		if err != nil {
+			return nil, &Error{Code: CodeUnreachable, Message: err.Error()}
+		}
+		if referer != "" {
+			req.Header.Set("Referer", referer)
+		}
+
+		resp, err := f.client.Do(req)
+		if err != nil {
+			if errors.Is(err, egress.ErrPrivate) {
+				return nil, &Error{Code: CodeBlockedTarget, Message: fmt.Sprintf("target %s is a private address", u.Redacted())}
+			}
+			return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: %v", u.Redacted(), err)}
+		}
+
+		location := resp.Header.Get("Location")
+		if isRedirect(resp.StatusCode) && location != "" {
+			next, perr := u.Parse(location)
+			resp.Body.Close()
+			if perr != nil {
+				return nil, &Error{Code: CodeRedirectBlocked, Target: location, Message: fmt.Sprintf("unusable redirect target %q: %v", location, perr)}
+			}
+			hops++
+			if hops > maxHops {
+				return nil, &Error{Code: CodeRedirectBlocked, Target: next.String(), Message: fmt.Sprintf("refused hop %d: at most %d redirects are followed", hops, maxHops)}
+			}
+			if reason := f.refuseHop(u, next); reason != "" {
+				return nil, &Error{Code: CodeRedirectBlocked, Target: next.String(), Message: reason}
+			}
+			referer = ""
+			if sameOrigin(u, next) {
+				referer = u.String()
+			}
+			u = next
+			continue
+		}
+
+		body, err := io.ReadAll(io.LimitReader(resp.Body, bodyCap+1))
+		resp.Body.Close()
+		if err != nil {
+			return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: %v", u.Redacted(), err)}
+		}
+		if len(body) > bodyCap {
+			return nil, &Error{Code: CodeTooLarge, Message: fmt.Sprintf("%s: body exceeds %d bytes", u.Redacted(), bodyCap)}
+		}
+		if resp.StatusCode < 200 || resp.StatusCode > 299 {
+			return nil, &Error{Code: CodeHTTPError, Status: resp.StatusCode, Message: fmt.Sprintf("%s: status %d", u.Redacted(), resp.StatusCode)}
+		}
+		return &FetchResult{
+			FinalURL:    u.String(),
+			Status:      resp.StatusCode,
+			ContentType: resp.Header.Get("Content-Type"),
+			Body:        body,
+		}, nil
+	}
+}
+
+// refuseHop applies the redirect policy to one hop before it is requested:
+// http(s) only, no https→http downgrade, and the target host inside the
+// call's site rule. It returns "" when the hop may be followed.
+func (f *Fetcher) refuseHop(cur, next *url.URL) string {
+	if next.Scheme != "http" && next.Scheme != "https" {
+		return fmt.Sprintf("redirect to non-http(s) target %s", next.Redacted())
+	}
+	if cur.Scheme == "https" && next.Scheme == "http" {
+		return fmt.Sprintf("refusing https→http downgrade to %s", next.Redacted())
+	}
+	if !f.rule.Allows(next.Hostname()) {
+		return fmt.Sprintf("hop to %s is outside the named sites", next.Redacted())
+	}
+	return ""
+}
+
+// isRedirect reports whether status is a redirect Fetch follows.
+func isRedirect(status int) bool {
+	switch status {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	}
+	return false
+}
+
+// sameOrigin reports whether a and b share scheme, host and port (default
+// ports included), the condition for sending a Referer on a hop.
+func sameOrigin(a, b *url.URL) bool {
+	return a.Scheme == b.Scheme &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+// effectivePort returns the URL's explicit port or its scheme default.
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
 }

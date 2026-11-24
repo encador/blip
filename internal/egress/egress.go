@@ -15,7 +15,14 @@ import (
 
 // Rule is the host allowlist for one call: the instance's host for search;
 // the hosts the caller named (plus in-domain redirect hops) for read.
-type Rule struct{ Hosts []string }
+type Rule struct {
+	Hosts []string
+	// domains holds the derived registrable domains (eTLD+1) of the name
+	// hosts a read call named. SiteRule is its only filler; an empty set
+	// leaves Allows with its exact-host behaviour, so a Rule built from
+	// Hosts alone (search) is unchanged.
+	domains []string
+}
 
 // normaliseHost puts a host into its ASCII (punycode) form, lowercased, so
 // that unicode and punycode spellings of the same name compare equal. The
@@ -45,6 +52,18 @@ func (r Rule) Allows(host string) bool {
 	}
 	for _, allowed := range r.Hosts {
 		if normaliseHost(allowed) == want {
+			return true
+		}
+	}
+	// Derived registrable domains (SiteRule only): the domain itself and
+	// every host below it. domains are stored normalised, and the suffix
+	// comparison is label-aligned, so "badexample.org" stays outside
+	// "example.org".
+	for _, domain := range r.domains {
+		if domain == "" {
+			continue
+		}
+		if want == domain || strings.HasSuffix(want, "."+domain) {
 			return true
 		}
 	}
