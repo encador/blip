@@ -332,7 +332,7 @@ func TestExtractOversizeFirstSectionMarker(t *testing.T) {
 	// sections follow: the first section is kept whole and the dropped
 	// rest is counted in a marker.
 	first := strings.Repeat("a", 24900) + " end1"
-	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Big</title></head><body><article>" +
+	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mix</title></head><body><article>" +
 		"<p>" + strings.Repeat("i", 200) + "</p>" +
 		"<h2>Big</h2><p>" + first + "</p>" +
 		"<h2>Tail</h2><p>A short tail section.</p>" +
