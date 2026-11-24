@@ -1,0 +1,762 @@
+package search_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/encador/blip/internal/search"
+	"github.com/encador/blip/internal/testutil"
+)
+
+// canned asks the fake for the standard three-result response to a
+// consumed bang.
+func canned(s *testutil.SearXNG) {
+	s.RespondSearch("nerdctl", []testutil.Result{
+		{Title: "nerdctl", URL: "https://example.com/nerdctl", Content: "Docker-compatible CLI for containerd.", Engines: []string{"google"}, Score: 3.2},
+		{Title: "nerdctl docs", URL: "https://example.com/docs", Content: "Docs.", Engines: []string{"duckduckgo", "bing"}, Score: 1.5, PublishedDate: "2024-01-02T03:04:05Z"},
+		{Title: "nerdctl repo", URL: "https://example.com/repo", Content: "Source.", Engines: []string{"github"}, Score: 1.1},
+	}, [][]string{{"brave", "Suspended: too many requests"}})
+}
+
+// okDo runs a search expected to succeed and returns the envelope.
+func okDo(t *testing.T, base string, p search.Params) *search.Envelope {
+	t.Helper()
+	env, err := search.Do(context.Background(), base, p)
+	if err != nil {
+		t.Fatalf("search.Do: unexpected error: %v", err)
+	}
+	if env == nil {
+		t.Fatal("search.Do returned no envelope (stub)")
+	}
+	return env
+}
+
+func TestRequestShape(t *testing.T) {
+	s := testutil.Start(t)
+	canned(s)
+	base := s.URL
+
+	for _, tt := range []struct {
+		name      string
+		query     string
+		timeRange string
+	}{
+		{"verbatim bangs and unicode", ":fr !wp Wau Holland über", ""},
+		{"time_range present", "nerdctl", "day"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			before := len(s.Requests())
+			if _, err := search.Do(context.Background(), base, search.Params{Query: tt.query, TimeRange: tt.timeRange}); err != nil {
+				t.Fatalf("search.Do: unexpected error: %v", err)
+			}
+			seen := s.Requests()
+			if len(seen) != before+1 {
+				t.Fatalf("sent %d new requests, want exactly 1", len(seen)-before)
+			}
+			r := seen[len(seen)-1]
+			if r.Path != "/search" {
+				t.Fatalf("request path %q, want /search", r.Path)
+			}
+			if got := r.Params.Get("q"); got != tt.query {
+				t.Fatalf("q param %q, want the query verbatim %q", got, tt.query)
+			}
+			if got := r.Params.Get("format"); got != "json" {
+				t.Fatalf("format param %q, want json", got)
+			}
+			wantRange := tt.timeRange
+			if got := r.Params.Get("time_range"); got != wantRange {
+				t.Fatalf("time_range param %q, want %q (sent only when the flag is set)", got, wantRange)
+			}
+			if r.UserAgent != "blip/dev" {
+				t.Fatalf("User-Agent %q, want blip/<version>", r.UserAgent)
+			}
+		})
+	}
+}
+
+func TestEnvelopeShapeAndKeys(t *testing.T) {
+	s := testutil.Start(t)
+	canned(s)
+
+	env := okDo(t, s.URL, search.Params{Query: "!gh nerdctl"})
+
+	if env.Schema != 1 {
+		t.Fatalf("schema %d, want 1", env.Schema)
+	}
+	// The envelope's query is the instance's echo (bangs consumed), not
+	// the sent text.
+	if env.Query != "nerdctl" {
+		t.Fatalf("query %q, want the echoed %q", env.Query, "nerdctl")
+	}
+	if len(env.Results) != 3 {
+		t.Fatalf("%d results, want 3", len(env.Results))
+	}
+	r := env.Results[0]
+	if r.Title != "nerdctl" || r.URL != "https://example.com/nerdctl" || r.Content != "Docker-compatible CLI for containerd." {
+		t.Fatalf("result 0 = %+v", r)
+	}
+	if r.Engines[0] != "google" || r.Score != 3.2 {
+		t.Fatalf("result 0 engines/score = %v/%g", r.Engines, r.Score)
+	}
+	if r.Published != nil {
+		t.Fatalf("published = %v, want null when upstream omits publishedDate", r.Published)
+	}
+	if env.Results[1].Published != "2024-01-02T03:04:05Z" {
+		t.Fatalf("published = %v, want upstream publishedDate passed through", env.Results[1].Published)
+	}
+	want := [][]string{{"brave", "Suspended: too many requests"}}
+	if len(env.UnresponsiveEngines) != 1 || env.UnresponsiveEngines[0][0] != want[0][0] || env.UnresponsiveEngines[0][1] != want[0][1] {
+		t.Fatalf("unresponsive_engines = %v, want %v passed through unmodified", env.UnresponsiveEngines, want)
+	}
+
+	// The emitted JSON carries exactly the seven result keys — the fake's
+	// UI-only keys (positions, category, template, parsed_url, engine)
+	// must be gone, and the envelope exactly the five envelope keys.
+	blob, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(blob, &out); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	wantKeys := []string{"schema", "query", "results", "unresponsive_engines", "unknown_bangs"}
+	if len(out) != len(wantKeys) {
+		t.Fatalf("envelope keys = %v, want exactly %v", out, wantKeys)
+	}
+	for _, k := range wantKeys {
+		if _, ok := out[k]; !ok {
+			t.Fatalf("envelope key %q missing; got %v", k, out)
+		}
+	}
+	var r0 map[string]any
+	if res, ok := out["results"].([]any); !ok || len(res) != 3 {
+		t.Fatalf("results in JSON: %v", out["results"])
+	} else {
+		r0 = res[0].(map[string]any)
+		wantResKeys := []string{"title", "url", "content", "truncated", "engines", "published", "score"}
+		if len(r0) != len(wantResKeys) {
+			t.Fatalf("result keys = %v, want exactly %v", r0, wantResKeys)
+		}
+		for _, k := range wantResKeys {
+			if _, ok := r0[k]; !ok {
+				t.Fatalf("result key %q missing; got %v", k, r0)
+			}
+		}
+		if _, ok := r0["positions"]; ok {
+			t.Fatal("UI-only key positions survived into the result")
+		}
+	}
+}
+
+func TestSanitising(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title:   "Title &amp; more",
+		URL:     "https://example.com/x",
+		Content: "Some <b>bold</b> \x1b[31mred\x1b[0m &amp; text with a bell \x07 and a NUL \x00.",
+		Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+
+	if env.Results[0].Title != "Title & more" {
+		t.Fatalf("title %q, want HTML entities decoded", env.Results[0].Title)
+	}
+	want := "Some bold red & text with a bell  and a NUL ."
+	if env.Results[0].Content != want {
+		t.Fatalf("content %q, want tags stripped, ANSI escapes and control characters stripped, entities decoded: %q", env.Results[0].Content, want)
+	}
+	if env.Results[0].Truncated {
+		t.Fatal("truncated = true for a short snippet, want false")
+	}
+}
+
+func TestContentCapIsFiveHundredRunes(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{
+		{Title: "t", URL: "https://example.com/a", Content: strings.Repeat("a", 600)},
+		{Title: "t", URL: "https://example.com/b", Content: strings.Repeat("é", 501)},
+		{Title: "t", URL: "https://example.com/c", Content: strings.Repeat("c", 500)},
+	}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+
+	if got := len([]rune(env.Results[0].Content)); got != 500 {
+		t.Fatalf("600-char content capped to %d runes, want 500", got)
+	}
+	if !env.Results[0].Truncated {
+		t.Fatal("600-char content: truncated = false, want true")
+	}
+	if got := len([]rune(env.Results[1].Content)); got != 500 {
+		t.Fatalf("cap must count runes: 501 é became %d runes, want 500 (bytes would be 1000)", got)
+	}
+	if !env.Results[1].Truncated {
+		t.Fatal("501-rune content: truncated = false, want true")
+	}
+	if got := len([]rune(env.Results[2].Content)); got != 500 {
+		t.Fatalf("exactly-500 content changed to %d runes, want untouched 500", got)
+	}
+	if env.Results[2].Truncated {
+		t.Fatal("exactly-500 content: truncated = true, want false")
+	}
+}
+
+func TestLimitSlicesClientSide(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", testutil.Fill(12), nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if len(env.Results) != 10 {
+		t.Fatalf("default limit: %d results, want 10", len(env.Results))
+	}
+
+	env = okDo(t, s.URL, search.Params{Query: "x", Limit: 5})
+	if len(env.Results) != 5 {
+		t.Fatalf("--limit 5: %d results, want 5", len(env.Results))
+	}
+
+	env = okDo(t, s.URL, search.Params{Query: "x", Limit: 50})
+	if len(env.Results) != 12 {
+		t.Fatalf("limit above available: %d results, want all 12", len(env.Results))
+	}
+}
+
+func TestExternalBangIsNeverFollowed(t *testing.T) {
+	s := testutil.Start(t)
+	const target = "https://duckduckgo.com/?q=x"
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", target)
+		w.WriteHeader(http.StatusFound)
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "!!g x"})
+	if err == nil {
+		t.Fatal("3xx response: no error, want external_bang")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) {
+		t.Fatalf("error %T, want *search.Error", err)
+	}
+	if se.Kind != search.KindExternalBang {
+		t.Fatalf("kind %q, want external_bang", se.Kind)
+	}
+	if se.Target != target {
+		t.Fatalf("target %q, want the Location %q", se.Target, target)
+	}
+	// The redirect is never followed: no second dial, ever.
+	if n := len(s.Requests()); n != 1 {
+		t.Fatalf("%d requests after a 3xx, want exactly 1 (redirect never followed, target host never dialled)", n)
+	}
+}
+
+func TestFormatRefusedOn403(t *testing.T) {
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte("<html><body>403</body></html>"))
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal("403 response: no error, want format_refused")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) {
+		t.Fatalf("error %T, want *search.Error", err)
+	}
+	if se.Kind != search.KindFormatRefused {
+		t.Fatalf("kind %q, want format_refused (html-only instance)", se.Kind)
+	}
+}
+
+func TestHTTPErrorCarriesStatus(t *testing.T) {
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal("500 response: no error, want http_error")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) {
+		t.Fatalf("error %T, want *search.Error", err)
+	}
+	if se.Kind != search.KindHTTPError {
+		t.Fatalf("kind %q, want http_error", se.Kind)
+	}
+	if se.Status != http.StatusInternalServerError {
+		t.Fatalf("status %d, want 500", se.Status)
+	}
+}
+
+func TestUnreachable(t *testing.T) {
+	// A port that is open and then closed: nothing listens there.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+
+	_, err = search.Do(context.Background(), "http://"+addr, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal("closed port: no error, want unreachable")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) {
+		t.Fatalf("error %T, want *search.Error", err)
+	}
+	if se.Kind != search.KindUnreachable {
+		t.Fatalf("kind %q, want unreachable", se.Kind)
+	}
+}
+
+func TestUnknownBangsFromEchoedQuery(t *testing.T) {
+	s := testutil.Start(t)
+	// The instance consumed "!wp" and ":fr" but not the typos.
+	s.RespondSearch("!gihub nerdctl :zz !gihub", []testutil.Result{
+		{Title: "t", URL: "https://example.com/x", Content: "c", Engines: []string{"wikipedia"}},
+	}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "!gihub nerdctl :zz !gihub !wp :fr"})
+
+	want := []string{"!gihub", ":zz"}
+	if len(env.UnknownBangs) != len(want) {
+		t.Fatalf("unknown_bangs = %v, want %v (order of appearance, deduplicated)", env.UnknownBangs, want)
+	}
+	for i := range want {
+		if env.UnknownBangs[i] != want[i] {
+			t.Fatalf("unknown_bangs = %v, want %v", env.UnknownBangs, want)
+		}
+	}
+}
+
+func TestZeroResults(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("zzz", nil, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "zzz"})
+
+	if env.Results == nil {
+		t.Fatal("results is nil, want an empty (non-nil) slice")
+	}
+	if len(env.Results) != 0 {
+		t.Fatalf("%d results, want 0", len(env.Results))
+	}
+}
+
+// Cases pinned by review 0016 for the task 1 diff.
+
+func TestBaseWithPathPrefix(t *testing.T) {
+	for _, base := range []string{
+		"http://127.0.0.1:1/searx", // placeholder, replaced below
+	} {
+		_ = base
+	}
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{Title: "t", URL: "https://example.com/x", Content: "c", Engines: []string{"google"}}}, nil)
+
+	for _, base := range []string{s.URL + "/searx", s.URL + "/searx/", s.URL + "/"} {
+		env := okDo(t, base, search.Params{Query: "x"})
+		if len(env.Results) != 1 {
+			t.Fatalf("base %q: %d results, want 1", base, len(env.Results))
+		}
+		seen := s.Requests()
+		last := seen[len(seen)-1]
+		wantPath := "/searx/search"
+		if base == s.URL+"/" {
+			wantPath = "/search"
+		}
+		if last.Path != wantPath {
+			t.Fatalf("base %q: request path %q, want %q", base, last.Path, wantPath)
+		}
+		if last.Params.Get("q") != "x" || last.Params.Get("format") != "json" {
+			t.Fatalf("base %q: params %v", base, last.Params)
+		}
+	}
+}
+
+func TestHTMLOnly200IsUnreachable(t *testing.T) {
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte("<html><body>not json</body></html>"))
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal("html-only 200: no error, want unreachable (not a usable format=json response)")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+		t.Fatalf("error %v, want unreachable", err)
+	}
+}
+
+func TestNonSearchJSON200IsUnreachable(t *testing.T) {
+	for _, body := range []string{"{}", "null", `{"query":"x"}`} {
+		s := testutil.Start(t)
+		s.Respond(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, body)
+		})
+
+		_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+		if err == nil {
+			t.Fatalf("200 body %s: no error, want unreachable (a usable search response carries results)", body)
+		}
+		var se *search.Error
+		if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+			t.Fatalf("200 body %s: error %v, want unreachable", body, err)
+		}
+	}
+}
+
+func TestEmptyListsMarshalledNeverNull(t *testing.T) {
+	s := testutil.Start(t)
+	// No engines on the result, no unresponsive_engines, no bangs left.
+	s.RespondSearch("x", []testutil.Result{{Title: "t", URL: "https://example.com/x", Content: "c"}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	blob, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(blob, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got, ok := out["unresponsive_engines"].([]any); !ok || got == nil {
+		t.Fatalf("unresponsive_engines marshalled as %T, want []", out["unresponsive_engines"])
+	}
+	if got, ok := out["unknown_bangs"].([]any); !ok || got == nil {
+		t.Fatalf("unknown_bangs marshalled as %T, want []", out["unknown_bangs"])
+	}
+	res := out["results"].([]any)
+	r0 := res[0].(map[string]any)
+	if got, ok := r0["engines"].([]any); !ok || got == nil {
+		t.Fatalf("result engines marshalled as %T, want []", r0["engines"])
+	}
+
+	// The zero-results envelope too: results itself never null.
+	s2 := testutil.Start(t)
+	s2.RespondSearch("zzz", nil, nil)
+	env2 := okDo(t, s2.URL, search.Params{Query: "zzz"})
+	blob2, err := json.Marshal(env2)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(blob2), `"results":[]`) {
+		t.Fatalf("zero results marshalled %s, want results:[] never null", blob2)
+	}
+}
+
+func TestSanitiseOrder(t *testing.T) {
+	s := testutil.Start(t)
+	// 120 runes of tags + 480 runes of text: after sanitising the content
+	// is 480 runes, under the cap, so not truncated. The cap counts the
+	// sanitised text, not the raw field.
+	s.RespondSearch("x", []testutil.Result{
+		{Title: "t", URL: "https://example.com/a", Content: strings.Repeat("<b>", 40) + strings.Repeat("x", 480)},
+		{Title: "t", URL: "https://example.com/b", Content: "&lt;b&gt;x"},
+	}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+
+	if got := env.Results[0].Content; got != strings.Repeat("x", 480) {
+		t.Fatalf("content after tag strip is %d runes, want exactly the 480 x's (cap applies to sanitised text)", len([]rune(got)))
+	}
+	if env.Results[0].Truncated {
+		t.Fatal("480 sanitised runes: truncated = true, want false")
+	}
+	// An escaped tag is visible text: tags are stripped before entities
+	// are decoded, and decoding must not resurrect markup for stripping.
+	if got := env.Results[1].Content; got != "<b>x" {
+		t.Fatalf("escaped-tag content %q, want the decoded literal %q", got, "<b>x")
+	}
+}
+
+func TestTagWithQuotedGTStrips(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title:   "t",
+		URL:     "https://example.com/x",
+		Content: `See <a title="a>b">link</a> here`,
+		Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if want := "See link here"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (a quoted > is part of the tag, not text)", env.Results[0].Content, want)
+	}
+}
+
+func TestC1CSIIsStripped(t *testing.T) {
+	s := testutil.Start(t)
+	// U+009B is the 8-bit C1 form of CSI; the whole escape sequence,
+	// parameters and terminator, must go, not just the control rune.
+	s.RespondSearch("x", []testutil.Result{{
+		Title:   "t",
+		URL:     "https://example.com/x",
+		Content: "fl\u009b31mred text",
+		Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if want := "flred text"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (C1 CSI sequence stripped with its parameters)", env.Results[0].Content, want)
+	}
+}
+
+// Cases pinned by review 0018 for the fix-forward 0017 diff.
+
+func TestResultsNullIsUnreachable(t *testing.T) {
+	// The key is present but null: an instance anomaly, not an empty
+	// search. blip distinguishes "no results" (exit 3) from "instance
+	// did not answer a usable response" (exit 4); a null results value
+	// is the latter.
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"query":"x","results":null}`)
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal(`200 with "results":null: no error, want unreachable`)
+	}
+	var se *search.Error
+	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+		t.Fatalf(`200 with "results":null: error %v, want unreachable`, err)
+	}
+}
+
+func TestResultsWrongShapeIsUnreachable(t *testing.T) {
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"query":"x","results":5}`)
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal(`200 with "results":5: no error, want unreachable`)
+	}
+	var se *search.Error
+	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+		t.Fatalf(`200 with "results":5: error %v, want unreachable`, err)
+	}
+}
+
+func TestBareAngleBracketStaysVisible(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title:   "t",
+		URL:     "https://example.com/x",
+		Content: "a < b and 3 < 5",
+		Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if want := "a < b and 3 < 5"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (a < that does not start a tag is text)", env.Results[0].Content, want)
+	}
+}
+
+func TestCommentStrippedWithInnerGT(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title:   "t",
+		URL:     "https://example.com/x",
+		Content: "x<!-- a > b -->y",
+		Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if want := "xy"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (a comment, quoted > included, is not text)", env.Results[0].Content, want)
+	}
+}
+
+func TestEntityDecodeIsSinglePass(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title:   "t",
+		URL:     "https://example.com/x",
+		Content: "&amp;lt;b&amp;gt;x",
+		Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if want := "&lt;b&gt;x"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (entities decode once, not recursively)", env.Results[0].Content, want)
+	}
+}
+
+func TestUnterminatedCSISwallowsTail(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title:   "t",
+		URL:     "https://example.com/x",
+		Content: "fl\u009b31",
+		Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	// Terminal semantics: an unterminated CSI consumes to the end of the
+	// text, so its parameters never leak into the snippet.
+	if want := "fl"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (unterminated CSI swallows its tail)", env.Results[0].Content, want)
+	}
+}
+
+// Cases pinned by review 0020 for the fix-forward 0019 diff.
+
+func TestUnterminatedCSIConsumesTrailingText(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		content string
+		want    string
+	}{
+		// A non-class rune after the parameters is not a final byte:
+		// terminal semantics consume to the end, they do not stop and
+		// resume text mid-sequence.
+		{"c1 with non-ascii tail", "fl\u009b31é après", "fl"},
+		{"esc with non-ascii tail", "a\x1b[31文b", "a"},
+		{"esc unterminated at end", "fl\x1b[31", "fl"},
+		// Entities decode before the ANSI pass, so the escaped form of
+		// the same tail must go too.
+		{"c1 with entity tail", "fl\u009b31&#233;", "fl"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := testutil.Start(t)
+			s.RespondSearch("x", []testutil.Result{{
+				Title: "t", URL: "https://example.com/x",
+				Content: tt.content, Engines: []string{"google"},
+			}}, nil)
+			env := okDo(t, s.URL, search.Params{Query: "x"})
+			if env.Results[0].Content != tt.want {
+				t.Fatalf("content %q, want %q (unterminated CSI consumes its tail)", env.Results[0].Content, tt.want)
+			}
+		})
+	}
+}
+
+func TestResultsKeyIsCaseSensitive(t *testing.T) {
+	// encoding/json matches field names case-insensitively; a response
+	// spelling "Results" is not a SearXNG format=json response, and
+	// usability requires the upstream key as the instance writes it.
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"query":"x","Results":[]}`)
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal(`200 with "Results": no error, want unreachable (not the upstream key)`)
+	}
+	var se *search.Error
+	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+		t.Fatalf(`200 with "Results": error %v, want unreachable`, err)
+	}
+}
+
+func TestWhitespaceAroundNullResultsIsUnreachable(t *testing.T) {
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, "{\"query\":\"x\",\"results\":\n null }")
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal("200 with whitespace-padded null results: no error, want unreachable")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+		t.Fatalf("200 with whitespace-padded null results: error %v, want unreachable", err)
+	}
+}
+
+// Cases pinned by review 0022 for the fix-forward 0021 diff.
+
+func TestTrailingJunkAfterJSONIsUnreachable(t *testing.T) {
+	// The body is read once and unmarshalled strictly: one JSON value is
+	// the whole response, and bytes after it mean the instance did not
+	// answer a clean format=json response.
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"query":"x","results":[]}junk`)
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal("200 with trailing junk after the JSON value: no error, want unreachable")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+		t.Fatalf("trailing junk: error %v, want unreachable", err)
+	}
+}
+
+func TestEntityEncodedIntroducerStrips(t *testing.T) {
+	// Entities decode before the ANSI pass, so an entity-encoded ESC
+	// introduces a real CSI sequence.
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title: "t", URL: "https://example.com/x",
+		Content: "fl&#27;[31é après", Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if want := "fl"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (entity-encoded introducer strips as CSI)", env.Results[0].Content, want)
+	}
+}
+
+func TestTerminatedC1KeepsMultibyteText(t *testing.T) {
+	// The consume-to-end tail only applies to an unterminated sequence:
+	// a terminated one strips exactly itself and multibyte text after
+	// the final byte survives.
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title: "t", URL: "https://example.com/x",
+		Content: "fl\u009b31mé après", Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if want := "flé après"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (terminated C1 strips exactly itself)", env.Results[0].Content, want)
+	}
+}
+
+func TestShortBodyIsUnreachable(t *testing.T) {
+	// The transport lies about Content-Length and closes early: the
+	// body read fails, which is an unreachable instance, not a search.
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.Write([]byte(`{"query":"x","results":[`))
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal("short body: no error, want unreachable")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+		t.Fatalf("short body: error %v, want unreachable", err)
+	}
+}

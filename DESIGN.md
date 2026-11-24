@@ -1,0 +1,494 @@
+# blip — design contract
+
+blip is a stateless Go command-line program whose primary consumers are AI
+agents. It answers search queries from a SearXNG instance — one the user
+provides (`--url` / `BLIP_SEARXNG_URL`) or one blip itself starts
+(`blip instance up`) — and it reads web pages into markdown. Every invocation
+is one short-lived process: no daemon, no cache, no history.
+
+This document is the contract: commands, flags, output encoding, exit codes,
+on-disk state, egress rules, dependencies. Where a fact is stated plainly
+(e.g. "`!!` bangs answer with a 302 to the external engine"), it was verified
+empirically during planning against `searxng/searxng` on Linux; the contract
+does not rest on untested assumptions.
+
+**Non-goals, fixed for v1:** no provider registry or fallback chain (exactly
+one search destination; unreachable is a terminal error, never a reroute), no
+detached supervisor or daemon, no cache of any kind, no plain-text body mode
+for `read`, no robots.txt consultation, no external (`!!`) bangs, no
+interactive prompts. Section 11 lists what is deferred rather than rejected.
+
+---
+
+## 1. Platform scope
+
+- v1's contract — tests and acceptance — targets **Linux**.
+- `search`, `read` and `doctor` are pure Go with no platform-specific
+  behaviour and are expected to work on macOS/Windows without being gated.
+- `instance up|down` is **Linux-only in v1**; container-runtime detection on
+  Windows is untested and deferred (§11).
+
+## 2. Process layout
+
+```
+agent ──exec──> blip (one short-lived process)
+                  │
+                  ├─ config: --url | BLIP_SEARXNG_URL | instance.json
+                  └─ HTTP/1.1 + JSON ──> SearXNG
+                                         (user's instance, or 127.0.0.1:<port>)
+```
+
+| package | responsibility |
+|---|---|
+| `main.go` | thin: signals → `os.Exit(cli.Run(ctx, os.Args[1:], stdout, stderr))` |
+| `internal/cli` | argv, flags, dispatch, rendering, error → exit code; the only writer of stdout |
+| `internal/search` | SearXNG client: `/search`, `/config`, `/healthz`; param mapping, response verification, sanitising |
+| `internal/read` | one-shot page fetch + extraction; document model and views; no store |
+| `internal/runtime` | container backends: Docker Engine API (docker and podman-compat), nerdctl CLI, detection, fake for tests |
+| `internal/instance` | `up`/`down`: settings provisioning, port, readiness, labels, lock |
+| `internal/config` | precedence: flag → env → state → error |
+| `internal/state` | `instance.json` read/write (atomic, 0600) |
+| `internal/egress` | `http.Client` whose dialer enforces the host allowlist for that call |
+| `internal/build` | version/commit/date from ldflags |
+| `internal/testutil` | test-only fake SearXNG (`/search`, `/config`, `/healthz`) |
+
+Docker and podman are spoken to directly over the Docker Engine API
+(`net/http` + `net.Dial("unix", …)`); no Docker client library (§9).
+
+## 3. Command surface
+
+Commands: `blip search`, `blip read`, `blip doctor`,
+`blip instance up|down`. Version and help are flags (`--version`, `--help`),
+not subcommands. Global flags on every command: `--url`, `--help`,
+`--version`.
+
+**Output encoding** is decided by stdout: JSON when stdout is not a TTY
+(`os.Stdout.Stat()` + `ModeCharDevice`; no isatty dependency), human text
+when it is. Exceptions, always:
+
+- `instance up` prints **only the URL line** to stdout (progress and warnings
+  are text on stderr), so `SEARXNG_URL=$(blip instance up)` works;
+- `--urls` always prints one URL per line;
+- `--help`/`--version` are always text.
+
+stdout carries only the payload. stderr carries hints, warnings and errors —
+in JSON mode as a single-line object of the shape
+`{"error":{"code":"…","message":"…"}}`, in human mode as plain text;
+the mode is decided by stdout. Error codes in v1: `unknown_command`,
+`invalid_flag` (unknown or malformed flag or value, including a bad `--url`
+value), and `no_url` (nothing configured, exit 4). `--version` prints
+three text lines — `blip <version>`, `commit <commit>`, `date <date>`,
+ldflags-injected with `dev` defaults — and is always text.
+
+Nothing ever prompts.
+
+Only `instance up` and `instance down` mutate anything (the container and
+`instance.json`). `search` and `read` are pure request/response: no cache, no
+history, nothing to purge.
+
+### 3.1 Names
+
+| thing | value |
+|---|---|
+| state file | `$XDG_STATE_HOME/blip/instance.json` — `{url, container_id, backend, version, started_at}` |
+| locks | `$XDG_RUNTIME_DIR/blip/instance.lock` (fallback `$TMPDIR/blip-$UID/`) |
+| settings file | `$XDG_STATE_HOME/blip/settings.yml` — embedded bytes, written by blip, never parsed |
+| container | name `blip-searxng-<uid>`; labels `com.blip.searxng=<uid>`, `com.blip.settings-sha256`, `com.blip.image` |
+| env | `BLIP_SEARXNG_URL` (accepted alias: `SEARXNG_URL`) |
+
+## 4. Configuration precedence
+
+1. `--url` flag
+2. `BLIP_SEARXNG_URL` env (alias `SEARXNG_URL`; when both are set,
+   `BLIP_SEARXNG_URL` wins)
+3. `instance.json` from a previous `blip instance up`
+4. exit `4`, with a hint naming both fixes (set `BLIP_SEARXNG_URL`, or run
+   `blip instance up`)
+
+A `--url` that was passed — even empty — must parse as an http(s) URL with
+a non-empty host; anything else (empty, hostless, port-only, scheme-less)
+is exit 2 `invalid_flag`. A bad passed `--url` never falls through to env
+or state: a silent destination change is the one behaviour blip must not
+have. An unreadable or malformed `instance.json` is ignored for resolution
+(the exit-4 hint stands); surfacing state inconsistencies is `doctor`'s
+job (§8).
+
+## 5. Exit codes
+
+| code | meaning |
+|---|---|
+| 0 | success (for multi-URL `read`: at least one URL produced content) |
+| 2 | bad arguments: bad flag or value, query ≥ 500 chars, blocked target, combined `read` view flags, `!!` external bang |
+| 3 | no results / no extractable content (distinct from failure) |
+| 4 | target unavailable: instance unreachable, no URL configured, container failed to start, fetch failed |
+| 5 | upstream or policy error: 403 html-only instance, paywall/too large, blocked cross-site redirect, settings write, state inconsistency |
+| 7 | multi-URL `read` in which no URL produced content (per-URL codes are in the JSON) |
+
+Per command: `search` 0/2/3/4/5 · `read` 0/2/3/4/5/7 · `doctor` 0/4/5 ·
+`instance up` 0/4/5 · `instance down` 0/4. (6 is retired; nothing in blip
+rate-limits itself.)
+
+## 6. `blip search`
+
+```
+blip search <query…>            # positional words joined
+blip search --query -            # query from stdin (long/unsafe text)
+```
+
+| flag | meaning |
+|---|---|
+| `-n, --limit` | client-side slice of results (default 10; SearXNG has no limit param) |
+| `--time-range` | `day|week|month|year` |
+| `--urls` | one URL per line instead of the envelope |
+| `--query -` | read query from stdin; positional words joined otherwise |
+
+**Engine, category and language selection are query syntax, not flags** —
+SearXNG parses them itself: `!gh nerdctl`, `!images red panda`,
+`:fr !wp Wau Holland`. A matched bang is stripped from the echoed `query`;
+engine/category names and abbreviations both work. `--help` lists the common
+ones. There are no `--engines`, `--categories`, `--language`, `--safesearch`,
+`--page` or `--format` flags.
+
+**`!!` external bangs are refused.** They do not return results: SearXNG
+answers with a 302 whose `Location` points at a third-party engine. Following
+it would make blip itself talk to that site, so the client never follows
+redirects and a 3xx becomes exit `2` (`external_bang`) naming the target.
+
+**Typo detection without `/config`:** if the echoed `query` still contains a
+token with a `!` or `:` prefix, that bang was not consumed and was searched as
+literal text. Those tokens are reported in `unknown_bangs` and on stderr — a
+warning, not an error, because a literal `!important` in a CSS query is
+legitimate.
+
+One `GET <base>/search?q=<query>&format=json[&time_range=…]` per invocation;
+the query is forwarded verbatim apart from percent-encoding. Timeouts: dial
+1 s, whole request 30 s (SearXNG's own budget is 3 s per engine with a 10 s
+ceiling). No paging flag; re-query instead.
+
+Envelope:
+
+```json
+{
+  "schema": 1,
+  "query": "nerdctl",
+  "results": [
+    {"title": "...", "url": "...", "content": "...", "truncated": false,
+     "engines": ["google cse"], "published": null, "score": 3.2}
+  ],
+  "unresponsive_engines": [["brave", "Suspended: too many requests"]],
+  "unknown_bangs": []
+}
+```
+
+- SearXNG returns ~24 keys per result, many UI-only; emit exactly the set
+  above.
+- Sanitise `title`/`content`: strip HTML entities and tags, strip
+  ANSI/control characters, cap each snippet at **500 chars** with
+  `truncated: true` (no flag — the full text is what `read` is for).
+- `unresponsive_engines` is SearXNG's own field, passed through unmodified.
+  It is incomplete (an engine can return 0 results with no entry), so an
+  empty list means "no classified failure", not "everything ran".
+
+## 7. `blip read`
+
+```
+blip read <url…>                # 1..N URLs, or - (one URL per line)
+```
+
+| flag | meaning |
+|---|---|
+| `--max-chars` | output cap, default **20000**; truncation is structural — whole sections dropped, marker appended, never a mid-sentence cut |
+| `--outline` | only the heading outline: `[{id, level, title, chars}]` |
+| `--section <id\|heading>` | one section by id or heading text; repeatable |
+| `--for <query>` | rank sections against the query (BM25 over heading+paragraph chunks); top 3 passages |
+| `--links` | main-content links only (`{text, url}`); navigation and footer excluded |
+| `--allow-private` | permit loopback/private/link-local targets (default refused — SSRF guard) |
+
+**The view flags (`--outline`, `--section`, `--for`, `--links`) are mutually
+exclusive.** Any two in one call is exit `2`. `--max-chars` composes with any
+of them. An agent that wants two views makes two calls.
+
+JSON form — one object per URL, a bare object for a single URL, an array for
+several:
+
+```json
+{"url": "…", "final_url": "…", "title": "…", "published": null, "modified": null,
+ "lang": "en", "content_type": "text/html", "extraction": "http",
+ "chars": 18422, "truncated": false,
+ "content": "## Service\n…",
+ "outline": [{"id": "service", "level": 2, "title": "Service", "chars": 2100}],
+ "sections": [], "links": []}
+```
+
+- **Markdown is the only body format.** No `--as text`: of the 11–35 % saved
+  by stripping, 75–95 % is link targets (which `--links` already exposes);
+  the syntax itself is 2–3 %, and dropping it costs heading ids, code-fence
+  languages and list structure.
+- **No token accounting.** Output size is `chars` only; a token field would be
+  a guess or a per-model tokeniser. `--max-chars` is the budget knob.
+- **Extraction produces a document model, not a blob**: an ordered list of
+  sections (id, level, heading title, char count) plus front matter, links and
+  metadata. The view flags are views onto that model; `--max-chars` bounds
+  whatever is returned, by dropping whole sections.
+- **Section ids** are slugs of the heading with a numeric suffix on
+  duplicates (`service`, `service-2`), stable within a run so a follow-up
+  `--section` call addresses the same content.
+- **Chunking for `--for`**: sections split further at paragraph boundaries to
+  ≤900 chars, so ranking works on pages with few or one huge heading. Output
+  is deterministic — BM25, no model calls.
+- **Bounded default**: a page larger than `--max-chars` returns its leading
+  sections *plus* the outline, so the next call can be targeted instead of
+  re-fetching blindly.
+- **Structural truncation marker**: `… 7 sections omitted (14,300 chars)` —
+  a marker, never a split word.
+- **Links** are filtered to the main content region.
+- In human mode each page is preceded by `=== <url> ===`.
+
+**Redirects stay within the named site.** A hop is followed when its hostname
+shares the registrable domain (eTLD+1) of a URL the caller named in that
+call; IP literals compare by exact host; `http`→`https` is allowed,
+`https`→`http` never; at most 5 hops. `Referer` is sent only on same-origin
+hops. A refused hop is exit `5` with `error.code: redirect_blocked` and the
+target URL, so the agent can fetch it explicitly; followed hops are reported
+in `final_url`. The private-address guard runs on every hop. With
+`--allow-private` loopback/private/link-local targets are permitted.
+
+**No robots.txt.** `read`'s only requests are the target URL and its
+redirect hops. Every request sends `User-Agent: blip/<version>` — Wikimedia
+answers Go's default UA with 403.
+
+**Multiple URLs.** Every URL is processed even if some fail. A failed entry
+is `{url, error: {code, message}}`. Exit `0` if at least one URL produced
+content, `7` if none did (N>1); a single URL keeps `3`/`4`/`5`. `-` reads one
+URL per line, cannot be combined with positional URLs, and empty stdin is
+exit `2`.
+
+**Failure taxonomy** (in `error.code`, so an agent can retry elsewhere
+instead of guessing):
+
+| code | meaning | exit |
+|---|---|---|
+| `http_error` | non-2xx final status | 5 |
+| `paywall` | paywalled content detected | 5 |
+| `too_large` | body over the internal 5 MiB cap | 5 |
+| `redirect_blocked` | hop outside the named site's registrable domain | 5 |
+| `needs_js` | extracted body below threshold while the page carries scripts | 3 |
+| `empty` | nothing extractable | 3 |
+| `blocked_target` | private/refused address without `--allow-private` | 2 |
+
+## 8. `blip doctor`
+
+```
+blip doctor [--probe] [--engines a,b] [--all-engines]
+```
+
+**Default (offline, fast):** the resolved URL **and its source**
+(`flag|env|state`), the `instance.json` contents (backend, container id,
+port, started_at) and `/healthz` reachability. No engine traffic. An
+unreachable instance exits `4` — doctor is a diagnosis command, not a passive
+report; a state inconsistency exits `5`.
+
+**`--probe` (online, slower):** `/config` (version, limiter, public_instance,
+engine list) → a `format=json` preflight (`GET /search?q=blip-doctor&format=json`;
+a 403 becomes `problems:[{code:"settings.formats"}]` — it checks the
+*effective* configuration, not the mounted file) → per-engine probe with
+result counts and error reasons, 20 s per engine; `--engines` narrows the set,
+`--all-engines` includes disabled ones.
+
+Output JSON:
+`{ok, url, source, reachable, instance, version, limiter, public_instance,
+problems:[{code, message}], engines:[{name, enabled, ok, results, error,
+latency_ms}]}`. `version`, `limiter`, `public_instance` and `engines` come
+from `/config` and are present only with `--probe`.
+
+Exit: `0` healthy; `5` problems found; `4` unreachable. `--probe` over ~9
+engines costs 10–25 s.
+
+**Engine failures are handled statically, not with client-side bookkeeping.**
+SearXNG already suspends engines it can classify; its gaps (engines retried
+every query, engines returning 0 results silently) are reported by
+`doctor --probe`, and the fix is to prune engines in `settings.yml`
+(`use_default_settings: {engines: {remove|keep_only}}`) on an instance you
+run yourself. The managed instance ships a fixed embedded engine set and is
+not user-configurable. No health.json, no `--engine-health`, no hysteresis.
+
+## 9. `blip instance up|down`
+
+```
+blip instance up   [--runtime auto|docker|podman|nerdctl] [--image TAG]
+blip instance down
+```
+
+`up` is idempotent, synchronous and single-run:
+
+1. `flock` `instance.lock`.
+2. Detect the runtime (below), read `instance.json`, resolve the container:
+   - no state file, no labelled container → cold start;
+   - no state file but a labelled container exists → exit `5`: `up` never
+     adopts a container whose provenance it cannot verify (run `down`, which
+     sweeps the label, then `up`);
+   - state and container disagree (recorded backend cannot inspect the
+     recorded id; id resolves to a container without our label; recorded port
+     differs from the published port; a labelled container that is not the
+     recorded id) → exit `5`;
+   - state present, container gone, no labelled container → cold start;
+   - labels `com.blip.settings-sha256` or `com.blip.image` differ from the
+     current build → stop, remove, cold start (a new binary recreates
+     automatically; there is no `--recreate`);
+   - labels match and `/healthz` answers → exit `0`;
+   - labels match but not running/healthy → stop, remove, cold start.
+3. Cold start: choose an ephemeral loopback port; write the embedded
+   settings file only if its bytes differ from disk (never under a running
+   container); pull the image (progress to stderr; pull failure is exit 4);
+   create with a fresh `SEARXNG_SECRET`, start, wait for `/healthz`
+   (200 ms poll, 30 s ceiling), write `instance.json`, print the URL.
+
+Containers are **single-run**: no restart policy, no `--rm`/AutoRemove
+(nerdctl rootless rejects `-d --rm` anyway). A stopped container is finished;
+it is removed and recreated. Errors are the runtime's own, in the foreground.
+
+`down`: stop (`-t 5`), remove, delete `instance.json`, and always sweep
+labelled containers left by a crashed run; "already gone" is success.
+Exit `0`; `4` no runtime / backend failure.
+
+Runtime detection order:
+
+| order | backend | detection / notes |
+|---|---|---|
+| 1 | Docker Engine API | `DOCKER_HOST`, `/var/run/docker.sock`, `~/.docker/run/docker.sock` |
+| 2 | podman compat socket | `$XDG_RUNTIME_DIR/podman/podman.sock`; `podman system service` on demand |
+| 3 | nerdctl CLI | `nerdctl` in PATH — see caveats below |
+| 4 | none | exit `4`, suggest `--url` |
+
+- Docker/podman: `PortBindings` with `{"HostIp":"127.0.0.1","HostPort":""}`
+  lets the daemon pick the port, returned via inspect.
+- nerdctl (rootless): allocate the port in Go (`net.Listen("127.0.0.1:0")`,
+  close, retry on bind failure) because rootless auto-allocation is not
+  implemented; no `--rm`; inject settings by read-only **file** bind mount
+  (`nerdctl cp` refuses stopped containers in rootless mode).
+- Mount the settings **file**, never the directory: the entrypoint chowns a
+  bind-mounted config *directory*, which under rootless becomes owned by a
+  subuid the user cannot write. The file is 0644 (the container's `searxng`
+  user, uid 977, must read it; it carries no secret).
+
+Image: `docker.io/searxng/searxng:<dated tag>`, pinned, multi-arch
+(~96 MB compressed).
+
+## 10. Settings provisioning
+
+SearXNG's stock `settings.yml` is ~3500 lines / 353 engines. blip embeds a
+small file that merges over the defaults via `use_default_settings: true`:
+
+```yaml
+use_default_settings: true
+
+general:
+  instance_name: "blip"
+  # wikipedia, wikidata, openstreetmap refuse to register without this
+  contact_url: "https://example.invalid/contact"
+
+search:
+  formats: [html, json]   # stock is [html] → 403 on format=json
+  autocomplete: ""
+
+server:
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  base_url: false
+
+outgoing:
+  request_timeout: 3.0
+  max_request_timeout: 10.0
+```
+
+`search.formats` has **no** env mapping (`-e SEARXNG_SEARCH_FORMATS=…` still
+yields 403), so a file is unavoidable. `secret_key` does map: the file carries
+no secret and stays byte-identical across installs; `instance up` passes
+`SEARXNG_SECRET=<random>` in the container environment at create time.
+
+The file is owned by blip: written from the embedded bytes when they differ
+from disk, hand edits overwritten on the next create, never parsed by blip
+(`doctor --probe` checks `format=json` by request, not by reading the file).
+The hash of the embedded bytes is stored in the container label
+`com.blip.settings-sha256`, which `instance up` compares **before** the
+healthy short-circuit. Ordering is stop/remove → write → create: the file is
+never rewritten under a running container.
+
+## 11. Egress and privacy invariants
+
+1. **One search destination.** No provider registry, no `auto`, no keyless
+   defaults, no multi-backend search. The only search host is the configured
+   instance.
+2. **Errors are terminal.** Unreachable or misconfigured → exit 4/5, never a
+   reroute.
+3. **Verifiable, not documented.** Every call gets a client from
+   `internal/egress` whose `DialContext` rejects any host outside the rule
+   for that call: the instance's host for `search`; for `read`, the hosts the
+   caller named plus redirect hops within their registrable domains. The
+   transport is built with `Proxy: nil` — the proxy environment must not add
+   an egress destination. A test asserts no request dials outside its rule.
+   `search` never follows redirects (a 3xx is `external_bang`); `read`
+   refuses private addresses unless `--allow-private`.
+4. **No telemetry, no phone-home, no update checks.**
+5. **`blip doctor` names the destination** in its JSON output, so an agent
+   can verify where its query went.
+6. **Reads are direct.** `blip read` connects to the target site from the
+   user's machine, no instance in front of it; no cookies; `Referer` only on
+   same-origin hops; nothing fetched that the caller did not name, save an
+   in-domain redirect hop.
+7. **Nothing is recorded.** The only files blip creates are `instance.json`
+   and `settings.yml`, both only via `instance up`, neither holding query
+   data.
+
+Honest ceiling: SearXNG hides *who*, not *what* — engines still receive the
+query from the instance's IP. Query-level privacy needs own-index engines; a
+documented trade, not a default.
+
+## 12. Dependencies
+
+Ground rules: stdlib first; no HTTP client library, framework, logger or
+retry library (`net/http`, `log/slog`, explicit budgets); anything parsing
+attacker-controlled HTML gets a mature library. Builds are `CGO_ENABLED=0`,
+no `vendor/` — `go.sum` is the integrity record. Linked module floor: Go
+1.26 toolchain.
+
+Direct modules:
+
+| module | packages imported | why |
+|---|---|---|
+| `golang.org/x/net` | `html`, `html/charset`, `idna`, `publicsuffix` | HTML5 parser/DOM for every read view; charset decoding; IDNA host normalisation for the allowlist; eTLD+1 for the redirect policy |
+| `codeberg.org/readeck/go-readability/v2` | root | main-content extraction; `Article.Node` is the document model (the go-shiori fork is deprecated upstream) |
+| `github.com/JohannesKaufmann/html-to-markdown/v2` | root, converter, plugins | HTML → markdown, incl. `ConvertNode` for section subtrees |
+| `github.com/spf13/pflag` | `pflag` | flags after positionals, repeatable `--section`, `-n`/`--limit` pairs |
+| `github.com/gofrs/flock` | `flock` | crash-safe `instance.lock`, Unix and Windows |
+
+Rejected, with reasons: Docker client libraries (19–21 modules incl.
+OpenTelemetry for eight endpoints — speak the Engine API directly);
+cobra/kong/urfave (pflag plus ~30 lines of dispatch suffice); goquery (neither
+extraction library imports it); bbolt (no cache); robotstxt (robots.txt not
+consulted); yaml libraries (settings are embedded and written, never
+parsed); `x/term` (stdlib `ModeCharDevice` suffices); testify (stdlib
+testing).
+
+Known dependency risks: `x/net/html` has no node limit — the 5 MiB body cap
+does not bound DOM size, so hostile-page handling pre-scans with
+`html.NewTokenizer` and bails on a start-tag count; `go-shiori/dom` (via
+readability) is the least-maintained piece, a pure transform over
+`x/net/html`, and blip avoids its chardet path by pre-decoding with
+`charset.NewReader`.
+
+## 13. Deferred
+
+| deferred | why |
+|---|---|
+| `mcp serve` | cheap once the CLI contract is stable; adds a protocol dependency |
+| `search --read-top N` | fan-out reads; `--urls \| blip read` covers it |
+| `completion` | human convenience |
+| `config set` | env + `instance.json` suffice; a fourth source is not worth it |
+| page cache | the only win is a repeat `--outline`→`--section` fetch; revisit with a measured repeat-read rate |
+| engine health tracking / scheduled probing | static pruning (§8) gets the win without client state |
+| auto-start / idle-stop of the container | needs a long-lived owner (IPC, spawn races, adoption, timers); `instance up` is explicit instead |
+| persistent browser navigation | needs an owner process; per-invocation read covers most flows |
+| typed engine pruning for the managed instance | until measurements show the embedded set is the bottleneck |
+| Windows instance management | untested there; Linux-only in v1 |
