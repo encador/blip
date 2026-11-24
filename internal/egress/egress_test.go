@@ -1,0 +1,139 @@
+package egress_test
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
+	"testing"
+
+	"github.com/encador/blip/internal/build"
+	"github.com/encador/blip/internal/egress"
+)
+
+// recorder counts requests and captures the last User-Agent.
+type recorder struct {
+	hits int64
+	ua   atomic.Value
+}
+
+func (rec *recorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	atomic.AddInt64(&rec.hits, 1)
+	rec.ua.Store(r.UserAgent())
+	w.WriteHeader(http.StatusOK)
+}
+
+func TestInRuleHostSucceeds(t *testing.T) {
+	rec := &recorder{}
+	srv := httptest.NewServer(rec)
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := egress.New(u.Hostname())
+	req, err := egress.NewRequest(context.Background(), "GET", srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("in-rule request failed: %v", err)
+	}
+	resp.Body.Close()
+	if atomic.LoadInt64(&rec.hits) != 1 {
+		t.Fatalf("server saw %d requests, want 1", rec.hits)
+	}
+}
+
+func TestOutOfRuleHostRejectedBeforeConnect(t *testing.T) {
+	rec := &recorder{}
+	srv := httptest.NewServer(rec)
+	defer srv.Close()
+
+	client := egress.New("allowed.example")
+	req, err := egress.NewRequest(context.Background(), "GET", srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Do(req); err == nil {
+		t.Fatal("out-of-rule request must fail")
+	}
+	if atomic.LoadInt64(&rec.hits) != 0 {
+		t.Fatalf("server was contacted despite the rule: %d hits", rec.hits)
+	}
+}
+
+func TestRuleMatchesIDNAForms(t *testing.T) {
+	unicodeRule := egress.Rule{Hosts: []string{"bücher.example"}}
+	if !unicodeRule.Allows("xn--bcher-kva.example") {
+		t.Fatal("unicode rule must match the punycode form of its host")
+	}
+	punycodeRule := egress.Rule{Hosts: []string{"xn--bcher-kva.example"}}
+	if !punycodeRule.Allows("bücher.example") {
+		t.Fatal("punycode rule must match the unicode form of its host")
+	}
+	if !unicodeRule.Allows("BÜCHER.EXAMPLE") {
+		t.Fatal("matching must be case-insensitive")
+	}
+	if unicodeRule.Allows("other.example") {
+		t.Fatal("rule must not match an unrelated host")
+	}
+}
+
+func TestRuleCaseInsensitive(t *testing.T) {
+	rule := egress.Rule{Hosts: []string{"EXAMPLE.com"}}
+	if !rule.Allows("example.COM") {
+		t.Fatal("ASCII hosts must match case-insensitively")
+	}
+}
+
+func TestProxyEnvironmentIgnored(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+
+	rec := &recorder{}
+	srv := httptest.NewServer(rec)
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := egress.New(u.Hostname())
+	req, err := egress.NewRequest(context.Background(), "GET", srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("a bogus proxy env var must not divert or break a request: %v", err)
+	}
+	resp.Body.Close()
+}
+
+func TestUserAgentIsBlipVersion(t *testing.T) {
+	rec := &recorder{}
+	srv := httptest.NewServer(rec)
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := egress.New(u.Hostname())
+	req, err := egress.NewRequest(context.Background(), "GET", srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got, _ := rec.ua.Load().(string); got != "blip/"+build.Version {
+		t.Fatalf("User-Agent %q, want %q", got, "blip/"+build.Version)
+	}
+}
