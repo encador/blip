@@ -757,3 +757,142 @@ func TestSearchTimeRangeEmpty(t *testing.T) {
 		t.Fatalf("--time-range '': error code %q, want invalid_flag", errCode)
 	}
 }
+
+// Cases pinned by review 0027 for the fix-forward 0026 diff.
+
+func TestUnknownWordStillHonoursGlobals(t *testing.T) {
+	isolate(t)
+
+	// M1 parsed interspersed flags at the top level, so an unknown
+	// command word did not stop --help/--version/--url from being read.
+	t.Run("frobnicate --help", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "frobnicate", "--help")
+		if code != 0 {
+			t.Fatalf("frobnicate --help: exit code %d, want 0", code)
+		}
+		if text := out.String(); !strings.Contains(text, "Commands") {
+			t.Fatalf("frobnicate --help did not print usage: %q", text)
+		}
+	})
+
+	t.Run("instance --help", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "--help")
+		if code != 0 {
+			t.Fatalf("instance --help: exit code %d, want 0", code)
+		}
+		if text := out.String(); !strings.Contains(text, "Commands") {
+			t.Fatalf("instance --help did not print usage: %q", text)
+		}
+	})
+
+	t.Run("frobnicate --bogus", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "frobnicate", "--bogus")
+		if code != 2 {
+			t.Fatalf("frobnicate --bogus: exit code %d, want 2", code)
+		}
+		errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "invalid_flag" {
+			t.Fatalf("frobnicate --bogus: error code %q, want invalid_flag", errCode)
+		}
+	})
+
+	t.Run("bad pre-command url does not hide help", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "--url=garbage", "frobnicate", "--help")
+		if code != 0 {
+			t.Fatalf("--url=garbage frobnicate --help: exit code %d, want 0", code)
+		}
+		if text := out.String(); !strings.Contains(text, "Commands") {
+			t.Fatalf("--url=garbage frobnicate --help did not print usage: %q", text)
+		}
+	})
+
+	t.Run("unknown word names the words, not the flags", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "xyz", "--url", "http://ok.example")
+		if code != 2 {
+			t.Fatalf("instance xyz --url ok: exit code %d, want 2", code)
+		}
+		errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "unknown_command" {
+			t.Fatalf("instance xyz --url ok: error code %q, want unknown_command", errCode)
+		}
+		if strings.Contains(message, "--url") {
+			t.Fatalf("unknown-command message leaks the flag: %q", message)
+		}
+		if !strings.Contains(message, "instance xyz") {
+			t.Fatalf("unknown-command message %q does not name the command words", message)
+		}
+	})
+}
+
+func TestStubCommandURLPrecedence(t *testing.T) {
+	isolate(t)
+
+	t.Run("post-word bad url", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "read", "--url=garbage")
+		if code != 2 {
+			t.Fatalf("read --url=garbage: exit code %d, want 2", code)
+		}
+		errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "invalid_flag" {
+			t.Fatalf("read --url=garbage: error code %q, want invalid_flag", errCode)
+		}
+	})
+
+	t.Run("post-word bad url does not hide version", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "read", "--url=garbage", "--version")
+		if code != 0 {
+			t.Fatalf("read --url=garbage --version: exit code %d, want 0", code)
+		}
+		if text := out.String(); !strings.Contains(text, "blip dev") {
+			t.Fatalf("read --url=garbage --version did not print version: %q", text)
+		}
+	})
+
+	t.Run("post-word bad url does not hide help", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "doctor", "--url=garbage", "--help")
+		if code != 0 {
+			t.Fatalf("doctor --url=garbage --help: exit code %d, want 0", code)
+		}
+		if text := out.String(); !strings.Contains(text, "Commands") {
+			t.Fatalf("doctor --url=garbage --help did not print usage: %q", text)
+		}
+	})
+
+	t.Run("bad post-word url beats env", func(t *testing.T) {
+		t.Setenv("BLIP_SEARXNG_URL", "http://env.example")
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "doctor", "--url=garbage")
+		if code != 2 {
+			t.Fatalf("doctor --url=garbage with env set: exit code %d, want 2", code)
+		}
+		errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "invalid_flag" {
+			t.Fatalf("doctor --url=garbage with env set: error code %q, want invalid_flag", errCode)
+		}
+	})
+
+	t.Run("last url wins over an earlier bad one", func(t *testing.T) {
+		s := testutil.Start(t)
+		canned(s)
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "--url=garbage", "search", "nerdctl", "--url", s.URL)
+		if code != 0 {
+			t.Fatalf("--url=garbage search nerdctl --url <fake>: exit code %d, want 0 (the last --url wins, as in M1)", code)
+		}
+		var env map[string]any
+		if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+			t.Fatalf("stdout is not the envelope: %v", err)
+		}
+		if env["query"] != "!gihub nerdctl" {
+			t.Fatalf("the request did not go to the instance named by the last --url: %v", env["query"])
+		}
+	})
+}
