@@ -5,6 +5,7 @@ package read
 import (
 	"fmt"
 	"strings"
+	"unicode"
 )
 
 // mdSection is one heading-started chunk of the article's markdown.
@@ -14,14 +15,16 @@ type mdSection struct {
 	chunk string
 }
 
-// newIDSink returns a slug de-duplicator: the first occurrence of a slug
-// keeps it and later ones get a numeric suffix (service, service-2).
+// newIDSink returns a slug de-duplicator: ids are unique within the run.
+// The first occurrence of a slug keeps it; a later one that collides with
+// an id already assigned takes the smallest unused numeric suffix
+// (service, service-2, service-3).
 func newIDSink() *idSink {
-	return &idSink{used: map[string]int{}}
+	return &idSink{used: map[string]bool{}}
 }
 
 type idSink struct {
-	used map[string]int
+	used map[string]bool
 }
 
 func (s *idSink) id(title string) string {
@@ -29,49 +32,40 @@ func (s *idSink) id(title string) string {
 	if base == "" {
 		base = "section"
 	}
-	s.used[base]++
-	if n := s.used[base]; n > 1 {
-		return fmt.Sprintf("%s-%d", base, n)
+	id := base
+	for n := 2; s.used[id]; n++ {
+		id = fmt.Sprintf("%s-%d", base, n)
 	}
-	return base
+	s.used[id] = true
+	return id
 }
 
 // slugify lowercases a heading and folds every run of non-alphanumerics
-// into a single dash, trimming dashes at both ends.
+// into a single dash, trimming dashes at both ends. Letters and digits
+// are the stdlib's: CJK, Arabic and Hebrew letters and non-ASCII digits
+// are letters, not separators.
 func slugify(title string) string {
 	var b strings.Builder
 	dash := false
 	for _, r := range strings.ToLower(strings.TrimSpace(title)) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
-			if dash && b.Len() > 0 {
-				b.WriteByte('-')
-			}
-			dash = false
-			b.WriteRune(r)
-		case r > 127 && (isLetter(r) || isDigit(r)):
-			if dash && b.Len() > 0 {
-				b.WriteByte('-')
-			}
-			dash = false
-			b.WriteRune(r)
-		default:
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
 			dash = true
+			continue
 		}
+		if dash && b.Len() > 0 {
+			b.WriteByte('-')
+		}
+		dash = false
+		b.WriteRune(r)
 	}
 	return b.String()
 }
 
-func isLetter(r rune) bool {
-	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || (r > 127 && strings.ToLower(string(r)) != strings.ToUpper(string(r)))
-}
-func isDigit(r rune) bool { return r >= '0' && r <= '9' }
-
 // splitSections splits the article markdown at heading lines (outside
 // fenced code), returning the preamble before the first heading and one
-// chunk per heading. htmlTitles, when it aligns with the markdown heading
-// count, supplies the heading text as extracted from the DOM.
-func splitSections(markdown string, htmlTitles []string) (string, []mdSection) {
+// chunk per heading. A section's title is its own markdown heading line,
+// so the outline can never drift from the body it describes.
+func splitSections(markdown string) (string, []mdSection) {
 	type heading struct {
 		start int
 		level int
@@ -100,14 +94,6 @@ func splitSections(markdown string, htmlTitles []string) (string, []mdSection) {
 		i = lineEnd + 1
 	}
 
-	if len(htmlTitles) == len(heads) {
-		for i := range heads {
-			if htmlTitles[i] != "" {
-				heads[i].title = htmlTitles[i]
-			}
-		}
-	}
-
 	if len(heads) == 0 {
 		return strings.TrimSpace(markdown), nil
 	}
@@ -129,7 +115,8 @@ func splitSections(markdown string, htmlTitles []string) (string, []mdSection) {
 }
 
 // atxHeading reports whether line is an ATX heading and returns its level
-// and text.
+// and text. A closing sequence of #s is stripped only when it is preceded
+// by a space or tab (CommonMark), so "## C#" keeps its hash.
 func atxHeading(line string) (int, string, bool) {
 	level := 0
 	for level < len(line) && line[level] == '#' {
@@ -141,18 +128,53 @@ func atxHeading(line string) (int, string, bool) {
 	if level < len(line) && line[level] != ' ' && line[level] != '\t' {
 		return 0, "", false
 	}
-	text := strings.TrimSpace(line[level:])
-	text = strings.TrimSpace(strings.TrimRight(text, "#"))
-	return level, text, true
+	text := strings.TrimRight(line[level:], " \t")
+	if strings.HasSuffix(text, "#") {
+		i := len(text)
+		for i > 0 && text[i-1] == '#' {
+			i--
+		}
+		switch {
+		case i == 0:
+			// The text is only hashes, preceded by the opening
+			// sequence's space: an empty heading.
+			text = ""
+		case text[i-1] == ' ' || text[i-1] == '\t':
+			text = strings.TrimRight(text[:i], " \t")
+		}
+	}
+	return level, unescapeMarkdown(strings.TrimSpace(text)), true
+}
+
+// unescapeMarkdown removes CommonMark backslash escapes from a heading
+// text, so the rendered "C\#" reads back as the heading "C#".
+func unescapeMarkdown(s string) string {
+	const asciiPunct = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && strings.IndexByte(asciiPunct, s[i+1]) >= 0 {
+			b.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // assemble renders the final content under the char cap: sections are
 // dropped whole from the end until the kept content fits, and when
 // sections were dropped the truncation marker is appended. The marker
-// (and the first-section-exceeds rule) never cut a section.
+// never cuts a section, and a first section that alone exceeds the cap is
+// kept whole with the dropped rest counted behind it.
 func assemble(preamble string, sections []mdSection, maxChars int) (string, bool) {
 	full := joinParts(preamble, chunks(sections), "")
 	if runeCount(full) <= maxChars {
+		return full, false
+	}
+	if len(sections) == 0 {
+		// A headingless body has no structural boundary to cut at: it
+		// is returned whole, unmarked and not reported as truncated.
 		return full, false
 	}
 
@@ -164,14 +186,14 @@ func assemble(preamble string, sections []mdSection, maxChars int) (string, bool
 		}
 		kept++
 	}
-	switch {
-	case kept == 0 && len(sections) > 0:
-		// The first section alone exceeds the cap: keep it whole and
-		// add no marker.
-		return joinParts(preamble, chunks(sections[:1]), ""), true
-	case kept == len(sections):
-		// Nothing droppable (only the preamble is oversize).
-		return full, true
+	if kept == 0 {
+		// Preamble plus the first section exceed the cap: keep that
+		// section whole rather than cut it.
+		kept = 1
+	}
+	if kept >= len(sections) {
+		// Nothing was dropped, so no marker.
+		return joinParts(preamble, chunks(sections[:kept]), ""), true
 	}
 
 	dropped := sections[kept:]

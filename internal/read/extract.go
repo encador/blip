@@ -39,26 +39,30 @@ func Extract(rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 
 	doc, err := html.Parse(bytes.NewReader(decoded))
 	if err != nil {
-		return nil, &Error{Code: CodeEmpty, Message: "extraction: the page could not be parsed"}
+		return nil, extractionFailure(pageInfo{}, "extraction: the page could not be parsed")
 	}
 
 	meta := readPageMeta(doc)
 
-	pageURL, _ := url.Parse(rawURL)
+	// Readability resolves relative hrefs against this base, so the base
+	// is the final URL with any credentials stripped: a userinfo-bearing
+	// named URL never leaks into resolved link targets.
+	pageURL := baseURL(fr.FinalURL)
 	parser := readability.NewParser()
 	article, err := parser.ParseDocument(doc, pageURL)
 	if err != nil {
-		return nil, &Error{Code: CodeEmpty, Message: "extraction: no main content could be extracted"}
+		return nil, extractionFailure(meta, "extraction: no main content could be extracted")
 	}
 
 	markdown, err := articleMarkdown(article)
 	if err != nil {
-		return nil, &Error{Code: CodeEmpty, Message: "extraction: the main content could not be rendered"}
+		return nil, extractionFailure(meta, "extraction: the main content could not be rendered")
 	}
 
 	// Body thresholds: a body below the threshold is needs_js when the
 	// page carries a script src, and empty when nothing extractable is
-	// left.
+	// left. The threshold measures the extracted prose, not the raw
+	// markdown: link targets and syntax carry no text.
 	if plainBody(markdown) < bodyThreshold {
 		if meta.hasScriptSrc {
 			return nil, &Error{Code: CodeNeedsJS, Message: "the page has almost no text; its content is built by scripts"}
@@ -68,7 +72,7 @@ func Extract(rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 		}
 	}
 
-	preamble, raw := splitSections(markdown, headingTexts(article))
+	preamble, raw := splitSections(markdown)
 	sections := make([]Section, len(raw))
 	ids := newIDSink()
 	for i, s := range raw {
@@ -98,6 +102,27 @@ func Extract(rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 		Sections:    []Section{},
 		Links:       []Link{},
 	}, nil
+}
+
+// baseURL parses raw and strips any userinfo, so credentials in a named
+// URL cannot reach the links readability resolves against the base. A
+// URL that does not parse yields an empty base.
+func baseURL(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil || u == nil {
+		return &url.URL{}
+	}
+	u.User = nil
+	return u
+}
+
+// extractionFailure classifies a page whose extraction itself failed: a
+// page carrying a script src is needs_js, anything else is empty.
+func extractionFailure(meta pageInfo, message string) *Error {
+	if meta.hasScriptSrc {
+		return &Error{Code: CodeNeedsJS, Message: "the page has almost no text; its content is built by scripts"}
+	}
+	return &Error{Code: CodeEmpty, Message: message}
 }
 
 // decodeBody turns the fetched body into UTF-8, honouring the response
@@ -146,10 +171,53 @@ func articleMarkdown(article readability.Article) (string, error) {
 	return strings.TrimSpace(string(b)) + "\n", nil
 }
 
-// plainBody is the rune count of the markdown body with its heading marks
-// and blank lines collapsed, the measure of "how much text" the body has.
+// plainBody measures the extracted prose: heading marks, link targets
+// and other markdown syntax are dropped and blank lines collapsed, so a
+// link-heavy page with little text is not mistaken for a long body.
 func plainBody(markdown string) int {
-	return runeCount(strings.TrimSpace(markdown))
+	var b strings.Builder
+	for _, line := range strings.Split(markdown, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			continue
+		}
+		// Heading marks carry a level, not text.
+		line = strings.TrimSpace(strings.TrimLeft(line, "#"))
+		line = stripLinkTargets(line)
+		// Remaining markdown syntax carries no text either.
+		line = strings.Map(func(r rune) rune {
+			switch r {
+			case '*', '_', '`', '~', '[', ']', '|', '>':
+				return -1
+			}
+			return r
+		}, line)
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(line)
+	}
+	return runeCount(b.String())
+}
+
+// stripLinkTargets drops the "(target)" part of an inline link or image,
+// keeping only its text.
+func stripLinkTargets(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == ']' && i+1 < len(s) && s[i+1] == '(' {
+			if end := strings.IndexByte(s[i+2:], ')'); end >= 0 {
+				i += 2 + end
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func runeCount(s string) int { return len([]rune(s)) }
@@ -181,14 +249,17 @@ func readPageMeta(doc *html.Node) pageInfo {
 				}
 			case "meta":
 				prop := strings.ToLower(strings.TrimSpace(attr(n, "property")))
+				// An empty content value is absent, not an empty
+				// string, and must not block a later tag.
+				content := strings.TrimSpace(attr(n, "content"))
 				switch prop {
 				case "article:published_time":
-					if m.published == nil {
-						m.published = attr(n, "content")
+					if m.published == nil && content != "" {
+						m.published = content
 					}
 				case "article:modified_time":
-					if m.modified == nil {
-						m.modified = attr(n, "content")
+					if m.modified == nil && content != "" {
+						m.modified = content
 					}
 				}
 			case "script":
@@ -227,24 +298,4 @@ func textContent(n *html.Node) string {
 	}
 	walk(n)
 	return b.String()
-}
-
-// headingTexts returns the extracted article's heading titles in document
-// order, aligned with the markdown heading lines.
-func headingTexts(article readability.Article) []string {
-	if article.Node == nil {
-		return nil
-	}
-	var titles []string
-	var walk func(*html.Node)
-	walk = func(n *html.Node) {
-		if n.Type == html.ElementNode && len(n.Data) == 2 && n.Data[0] == 'h' && n.Data[1] >= '1' && n.Data[1] <= '6' {
-			titles = append(titles, strings.Join(strings.Fields(textContent(n)), " "))
-		}
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c)
-		}
-	}
-	walk(article.Node)
-	return titles
 }
