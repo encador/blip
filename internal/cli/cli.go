@@ -132,7 +132,9 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		// direct egress and instance is a later milestone, so neither does.
 		return runStubCommand(positional[0], positional[1:], *url, fs.Changed("url"), true, stdout, stderr)
 	case "read":
-		return runStubCommand(positional[0], positional[1:], *url, fs.Changed("url"), false, stdout, stderr)
+		// Direct egress: read never resolves an instance URL, but the
+		// global --url is validated like every command's.
+		return runRead(ctx, positional[1:], *url, fs.Changed("url"), stdout, stderr)
 	case "instance":
 		// A global flag may sit between "instance" and its subcommand: parse
 		// the rest with the globals-only interspersed flagset first (as M1's
