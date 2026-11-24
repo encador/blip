@@ -2,12 +2,14 @@ package egress_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/encador/blip/internal/build"
 	"github.com/encador/blip/internal/egress"
@@ -235,5 +237,120 @@ func TestFallbackLowercasesUnicode(t *testing.T) {
 	rule := egress.Rule{Hosts: []string{"bü_x.example"}}
 	if !rule.Allows("Bü_x.example") {
 		t.Fatal("the fallback must lowercase non-ASCII labels")
+	}
+}
+
+// Cases frozen by job 0038 task 1 (site rule + private guard, DESIGN
+// §7/§11.3).
+
+func TestSiteRuleDomainMatch(t *testing.T) {
+	rule := egress.SiteRule("www.example.org")
+	for _, host := range []string{"example.org", "deep.example.org", "WWW.EXAMPLE.ORG"} {
+		if !rule.Allows(host) {
+			t.Fatalf("SiteRule(www.example.org) must allow %q", host)
+		}
+	}
+	for _, host := range []string{"example.com", "badexample.org", "notexample.org", "example.org.evil.net"} {
+		if rule.Allows(host) {
+			t.Fatalf("SiteRule(www.example.org) must refuse %q", host)
+		}
+	}
+}
+
+func TestSiteRuleIPLiteralExact(t *testing.T) {
+	rule := egress.SiteRule("192.0.2.10")
+	if !rule.Allows("192.0.2.10") {
+		t.Fatal("an IP-literal named host must allow exactly itself")
+	}
+	if rule.Allows("192.0.2.11") {
+		t.Fatal("an IP-literal named host must not allow any other address")
+	}
+}
+
+func TestSiteRuleUnknownSuffixFallsBackToExact(t *testing.T) {
+	rule := egress.SiteRule("myhost.internal")
+	if !rule.Allows("myhost.internal") {
+		t.Fatal("a host without a derivable registrable domain must be allowed exactly")
+	}
+	if rule.Allows("sub.myhost.internal") || rule.Allows("myhost.internal.example.org") {
+		t.Fatal("the fallback must be exact-host only, never a suffix match")
+	}
+}
+
+func TestSiteClientRefusesLoopbackWithoutAllow(t *testing.T) {
+	rec := &recorder{}
+	srv := httptest.NewServer(rec)
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := egress.NewSiteWithTimeout(time.Second, 5*time.Second, false, u.Hostname())
+	req, err := egress.NewRequest(context.Background(), "GET", srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, doErr := client.Do(req)
+	if doErr == nil {
+		t.Fatal("a loopback target must be refused without allowPrivate")
+	}
+	if !errors.Is(doErr, egress.ErrPrivate) {
+		t.Fatalf("the refusal must wrap egress.ErrPrivate, got: %v", doErr)
+	}
+	if atomic.LoadInt64(&rec.hits) != 0 {
+		t.Fatal("the guard must refuse before the connection is made")
+	}
+}
+
+func TestSiteClientRefusesPrivateByNamePostResolution(t *testing.T) {
+	// "localhost" is not an IP literal: only a guard that runs after DNS
+	// resolution can refuse this dial.
+	rec := &recorder{}
+	srv := httptest.NewServer(rec)
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := egress.NewSiteWithTimeout(time.Second, 5*time.Second, false, "localhost")
+	req, err := egress.NewRequest(context.Background(), "GET", "http://localhost:"+u.Port()+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, doErr := client.Do(req)
+	if doErr == nil {
+		t.Fatal("a name resolving to loopback must be refused without allowPrivate")
+	}
+	if !errors.Is(doErr, egress.ErrPrivate) {
+		t.Fatalf("the refusal must wrap egress.ErrPrivate, got: %v", doErr)
+	}
+	if atomic.LoadInt64(&rec.hits) != 0 {
+		t.Fatal("the guard must refuse after resolution but before the connect")
+	}
+}
+
+func TestSiteClientAllowsPrivateWhenAllowed(t *testing.T) {
+	rec := &recorder{}
+	srv := httptest.NewServer(rec)
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := egress.NewSiteWithTimeout(time.Second, 5*time.Second, true, "localhost")
+	req, err := egress.NewRequest(context.Background(), "GET", "http://localhost:"+u.Port()+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, doErr := client.Do(req)
+	if doErr != nil {
+		t.Fatalf("allowPrivate must permit the loopback dial: %v", doErr)
+	}
+	resp.Body.Close()
+	if atomic.LoadInt64(&rec.hits) != 1 {
+		t.Fatalf("server saw %d requests, want 1", rec.hits)
 	}
 }

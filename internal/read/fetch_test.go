@@ -1,0 +1,356 @@
+package read_test
+
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/encador/blip/internal/build"
+	"github.com/encador/blip/internal/read"
+)
+
+// probe records hits, the last User-Agent and the last Referer. When next
+// is non-empty it serves a 302 there instead of a body.
+type probe struct {
+	hits    int64
+	ua      atomic.Value
+	referer atomic.Value
+	next    string
+	status  int
+	body    []byte
+}
+
+func (p *probe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	atomic.AddInt64(&p.hits, 1)
+	p.ua.Store(r.UserAgent())
+	p.referer.Store(r.Referer())
+	if p.next != "" {
+		http.Redirect(w, r, p.next, http.StatusFound)
+		return
+	}
+	if p.status != 0 {
+		w.WriteHeader(p.status)
+	} else {
+		w.WriteHeader(http.StatusOK)
+	}
+	w.Write(p.body)
+}
+
+func uaOf(p *probe) string { got, _ := p.ua.Load().(string); return got }
+
+// fetchErr asserts err is a *read.Error and returns it.
+func fetchErr(t *testing.T, err error) *read.Error {
+	t.Helper()
+	var rerr *read.Error
+	if !errors.As(err, &rerr) {
+		t.Fatalf("error is not *read.Error: %v", err)
+	}
+	return rerr
+}
+
+func mustFetcher(t *testing.T, namedURL string) *read.Fetcher {
+	t.Helper()
+	f, err := read.NewFetcher(true, namedURL)
+	if err != nil {
+		t.Fatalf("NewFetcher: %v", err)
+	}
+	return f
+}
+
+func TestFetchFollowsSameHostRedirect(t *testing.T) {
+	second := &probe{body: []byte("ok")}
+	srv2 := httptest.NewServer(second)
+	defer srv2.Close()
+
+	first := &probe{next: srv2.URL + "/hop"}
+	srv1 := httptest.NewServer(first)
+	defer srv1.Close()
+
+	f := mustFetcher(t, srv1.URL+"/start")
+	res, err := f.Fetch(context.Background(), srv1.URL+"/start")
+	if err != nil {
+		t.Fatalf("a redirect within the named host must be followed: %v", err)
+	}
+	if res.FinalURL != srv2.URL+"/hop" {
+		t.Fatalf("final_url %q, want %q", res.FinalURL, srv2.URL+"/hop")
+	}
+	if res.Status != http.StatusOK {
+		t.Fatalf("status %d, want 200", res.Status)
+	}
+	if string(res.Body) != "ok" {
+		t.Fatalf("body %q, want %q", res.Body, "ok")
+	}
+	wantUA := "blip/" + build.Version
+	if uaOf(first) != wantUA || uaOf(second) != wantUA {
+		t.Fatalf("User-Agent must be %q on every request, got %q / %q", wantUA, uaOf(first), uaOf(second))
+	}
+	// Different port: a different origin, so no Referer on the hop.
+	if ref, _ := second.referer.Load().(string); ref != "" {
+		t.Fatalf("a cross-origin hop must carry no Referer, got %q", ref)
+	}
+	if atomic.LoadInt64(&first.hits) != 1 || atomic.LoadInt64(&second.hits) != 1 {
+		t.Fatalf("hits %d/%d, want 1/1", first.hits, second.hits)
+	}
+}
+
+func TestFetchSendsRefererOnSameOriginHop(t *testing.T) {
+	p := &probe{body: []byte("ok")}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+	p.next = srv.URL + "/to"
+
+	f := mustFetcher(t, srv.URL+"/from")
+	res, err := f.Fetch(context.Background(), srv.URL+"/from")
+	if err != nil {
+		t.Fatalf("same-origin hop must be followed: %v", err)
+	}
+	if res.FinalURL != srv.URL+"/to" {
+		t.Fatalf("final_url %q, want %q", res.FinalURL, srv.URL+"/to")
+	}
+	if atomic.LoadInt64(&p.hits) != 2 {
+		t.Fatalf("hits %d, want 2", p.hits)
+	}
+	if ref, _ := p.referer.Load().(string); ref != srv.URL+"/from" {
+		t.Fatalf("same-origin hop must carry Referer %q, got %q", srv.URL+"/from", ref)
+	}
+}
+
+func TestFetchRefusesCrossSiteHop(t *testing.T) {
+	// A second loopback address plays the role of a different site: the
+	// named host is 127.0.0.1, the hop target is 127.0.0.2 — IP literals
+	// compare by exact host.
+	victim := &probe{}
+	srv2 := httptest.NewUnstartedServer(victim)
+	ln, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Fatalf("binding 127.0.0.2: %v", err)
+	}
+	srv2.Listener = ln
+	srv2.Start()
+	defer srv2.Close()
+
+	first := &probe{next: srv2.URL + "/target"}
+	srv1 := httptest.NewServer(first)
+	defer srv1.Close()
+
+	f := mustFetcher(t, srv1.URL+"/start")
+	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeRedirectBlocked {
+		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	}
+	if rerr.Target != srv2.URL+"/target" {
+		t.Fatalf("the refusal must name the target, got %q", rerr.Target)
+	}
+	// The egress assertion: the refused hop is never dialled.
+	if atomic.LoadInt64(&victim.hits) != 0 {
+		t.Fatal("the refused hop must not be dialled")
+	}
+}
+
+func TestFetchRefusesHTTPSDowngrade(t *testing.T) {
+	plain := &probe{}
+	srvPlain := httptest.NewServer(plain)
+	defer srvPlain.Close()
+
+	tlsP := &probe{next: srvPlain.URL + "/x"}
+	tlsSrv := httptest.NewTLSServer(tlsP)
+	defer tlsSrv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(tlsSrv.Certificate())
+
+	f, err := read.NewFetcherWithTLSRoot(pool, true, tlsSrv.URL+"/start")
+	if err != nil {
+		t.Fatalf("NewFetcherWithTLSRoot: %v", err)
+	}
+	_, ferr := f.Fetch(context.Background(), tlsSrv.URL+"/start")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeRedirectBlocked {
+		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	}
+	if rerr.Target != srvPlain.URL+"/x" {
+		t.Fatalf("the refusal must name the http target, got %q", rerr.Target)
+	}
+	if atomic.LoadInt64(&plain.hits) != 0 {
+		t.Fatal("the downgraded hop must not be dialled")
+	}
+}
+
+func TestFetchAllowsHTTPSUpgrade(t *testing.T) {
+	tlsP := &probe{body: []byte("ok")}
+	tlsSrv := httptest.NewTLSServer(tlsP)
+	defer tlsSrv.Close()
+
+	plain := &probe{next: tlsSrv.URL + "/to"}
+	srv := httptest.NewServer(plain)
+	defer srv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(tlsSrv.Certificate())
+
+	f, err := read.NewFetcherWithTLSRoot(pool, true, srv.URL+"/from")
+	if err != nil {
+		t.Fatalf("NewFetcherWithTLSRoot: %v", err)
+	}
+	res, ferr := f.Fetch(context.Background(), srv.URL+"/from")
+	if ferr != nil {
+		t.Fatalf("an http→https hop must be followed: %v", ferr)
+	}
+	if res.FinalURL != tlsSrv.URL+"/to" {
+		t.Fatalf("final_url %q, want %q", res.FinalURL, tlsSrv.URL+"/to")
+	}
+	if string(res.Body) != "ok" {
+		t.Fatalf("body %q, want %q", res.Body, "ok")
+	}
+}
+
+func TestFetchFollowsAtMostFiveHops(t *testing.T) {
+	mux := http.NewServeMux()
+	// Success chain: /g0 → /g1 → … → /g5 (five hops) serving a body.
+	for i := 0; i < 5; i++ {
+		i := i
+		mux.HandleFunc(fmt.Sprintf("/g%d", i), func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, fmt.Sprintf("/g%d", i+1), http.StatusFound)
+		})
+	}
+	final := &probe{body: []byte("ok")}
+	mux.Handle("/g5", final)
+	// Refusal chain: /h0 → … → /h5, and /h5's Location is the sixth hop.
+	for i := 0; i <= 5; i++ {
+		i := i
+		mux.HandleFunc(fmt.Sprintf("/h%d", i), func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, fmt.Sprintf("/h%d", i+1), http.StatusFound)
+		})
+	}
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	f := mustFetcher(t, srv.URL+"/g0")
+	res, err := f.Fetch(context.Background(), srv.URL+"/g0")
+	if err != nil {
+		t.Fatalf("five hops must be followed: %v", err)
+	}
+	if res.FinalURL != srv.URL+"/g5" {
+		t.Fatalf("final_url %q, want %q", res.FinalURL, srv.URL+"/g5")
+	}
+
+	f2 := mustFetcher(t, srv.URL+"/h0")
+	_, ferr := f2.Fetch(context.Background(), srv.URL+"/h0")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeRedirectBlocked {
+		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	}
+	if !strings.Contains(rerr.Message, "6") {
+		t.Fatalf("the refusal must name the hop count: %q", rerr.Message)
+	}
+}
+
+func TestFetchTooLarge(t *testing.T) {
+	p := &probe{body: make([]byte, 5<<20+1)}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+
+	f := mustFetcher(t, srv.URL+"/big")
+	_, ferr := f.Fetch(context.Background(), srv.URL+"/big")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeTooLarge {
+		t.Fatalf("code %q, want too_large", rerr.Code)
+	}
+}
+
+func TestFetchHTTPError(t *testing.T) {
+	p := &probe{status: http.StatusNotFound}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+
+	f := mustFetcher(t, srv.URL+"/missing")
+	_, ferr := f.Fetch(context.Background(), srv.URL+"/missing")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeHTTPError {
+		t.Fatalf("code %q, want http_error", rerr.Code)
+	}
+	if rerr.Status != http.StatusNotFound {
+		t.Fatalf("status %d, want 404", rerr.Status)
+	}
+}
+
+func TestFetchUnreachable(t *testing.T) {
+	srv := httptest.NewServer(&probe{})
+	dead := srv.URL
+	srv.Close()
+
+	f := mustFetcher(t, dead)
+	_, ferr := f.Fetch(context.Background(), dead)
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeUnreachable {
+		t.Fatalf("code %q, want unreachable", rerr.Code)
+	}
+}
+
+func TestFetchPrivateGuard(t *testing.T) {
+	p := &probe{body: []byte("ok")}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := "http://localhost:" + u.Port() + "/x"
+
+	// Without --allow-private the loopback target is refused.
+	f, err := read.NewFetcher(false, srv.URL+"/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ferr := f.Fetch(context.Background(), srv.URL+"/x")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeBlockedTarget {
+		t.Fatalf("code %q, want blocked_target", rerr.Code)
+	}
+	if atomic.LoadInt64(&p.hits) != 0 {
+		t.Fatal("the refused target must not be dialled")
+	}
+
+	// By name: the guard must fire after resolution.
+	fName, err := read.NewFetcher(false, byName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ferr = fName.Fetch(context.Background(), byName)
+	rerr = fetchErr(t, ferr)
+	if rerr.Code != read.CodeBlockedTarget {
+		t.Fatalf("code %q, want blocked_target (by name)", rerr.Code)
+	}
+
+	// With allowPrivate the same fetch succeeds.
+	fOK, err := read.NewFetcher(true, byName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, ferr := fOK.Fetch(context.Background(), byName)
+	if ferr != nil {
+		t.Fatalf("allowPrivate must permit the loopback dial: %v", ferr)
+	}
+	if string(res.Body) != "ok" {
+		t.Fatalf("body %q, want %q", res.Body, "ok")
+	}
+}
+
+func TestNewFetcherRejectsBadURL(t *testing.T) {
+	if _, err := read.NewFetcher(true, "not a url"); err == nil {
+		t.Fatal("a named URL that is not a parseable http(s) URL with a host must be an error")
+	}
+	if _, err := read.NewFetcher(true, "ftp://example.org/x"); err == nil {
+		t.Fatal("a non-http(s) named URL must be an error")
+	}
+}
