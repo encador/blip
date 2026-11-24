@@ -5,8 +5,8 @@ status: working
 Base: 302c29b
 Dispatch: -
 Milestones: M1 active; M2–M6 remaining
-Done: -
-Remaining: tasks 1–3 (cli skeleton, config precedence, egress)
+Done: task 1 (0002 cli-skeleton, commit b4f4107; review 0003 triaged, cases pinned at 4940c92)
+Remaining: tasks 2–3 (config precedence, egress)
 Tree: clean
 Blocked: -
 ## Work
