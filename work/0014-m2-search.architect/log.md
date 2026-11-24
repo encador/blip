@@ -5,8 +5,8 @@ status: working
 Base: 32f4b3da63846e845bfdd75ffbf36e0990656cfa
 Dispatch: -
 Milestones: M1 done; M2 active; M3–M6 remaining
-Done: task 1 accepted (0021 + reviews 0016/0018/0020/0022; 31 search cases green); task 2 in flight - 0023 failed on three wrong cases (mine), corrected, retry 0024 dispatched
-Remaining: 0024 run + review; closing suite + podman smoke
+Done: task 1 accepted (0021 + reviews; 31 search cases green); task 2 in flight - 0023 failed on my wrong cases (corrected), 0024 implemented, rejected on 3 review cases, fix-forward 0026 in flight
+Remaining: 0026 fix-forward + its review; closing suite + podman smoke
 Tree: clean
 Blocked: -
 ## Work
@@ -41,7 +41,12 @@ Blocked: -
 - dispatch: 0023 cli-search from 34b359a - the tree was clean; checks clean on return; worker blocked on three wrong frozen cases (my authoring errors: a decodeErr if-init that always runs, an --urls-stderr contradiction with the bang-warning case, a header expectation ignoring the job's echoed-query rule); 12/15 cases passed, M1 all green
 - commit: ebfbacb failed attempt kept; commit b073888 reverts files: to the dispatch base
 - changed: internal/cli/search_test.go - the three wrong cases corrected (74b8d22): piped stderr asserts the mandatory bang warning, --urls piped asserts the same warning, human header carries the echoed query; all 15 fail against the reverted stub for the intended reason
-- dispatch: 0024 cli-search-retry - replacement job naming 0023
+- dispatch: 0024 cli-search-retry from 99b2292 - the tree was clean; checks clean on return; acceptance (build/vet/gofmt/test) green; commit ea0054d
+- dispatch: 0025 review-t0024 from a899aec - patch at /tmp/0024/diff.patch (283 lines); tree held only its log; commit of its log at d74fa20's parent (review log committed with the pin commit below)
+- ran: probes of the four findings on a built binary (read --help → not_implemented 2, doctor --version → no_url 4, --url=garbage search --help → invalid_flag 2, read --bogus → not_implemented 2) - findings 1 and 3 confirmed as DESIGN §3 regressions from SetInterspersed(false); finding 2 confirmed (status 0); finding 4 cosmetic
+- changed: internal/cli/search_test.go - 4 review cases pinned; globals-after-command-word, help-over-url-validation and no-Location status fail for the intended reason; empty --time-range green
+- commit: d74fa20 pinned cases
+- dispatch: 0026 fix-review-0025
 ## Decisions
 - D1: M2 split into two tasks — client (wire contract, typed errors) then CLI (validation order, exit codes, rendering). Why: one decision boundary each; exit-code mapping is the CLI's, the client's is the wire. Alternative: one task, rejected — the review patch would cross both the client and the dispatch and a failure would have two unrelated causes.
 - D2: smoke per user decision 2026-11-24 — ad-hoc podman container at close, fallback defer to M6.
