@@ -1,0 +1,167 @@
+// Package testutil is the test-only fake SearXNG. It records every request
+// and serves whatever behaviour a test installs with Respond; SearchBody
+// renders canned /search responses with the raw, unsanitised fields a real
+// instance emits.
+//
+// Only /search exists in M2; /config and /healthz are later milestones'.
+package testutil
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// Request is one recorded incoming request.
+type Request struct {
+	Path      string
+	Params    url.Values
+	UserAgent string
+	Header    http.Header
+}
+
+// SearXNG is a fake SearXNG instance.
+type SearXNG struct {
+	// URL is the instance base URL, without a trailing slash.
+	URL string
+
+	mu      sync.Mutex
+	handler http.HandlerFunc
+	seen    []Request
+	srv     *httptest.Server
+}
+
+// Start launches a fake instance on a loopback port and registers its
+// shutdown with t.Cleanup. Before any Respond call it answers 404 to
+// everything.
+func Start(t *testing.T) *SearXNG {
+	t.Helper()
+	s := &SearXNG{}
+	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		s.seen = append(s.seen, Request{
+			Path:      r.URL.Path,
+			Params:    r.URL.Query(),
+			UserAgent: r.Header.Get("User-Agent"),
+			Header:    r.Header.Clone(),
+		})
+		handler := s.handler
+		s.mu.Unlock()
+		if handler == nil {
+			http.NotFound(w, r)
+			return
+		}
+		handler(w, r)
+	}))
+	t.Cleanup(s.srv.Close)
+	s.URL = strings.TrimSuffix(s.srv.URL, "/")
+	return s
+}
+
+// Respond installs the behaviour for every subsequent request, replacing
+// any earlier one.
+func (s *SearXNG) Respond(h http.HandlerFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.handler = h
+}
+
+// RespondSearch installs a canned format=json /search response: the echoed
+// query (bangs consumed by the instance), raw unsanitised results, and
+// unresponsive engines passed through in order.
+func (s *SearXNG) RespondSearch(echoedQuery string, results []Result, unresponsive [][]string) {
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, SearchBody(echoedQuery, results, unresponsive))
+	})
+}
+
+// Requests returns the requests recorded so far, in order.
+func (s *SearXNG) Requests() []Request {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Request(nil), s.seen...)
+}
+
+// Result is one canned upstream result. The rendered object always carries
+// a few UI-only keys (parsed_url, positions, category, template) besides
+// these, because a real instance does and the client must drop them.
+type Result struct {
+	Title         string
+	URL           string
+	Content       string
+	Engines       []string
+	Score         float64
+	PublishedDate string // upstream "publishedDate"; empty → omitted
+}
+
+// SearchBody renders a SearXNG format=json /search response.
+func SearchBody(echoedQuery string, results []Result, unresponsive [][]string) string {
+	var b strings.Builder
+	b.WriteString(`{"query":`)
+	fmt.Fprintf(&b, "%q", echoedQuery)
+	b.WriteString(`,"number_of_results":999,"results":[`)
+	for i, r := range results {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(`{"title":`)
+		fmt.Fprintf(&b, "%q", r.Title)
+		b.WriteString(`,"url":`)
+		fmt.Fprintf(&b, "%q", r.URL)
+		b.WriteString(`,"content":`)
+		fmt.Fprintf(&b, "%q", r.Content)
+		b.WriteString(`,"engine":`)
+		fmt.Fprintf(&b, "%q", strings.Join(r.Engines, ","))
+		b.WriteString(`,"engines":[`)
+		for j, e := range r.Engines {
+			if j > 0 {
+				b.WriteString(",")
+			}
+			fmt.Fprintf(&b, "%q", e)
+		}
+		b.WriteString(`],"score":`)
+		fmt.Fprintf(&b, "%g", r.Score)
+		if r.PublishedDate != "" {
+			b.WriteString(`,"publishedDate":`)
+			fmt.Fprintf(&b, "%q", r.PublishedDate)
+		}
+		b.WriteString(`,"positions":[1],"category":"general","template":"default.html","parsed_url":["https","example.com","/x","","",""]`)
+		b.WriteString("}")
+	}
+	b.WriteString(`],"answers":[],"corrections":[],"infoboxes":[],"suggestions":[],"unresponsive_engines":[`)
+	for i, u := range unresponsive {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString("[")
+		for j, part := range u {
+			if j > 0 {
+				b.WriteString(",")
+			}
+			fmt.Fprintf(&b, "%q", part)
+		}
+		b.WriteString("]")
+	}
+	b.WriteString(`]}`)
+	return b.String()
+}
+
+// Fill returns n canned results, distinguishable by index.
+func Fill(n int) []Result {
+	rs := make([]Result, n)
+	for i := range rs {
+		rs[i] = Result{
+			Title:   fmt.Sprintf("title %d", i),
+			URL:     fmt.Sprintf("https://example.com/r%d", i),
+			Content: fmt.Sprintf("content %d", i),
+			Engines: []string{"google"},
+			Score:   float64(i + 1),
+		}
+	}
+	return rs
+}

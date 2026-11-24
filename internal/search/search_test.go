@@ -1,0 +1,355 @@
+package search_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/encador/blip/internal/search"
+	"github.com/encador/blip/internal/testutil"
+)
+
+// canned asks the fake for the standard three-result response to a
+// consumed bang.
+func canned(s *testutil.SearXNG) {
+	s.RespondSearch("nerdctl", []testutil.Result{
+		{Title: "nerdctl", URL: "https://example.com/nerdctl", Content: "Docker-compatible CLI for containerd.", Engines: []string{"google"}, Score: 3.2},
+		{Title: "nerdctl docs", URL: "https://example.com/docs", Content: "Docs.", Engines: []string{"duckduckgo", "bing"}, Score: 1.5, PublishedDate: "2024-01-02T03:04:05Z"},
+		{Title: "nerdctl repo", URL: "https://example.com/repo", Content: "Source.", Engines: []string{"github"}, Score: 1.1},
+	}, [][]string{{"brave", "Suspended: too many requests"}})
+}
+
+// okDo runs a search expected to succeed and returns the envelope.
+func okDo(t *testing.T, base string, p search.Params) *search.Envelope {
+	t.Helper()
+	env, err := search.Do(context.Background(), base, p)
+	if err != nil {
+		t.Fatalf("search.Do: unexpected error: %v", err)
+	}
+	if env == nil {
+		t.Fatal("search.Do returned no envelope (stub)")
+	}
+	return env
+}
+
+func TestRequestShape(t *testing.T) {
+	s := testutil.Start(t)
+	canned(s)
+	base := s.URL
+
+	for _, tt := range []struct {
+		name      string
+		query     string
+		timeRange string
+	}{
+		{"verbatim bangs and unicode", ":fr !wp Wau Holland über", ""},
+		{"time_range present", "nerdctl", "day"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			before := len(s.Requests())
+			if _, err := search.Do(context.Background(), base, search.Params{Query: tt.query, TimeRange: tt.timeRange}); err != nil {
+				t.Fatalf("search.Do: unexpected error: %v", err)
+			}
+			seen := s.Requests()
+			if len(seen) != before+1 {
+				t.Fatalf("sent %d new requests, want exactly 1", len(seen)-before)
+			}
+			r := seen[len(seen)-1]
+			if r.Path != "/search" {
+				t.Fatalf("request path %q, want /search", r.Path)
+			}
+			if got := r.Params.Get("q"); got != tt.query {
+				t.Fatalf("q param %q, want the query verbatim %q", got, tt.query)
+			}
+			if got := r.Params.Get("format"); got != "json" {
+				t.Fatalf("format param %q, want json", got)
+			}
+			wantRange := tt.timeRange
+			if got := r.Params.Get("time_range"); got != wantRange {
+				t.Fatalf("time_range param %q, want %q (sent only when the flag is set)", got, wantRange)
+			}
+			if r.UserAgent != "blip/dev" {
+				t.Fatalf("User-Agent %q, want blip/<version>", r.UserAgent)
+			}
+		})
+	}
+}
+
+func TestEnvelopeShapeAndKeys(t *testing.T) {
+	s := testutil.Start(t)
+	canned(s)
+
+	env := okDo(t, s.URL, search.Params{Query: "!gh nerdctl"})
+
+	if env.Schema != 1 {
+		t.Fatalf("schema %d, want 1", env.Schema)
+	}
+	// The envelope's query is the instance's echo (bangs consumed), not
+	// the sent text.
+	if env.Query != "nerdctl" {
+		t.Fatalf("query %q, want the echoed %q", env.Query, "nerdctl")
+	}
+	if len(env.Results) != 3 {
+		t.Fatalf("%d results, want 3", len(env.Results))
+	}
+	r := env.Results[0]
+	if r.Title != "nerdctl" || r.URL != "https://example.com/nerdctl" || r.Content != "Docker-compatible CLI for containerd." {
+		t.Fatalf("result 0 = %+v", r)
+	}
+	if r.Engines[0] != "google" || r.Score != 3.2 {
+		t.Fatalf("result 0 engines/score = %v/%g", r.Engines, r.Score)
+	}
+	if r.Published != nil {
+		t.Fatalf("published = %v, want null when upstream omits publishedDate", r.Published)
+	}
+	if env.Results[1].Published != "2024-01-02T03:04:05Z" {
+		t.Fatalf("published = %v, want upstream publishedDate passed through", env.Results[1].Published)
+	}
+	want := [][]string{{"brave", "Suspended: too many requests"}}
+	if len(env.UnresponsiveEngines) != 1 || env.UnresponsiveEngines[0][0] != want[0][0] || env.UnresponsiveEngines[0][1] != want[0][1] {
+		t.Fatalf("unresponsive_engines = %v, want %v passed through unmodified", env.UnresponsiveEngines, want)
+	}
+
+	// The emitted JSON carries exactly the seven result keys — the fake's
+	// UI-only keys (positions, category, template, parsed_url, engine)
+	// must be gone, and the envelope exactly the five envelope keys.
+	blob, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(blob, &out); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	wantKeys := []string{"schema", "query", "results", "unresponsive_engines", "unknown_bangs"}
+	if len(out) != len(wantKeys) {
+		t.Fatalf("envelope keys = %v, want exactly %v", out, wantKeys)
+	}
+	for _, k := range wantKeys {
+		if _, ok := out[k]; !ok {
+			t.Fatalf("envelope key %q missing; got %v", k, out)
+		}
+	}
+	var r0 map[string]any
+	if res, ok := out["results"].([]any); !ok || len(res) != 3 {
+		t.Fatalf("results in JSON: %v", out["results"])
+	} else {
+		r0 = res[0].(map[string]any)
+		wantResKeys := []string{"title", "url", "content", "truncated", "engines", "published", "score"}
+		if len(r0) != len(wantResKeys) {
+			t.Fatalf("result keys = %v, want exactly %v", r0, wantResKeys)
+		}
+		for _, k := range wantResKeys {
+			if _, ok := r0[k]; !ok {
+				t.Fatalf("result key %q missing; got %v", k, r0)
+			}
+		}
+		if _, ok := r0["positions"]; ok {
+			t.Fatal("UI-only key positions survived into the result")
+		}
+	}
+}
+
+func TestSanitising(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title:   "Title &amp; more",
+		URL:     "https://example.com/x",
+		Content: "Some <b>bold</b> \x1b[31mred\x1b[0m &amp; text with a bell \x07 and a NUL \x00.",
+		Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+
+	if env.Results[0].Title != "Title & more" {
+		t.Fatalf("title %q, want HTML entities decoded", env.Results[0].Title)
+	}
+	want := "Some bold red & text with a bell  and a NUL ."
+	if env.Results[0].Content != want {
+		t.Fatalf("content %q, want tags stripped, ANSI escapes and control characters stripped, entities decoded: %q", env.Results[0].Content, want)
+	}
+	if env.Results[0].Truncated {
+		t.Fatal("truncated = true for a short snippet, want false")
+	}
+}
+
+func TestContentCapIsFiveHundredRunes(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{
+		{Title: "t", URL: "https://example.com/a", Content: strings.Repeat("a", 600)},
+		{Title: "t", URL: "https://example.com/b", Content: strings.Repeat("é", 501)},
+		{Title: "t", URL: "https://example.com/c", Content: strings.Repeat("c", 500)},
+	}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+
+	if got := len([]rune(env.Results[0].Content)); got != 500 {
+		t.Fatalf("600-char content capped to %d runes, want 500", got)
+	}
+	if !env.Results[0].Truncated {
+		t.Fatal("600-char content: truncated = false, want true")
+	}
+	if got := len([]rune(env.Results[1].Content)); got != 500 {
+		t.Fatalf("cap must count runes: 501 é became %d runes, want 500 (bytes would be 1000)", got)
+	}
+	if !env.Results[1].Truncated {
+		t.Fatal("501-rune content: truncated = false, want true")
+	}
+	if got := len([]rune(env.Results[2].Content)); got != 500 {
+		t.Fatalf("exactly-500 content changed to %d runes, want untouched 500", got)
+	}
+	if env.Results[2].Truncated {
+		t.Fatal("exactly-500 content: truncated = true, want false")
+	}
+}
+
+func TestLimitSlicesClientSide(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", testutil.Fill(12), nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if len(env.Results) != 10 {
+		t.Fatalf("default limit: %d results, want 10", len(env.Results))
+	}
+
+	env = okDo(t, s.URL, search.Params{Query: "x", Limit: 5})
+	if len(env.Results) != 5 {
+		t.Fatalf("--limit 5: %d results, want 5", len(env.Results))
+	}
+
+	env = okDo(t, s.URL, search.Params{Query: "x", Limit: 50})
+	if len(env.Results) != 12 {
+		t.Fatalf("limit above available: %d results, want all 12", len(env.Results))
+	}
+}
+
+func TestExternalBangIsNeverFollowed(t *testing.T) {
+	s := testutil.Start(t)
+	const target = "https://duckduckgo.com/?q=x"
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", target)
+		w.WriteHeader(http.StatusFound)
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "!!g x"})
+	if err == nil {
+		t.Fatal("3xx response: no error, want external_bang")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) {
+		t.Fatalf("error %T, want *search.Error", err)
+	}
+	if se.Kind != search.KindExternalBang {
+		t.Fatalf("kind %q, want external_bang", se.Kind)
+	}
+	if se.Target != target {
+		t.Fatalf("target %q, want the Location %q", se.Target, target)
+	}
+	// The redirect is never followed: no second dial, ever.
+	if n := len(s.Requests()); n != 1 {
+		t.Fatalf("%d requests after a 3xx, want exactly 1 (redirect never followed, target host never dialled)", n)
+	}
+}
+
+func TestFormatRefusedOn403(t *testing.T) {
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte("<html><body>403</body></html>"))
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal("403 response: no error, want format_refused")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) {
+		t.Fatalf("error %T, want *search.Error", err)
+	}
+	if se.Kind != search.KindFormatRefused {
+		t.Fatalf("kind %q, want format_refused (html-only instance)", se.Kind)
+	}
+}
+
+func TestHTTPErrorCarriesStatus(t *testing.T) {
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal("500 response: no error, want http_error")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) {
+		t.Fatalf("error %T, want *search.Error", err)
+	}
+	if se.Kind != search.KindHTTPError {
+		t.Fatalf("kind %q, want http_error", se.Kind)
+	}
+	if se.Status != http.StatusInternalServerError {
+		t.Fatalf("status %d, want 500", se.Status)
+	}
+}
+
+func TestUnreachable(t *testing.T) {
+	// A port that is open and then closed: nothing listens there.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+
+	_, err = search.Do(context.Background(), "http://"+addr, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal("closed port: no error, want unreachable")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) {
+		t.Fatalf("error %T, want *search.Error", err)
+	}
+	if se.Kind != search.KindUnreachable {
+		t.Fatalf("kind %q, want unreachable", se.Kind)
+	}
+}
+
+func TestUnknownBangsFromEchoedQuery(t *testing.T) {
+	s := testutil.Start(t)
+	// The instance consumed "!wp" and ":fr" but not the typos.
+	s.RespondSearch("!gihub nerdctl :zz !gihub", []testutil.Result{
+		{Title: "t", URL: "https://example.com/x", Content: "c", Engines: []string{"wikipedia"}},
+	}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "!gihub nerdctl :zz !gihub !wp :fr"})
+
+	want := []string{"!gihub", ":zz"}
+	if len(env.UnknownBangs) != len(want) {
+		t.Fatalf("unknown_bangs = %v, want %v (order of appearance, deduplicated)", env.UnknownBangs, want)
+	}
+	for i := range want {
+		if env.UnknownBangs[i] != want[i] {
+			t.Fatalf("unknown_bangs = %v, want %v", env.UnknownBangs, want)
+		}
+	}
+}
+
+func TestZeroResults(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("zzz", nil, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "zzz"})
+
+	if env.Results == nil {
+		t.Fatal("results is nil, want an empty (non-nil) slice")
+	}
+	if len(env.Results) != 0 {
+		t.Fatalf("%d results, want 0", len(env.Results))
+	}
+}
