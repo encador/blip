@@ -33,7 +33,11 @@ func (p *probe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.ua.Store(r.UserAgent())
 	p.referer.Store(r.Referer())
 	if p.next != "" {
-		http.Redirect(w, r, p.next, http.StatusFound)
+		// Single-use: the hop target serves a body instead of
+		// redirecting back to itself.
+		next := p.next
+		p.next = ""
+		http.Redirect(w, r, next, http.StatusFound)
 		return
 	}
 	if p.status != 0 {
