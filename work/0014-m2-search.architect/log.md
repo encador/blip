@@ -1,12 +1,12 @@
 ---
-status: working
+status: done
 ---
 ## State
 Base: 32f4b3da63846e845bfdd75ffbf36e0990656cfa
 Dispatch: -
-Milestones: M1 done; M2 active; M3–M6 remaining
-Done: task 1 accepted (0021 + reviews; 31 search cases green); task 2 in flight - 0023 failed on my wrong cases (corrected), 0024 implemented, rejected on 3 review cases, fix-forward 0026 in flight
-Remaining: 0026 fix-forward + its review; closing suite + podman smoke
+Milestones: M1 done; M2 done; M3–M6 remaining
+Done: task 1 (0015/0017/0019 rejected on review cases, 0021 accepted; 31 client cases), task 2 (0023 failed on my wrong cases, 0024 rejected on review cases, 0026/0028/0030 accepted after reviews 0025/0027/0029/0031; 31 CLI search cases + locks). Milestone closed.
+Remaining: -
 Tree: clean
 Blocked: -
 ## Work
@@ -46,7 +46,21 @@ Blocked: -
 - ran: probes of the four findings on a built binary (read --help → not_implemented 2, doctor --version → no_url 4, --url=garbage search --help → invalid_flag 2, read --bogus → not_implemented 2) - findings 1 and 3 confirmed as DESIGN §3 regressions from SetInterspersed(false); finding 2 confirmed (status 0); finding 4 cosmetic
 - changed: internal/cli/search_test.go - 4 review cases pinned; globals-after-command-word, help-over-url-validation and no-Location status fail for the intended reason; empty --time-range green
 - commit: d74fa20 pinned cases
-- dispatch: 0026 fix-review-0025
+- dispatch: 0026 fix-review-0025 from 7229b9b - the tree was clean; checks clean on return; acceptance green; commit 7df91b5
+- dispatch: 0027 review-t0026 from 0b7eca0 - patch at /tmp/0026/diff.patch (178 lines); tree held only its log; verified the reviewer's M1 claims against the M1 source and a probe binary before pinning
+- changed: internal/cli/search_test.go - review-0027 cases pinned; unknown-word/bare-instance globals fail, five stub-precedence locks green
+- commit: 9432d79 pinned cases
+- dispatch: 0028 fix-review-0027 from 596201b - the tree was clean; checks clean on return; acceptance green; commit 95b0bb5
+- dispatch: 0029 review-t0028 from 4fa2713 - patch at /tmp/0028/diff.patch (62 lines); tree held only its log; probes confirmed one real failing case (instance up with a global before the subword) and six green corners
+- changed: internal/cli/search_test.go - review-0029 cases pinned; one fails, six green
+- commit: 753dba0 pinned cases
+- dispatch: 0030 fix-review-0029 from ac022a9 - the tree was clean; checks clean on return; acceptance green; commit a95042e
+- dispatch: 0031 review-t0030 from 9e026ec - patch at /tmp/0030/diff.patch (54 lines); tree held only its log; all five uncovered probes green, the `--` finding out of scope (D13)
+- changed: internal/cli/search_test.go - six green locks from review 0031; commit 3912d30; triage clean, task 2 accepted
+- ran: closing run go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 -> all green (31 search-client, 50 CLI search incl. locks, 24 M1, rest)
+- ran: podman smoke per user decision - image docker.io/searxng/searxng:latest (99f68128b7e0), port 127.0.0.1:8888, settings file with search.formats [html, json] per DESIGN §10; /healthz healthy after 1 s; blip search piped -> single-line envelope, exit 0; --urls -> one URL per line, exit 0; raw-format probe confirmed the wire assumptions (top-level query echo, unresponsive_engines, per-result publishedDate, ~24 upstream result keys); container removed
+- changed: PLAN.md M2 row done; DECISIONS.md entries for the M2 decisions
+- commit: closing commit (PLAN.md M2 row done, this log status: done)
 ## Decisions
 - D1: M2 split into two tasks — client (wire contract, typed errors) then CLI (validation order, exit codes, rendering). Why: one decision boundary each; exit-code mapping is the CLI's, the client's is the wire. Alternative: one task, rejected — the review patch would cross both the client and the dispatch and a failure would have two unrelated causes.
 - D2: smoke per user decision 2026-11-24 — ad-hoc podman container at close, fallback defer to M6.
@@ -57,3 +71,7 @@ Blocked: -
 - D7: review 0018 triage. Accepted: finding 1 (results:null) - a null results value is an instance anomaly; DESIGN §5 keeps exit 3 for genuine no-results, so null → unreachable is pinned as a fix. Out of scope, discarded: finding 2 (bogus-comment swallowing after `</`/`<!`) - x/net/html follows the HTML5 spec exactly (browsers swallow the same text), DESIGN §12 mandates the mature library, and re-injecting that text would be the regex fragility the fix replaced; the requirement's real subject, a bare `<` before text, is pinned instead. Uncovered pins: results wrong shape (green), bare `<` visible (green), comment with inner `>` (green), single-pass entity decode (green), unterminated CSI swallows its tail (terminal semantics; fails, fix). Two behavioural fixes → fix-forward 0019.
 - D8: review 0020 triage. Accepted, both against my own frozen job text: finding 1 - 0019's requirement says an unterminated CSI 'consumes to the end of the text' but the regex stops at the first non-class rune, leaking `fl\u009b31é` → `flé` (and the entity-decoded variant); pinned. Finding 2 - 0017's requirement says 'the upstream results key' but encoding/json matches case-insensitively, so `{"Results":[]}` passes as an empty search; pinned. Uncovered: ESC-unterminated-at-end pinned green; whitespace-padded null verified correct in usableResults (TrimSpace) and pinned green as a lock. Discarded: results:[null] (degenerate, real instances never emit null entries, spec silent), unresponsive wrong shape → whole call unreachable (conservative, spec silent, safe). Two fixes → fix-forward 0021.
 - D9: review 0022 triage - clean, task 1 accepted. Finding 1 (trailing junk after the JSON value now rejected) accepted as the restructure's semantics and pinned green: one JSON value is the whole response, and strictness is contract-conservative. Finding 2 (results:[null] → one blank result) discarded again, consistent with D8: the frozen 'wrongly shaped value' is the results value itself, and null elements never occur on the wire. Findings 3 and 4 (malformed CSI: param-after-intermediate, a second introducer inside an unterminated tail) discarded: degenerate hostile input where any terminal-plausible answer is cosmetic; the frozen 'terminated' means well-formed, and 'consumes the rest of the text' is pinned by a case. Uncovered: entity-encoded introducer, terminated C1 with multibyte text, short body read failure - all pinned and green at pin time; escaped key spelling skipped (\u0072esults decodes to the same literal key). Evidence: commit 5270d71, 31/31 cases green.
+- D10: 0023's block was mine, not the worker's - three frozen cases were wrong as frozen (a decodeErr if-init that always runs; an --urls-stderr expectation contradicting the mandatory bang warning; a header ignoring the job's own echoed-query rule). Corrected in test commit 74b8d22, attempt kept (ebfbacb) and reverted (b073888) per the failed-run protocol, retry 0024 dispatched. The worker was right to stop rather than invent rules for contradictory cases.
+- D11: reviews 0025/0027/0029 all trace to one architectural decision - SetInterspersed(false) plus per-command flagsets - whose side effects M1's pins never covered. 0026 (stub branches), 0028 (unknown-command branches), 0030 (the instance subword) each fixed exactly the named cases; every round's new findings were previously unpinned corners verified by probe before pinning, never the same failure twice, so the Stop rule (acceptance failures) never triggered. Reviewer claim about M1's --url handling was checked against the M1 source and found wrong (M1 was last-wins, not reject-any-bad-pass) - finding discarded on evidence.
+- D12: task 2 accepted after review 0031: one out-of-scope finding deferred, six green locks pinned. The `--` terminator after `instance up` is dropped by the branch's double parse (usage instead of the stub): the spec is silent on `--`, the M2 job's M1-protection list does not name it, the branch is the transitional stub M6 replaces wholesale (M1's own job text declared stub behaviour transitional), and the family had already taken three fix rounds. Recorded in DECISIONS.md as deferred to M6 rather than silently dropped.
+- D13: the smoke validated the wire assumptions the fake could not: real SearXNG echoes the query at top level (the unknown-bang design rests on it), emits unresponsive_engines tuples, carries ~24 result keys of which we emit the seven, and spells the date key publishedDate (D4). Evidence: podman run 2026-11-24, image searxng:latest 99f68128b7e0, probes above.
