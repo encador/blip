@@ -29,6 +29,8 @@ Blocked: -
 - commit: 4fba7a5 task 1 - worker 0040's implementation plus its log; the worker's development loop and its overlay evidence were not the decision, my own acceptance run was
 - changed: work/0041-review-t0040.review/job.md + /tmp/0040/diff.patch (436 lines) - review job for the task diff
 - dispatch: 0041 review-t0040 from ba0de76 - the tree was clean; on return the tree held only its log; findings triaged in D5
+- commit: 8597d50 review log + triage; c7dc7ac the six uncovered cases (three fail against 0040: unspecified guard gap, status/body order, Target redaction; three pin already-correct behaviour)
+- changed: work/0042-fix-review-0041.worker/job.md - fix-forward for the three failing cases plus the doc-comment ride-along; task 1 is not accepted until they are green
 ## Decisions
 - D1: read's stdout payload is an array always, one object per URL, whatever the count; single-URL failure is the stderr error object with empty stdout. User decision 2026-11-24 - same family as 0032's JSON-always: one shape per command, no consumer-side branching. Alternative discarded: bare object for single (human-eyeball convenience, and that reader was established not to exist in 0032).
 - D2: `paywall` is reserved, never emitted in v1; paywalled pages surface as whatever a plain fetch yields. User decision 2026-11-24, overriding my draft's prose-marker heuristic - their counterargument was better: markers false-positive on CTA-only pages and miss teaser-bearing paywalls; the isAccessibleForFree declaration alternative covers too few pages to be worth code. Phase 0 edits DESIGN to mark the reservation.
