@@ -517,3 +517,105 @@ func TestC1CSIIsStripped(t *testing.T) {
 		t.Fatalf("content %q, want %q (C1 CSI sequence stripped with its parameters)", env.Results[0].Content, want)
 	}
 }
+
+// Cases pinned by review 0018 for the fix-forward 0017 diff.
+
+func TestResultsNullIsUnreachable(t *testing.T) {
+	// The key is present but null: an instance anomaly, not an empty
+	// search. blip distinguishes "no results" (exit 3) from "instance
+	// did not answer a usable response" (exit 4); a null results value
+	// is the latter.
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"query":"x","results":null}`)
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal(`200 with "results":null: no error, want unreachable`)
+	}
+	var se *search.Error
+	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+		t.Fatalf(`200 with "results":null: error %v, want unreachable`, err)
+	}
+}
+
+func TestResultsWrongShapeIsUnreachable(t *testing.T) {
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"query":"x","results":5}`)
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal(`200 with "results":5: no error, want unreachable`)
+	}
+	var se *search.Error
+	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+		t.Fatalf(`200 with "results":5: error %v, want unreachable`, err)
+	}
+}
+
+func TestBareAngleBracketStaysVisible(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title:   "t",
+		URL:     "https://example.com/x",
+		Content: "a < b and 3 < 5",
+		Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if want := "a < b and 3 < 5"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (a < that does not start a tag is text)", env.Results[0].Content, want)
+	}
+}
+
+func TestCommentStrippedWithInnerGT(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title:   "t",
+		URL:     "https://example.com/x",
+		Content: "x<!-- a > b -->y",
+		Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if want := "xy"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (a comment, quoted > included, is not text)", env.Results[0].Content, want)
+	}
+}
+
+func TestEntityDecodeIsSinglePass(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title:   "t",
+		URL:     "https://example.com/x",
+		Content: "&amp;lt;b&amp;gt;x",
+		Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	if want := "&lt;b&gt;x"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (entities decode once, not recursively)", env.Results[0].Content, want)
+	}
+}
+
+func TestUnterminatedCSISwallowsTail(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("x", []testutil.Result{{
+		Title:   "t",
+		URL:     "https://example.com/x",
+		Content: "fl\u009b31",
+		Engines: []string{"google"},
+	}}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+	// Terminal semantics: an unterminated CSI consumes to the end of the
+	// text, so its parameters never leak into the snippet.
+	if want := "fl"; env.Results[0].Content != want {
+		t.Fatalf("content %q, want %q (unterminated CSI swallows its tail)", env.Results[0].Content, want)
+	}
+}
