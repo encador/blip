@@ -68,7 +68,7 @@ var timeRanges = map[string]bool{
 // runSearch implements `blip search`. globalURL is the --url value parsed
 // before the command word and globalURLSet whether it was passed; the command
 // repeats --url so it also works after the command word.
-func runSearch(ctx context.Context, args []string, globalURL string, globalURLSet bool, stdout, stderr io.Writer) int {
+func runSearch(ctx context.Context, args []string, globalURL string, globalURLSet bool, m mode, stdout, stderr io.Writer) int {
 	fs := pflag.NewFlagSet("search", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.SortFlags = false
@@ -80,10 +80,10 @@ func runSearch(ctx context.Context, args []string, globalURL string, globalURLSe
 	help := fs.Bool("help", false, "show help")
 	version := fs.Bool("version", false, "print build information")
 	if err := fs.Parse(args); err != nil {
-		return fail(stderr, codeInvalidFlag, err.Error())
+		return fail(m, stderr, codeInvalidFlag, err.Error())
 	}
 
-	// --help and --version are always text.
+	// --help and --version are always text, in either mode.
 	if *help {
 		fmt.Fprint(stdout, searchUsage)
 		return exitOK
@@ -100,14 +100,14 @@ func runSearch(ctx context.Context, args []string, globalURL string, globalURLSe
 	if fs.Changed("url") {
 		flagURL, flagURLSet = *url, true
 	}
-	if !checkURLFlag(stderr, flagURL, flagURLSet) {
+	if !checkURLFlag(m, stderr, flagURL, flagURLSet) {
 		return exitError
 	}
 	if *limit < 1 {
-		return fail(stderr, codeInvalidFlag, fmt.Sprintf("invalid --limit %d: want at least 1", *limit))
+		return fail(m, stderr, codeInvalidFlag, fmt.Sprintf("invalid --limit %d: want at least 1", *limit))
 	}
 	if fs.Changed("time-range") && !timeRanges[*timeRange] {
-		return fail(stderr, codeInvalidFlag, fmt.Sprintf("invalid --time-range %q: want day, week, month or year", *timeRange))
+		return fail(m, stderr, codeInvalidFlag, fmt.Sprintf("invalid --time-range %q: want day, week, month or year", *timeRange))
 	}
 
 	// Query shape: positional words, or --query - reading stdin. The two
@@ -115,10 +115,10 @@ func runSearch(ctx context.Context, args []string, globalURL string, globalURLSe
 	positional := fs.Args()
 	queryChanged := fs.Changed("query")
 	if queryChanged && *queryFlag != "-" {
-		return fail(stderr, codeInvalidFlag, fmt.Sprintf("invalid --query %q: only '-' (read stdin) is accepted", *queryFlag))
+		return fail(m, stderr, codeInvalidFlag, fmt.Sprintf("invalid --query %q: only '-' (read stdin) is accepted", *queryFlag))
 	}
 	if queryChanged && len(positional) > 0 {
-		return fail(stderr, codeInvalidFlag, "invalid --query -: do not combine it with positional query words")
+		return fail(m, stderr, codeInvalidFlag, "invalid --query -: do not combine it with positional query words")
 	}
 
 	query := ""
@@ -126,44 +126,46 @@ func runSearch(ctx context.Context, args []string, globalURL string, globalURLSe
 	case queryChanged:
 		body, err := io.ReadAll(os.Stdin)
 		if err != nil {
-			return fail(stderr, codeInvalidFlag, fmt.Sprintf("cannot read query from stdin: %v", err))
+			return fail(m, stderr, codeInvalidFlag, fmt.Sprintf("cannot read query from stdin: %v", err))
 		}
 		query = strings.TrimSpace(string(body))
 	default:
 		query = strings.Join(positional, " ")
 	}
 	if query == "" {
-		return fail(stderr, codeInvalidFlag, "no query: pass query words or --query -")
+		return fail(m, stderr, codeInvalidFlag, "no query: pass query words or --query -")
 	}
 	if utf8.RuneCountInString(query) > maxQueryRunes {
-		return fail(stderr, codeInvalidFlag, fmt.Sprintf("query is %d runes, the maximum is %d", utf8.RuneCountInString(query), maxQueryRunes))
+		return fail(m, stderr, codeInvalidFlag, fmt.Sprintf("query is %d runes, the maximum is %d", utf8.RuneCountInString(query), maxQueryRunes))
 	}
 
 	// Argument errors win over resolution: only now does an unconfigured
 	// instance produce the exit-4 hint.
-	if !requireInstance(stderr, flagURL) {
+	if !requireInstance(m, stderr, flagURL) {
 		return exitNoConfig
 	}
 	base, _, _ := config.Resolve(flagURL)
 
 	env, err := search.Do(ctx, base, search.Params{Query: query, TimeRange: *timeRange, Limit: *limit})
 	if err != nil {
-		return failSearch(stderr, base, err)
+		return failSearch(m, stderr, base, err)
 	}
 
-	warnSearch(stderr, env)
+	warnSearch(m, stderr, env)
 
 	switch {
 	case *urls:
 		for _, r := range env.Results {
 			fmt.Fprintln(stdout, r.URL)
 		}
-	default:
+	case m == modeJSON:
 		payload, merr := json.Marshal(env)
 		if merr != nil {
-			return fail(stderr, codeInvalidFlag, merr.Error())
+			return fail(m, stderr, codeInvalidFlag, merr.Error())
 		}
 		fmt.Fprintf(stdout, "%s\n", payload)
+	default:
+		writeHumanSearch(stdout, env)
 	}
 
 	if len(env.Results) == 0 {
@@ -174,10 +176,10 @@ func runSearch(ctx context.Context, args []string, globalURL string, globalURLSe
 
 // failSearch maps a search failure to the JSON error object (failAs) and the
 // per-kind exit code, with the pinned message.
-func failSearch(stderr io.Writer, base string, err error) int {
+func failSearch(m mode, stderr io.Writer, base string, err error) int {
 	var se *search.Error
 	if !errors.As(err, &se) {
-		return failAs(stderr, exitNoConfig, "unreachable", fmt.Sprintf("instance %s unreachable", base))
+		return failAs(m, stderr, exitNoConfig, "unreachable", fmt.Sprintf("instance %s unreachable", base))
 	}
 	switch se.Kind {
 	case search.KindExternalBang:
@@ -185,29 +187,57 @@ func failSearch(stderr io.Writer, base string, err error) int {
 		if se.Target == "" {
 			message = fmt.Sprintf("external bang redirect (status %d) not followed", se.Status)
 		}
-		return failAs(stderr, exitError, string(se.Kind), message)
+		return failAs(m, stderr, exitError, string(se.Kind), message)
 	case search.KindUnreachable:
-		return failAs(stderr, exitNoConfig, string(se.Kind), fmt.Sprintf("instance %s unreachable", base))
+		return failAs(m, stderr, exitNoConfig, string(se.Kind), fmt.Sprintf("instance %s unreachable", base))
 	case search.KindHTTPError:
-		return failAs(stderr, exitNoConfig, string(se.Kind), fmt.Sprintf("instance %s returned HTTP %d", base, se.Status))
+		return failAs(m, stderr, exitNoConfig, string(se.Kind), fmt.Sprintf("instance %s returned HTTP %d", base, se.Status))
 	case search.KindFormatRefused:
-		return failAs(stderr, exitUpstream, string(se.Kind), fmt.Sprintf("instance %s refused format=json: enable search.formats: [html, json] in settings.yml", base))
+		return failAs(m, stderr, exitUpstream, string(se.Kind), fmt.Sprintf("instance %s refused format=json: enable search.formats: [html, json] in settings.yml", base))
 	default:
-		return failAs(stderr, exitNoConfig, string(se.Kind), fmt.Sprintf("instance %s unreachable", base))
+		return failAs(m, stderr, exitNoConfig, string(se.Kind), fmt.Sprintf("instance %s unreachable", base))
 	}
 }
 
-// warnSearch writes the warnings to stderr as plain text; stderr's JSON
-// object shape is reserved for errors. Both unknown bangs and unresponsive
-// engines always warn.
-func warnSearch(stderr io.Writer, env *search.Envelope) {
+// warnSearch writes the warnings to stderr as plain text in both modes;
+// stderr's JSON object shape is reserved for errors. Unknown bangs warn in
+// both modes; unresponsive engines are human-mode only and travel in the
+// enveloped verbatim otherwise.
+func warnSearch(m mode, stderr io.Writer, env *search.Envelope) {
 	for _, bang := range env.UnknownBangs {
 		fmt.Fprintf(stderr, "blip: unknown bang %q searched as text\n", bang)
+	}
+	if m != modeHuman {
+		return
 	}
 	for _, entry := range env.UnresponsiveEngines {
 		if len(entry) == 0 {
 			continue
 		}
 		fmt.Fprintf(stderr, "blip: unresponsive engine %s: %s\n", entry[0], strings.Join(entry[1:], ": "))
+	}
+}
+
+// writeHumanSearch renders the pinned human layout: the echoed query and the
+// result count, then title, URL and content per result with a four-space
+// indent. A truncated content gets an ellipsis; empty content gets no line.
+func writeHumanSearch(w io.Writer, env *search.Envelope) {
+	count := len(env.Results)
+	plural := "results"
+	if count == 1 {
+		plural = "result"
+	}
+	fmt.Fprintf(w, "%s — %d %s\n", env.Query, count, plural)
+	for i, r := range env.Results {
+		fmt.Fprintf(w, "%d. %s\n", i+1, r.Title)
+		fmt.Fprintf(w, "    %s\n", r.URL)
+		if r.Content == "" {
+			continue
+		}
+		ellipsis := ""
+		if r.Truncated {
+			ellipsis = "…"
+		}
+		fmt.Fprintf(w, "    %s%s\n", r.Content, ellipsis)
 	}
 }

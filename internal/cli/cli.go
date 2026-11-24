@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 
 	"github.com/spf13/pflag"
 
@@ -52,7 +53,17 @@ Global flags:
   --version       print build information
 `
 
-// errorPayload is the JSON error object written to stderr:
+// mode is the output encoding selected from stdout.
+type mode int
+
+const (
+	// modeHuman renders human-readable text.
+	modeHuman mode = iota
+	// modeJSON renders one JSON object per line.
+	modeJSON
+)
+
+// errorPayload is the JSON error object written to stderr in JSON mode:
 // {"error":{"code":"…","message":"…"}}.
 type errorPayload struct {
 	Error errorBody `json:"error"`
@@ -63,19 +74,44 @@ type errorBody struct {
 	Message string `json:"message"`
 }
 
-// fail renders an error on stderr as the JSON error object and returns the
-// generic failure exit code.
-func fail(stderr io.Writer, code, message string) int {
-	return failAs(stderr, exitError, code, message)
+// detectMode decides the output encoding from stdout: a character device is an
+// interactive terminal, everything else (pipes, regular files, buffers) is
+// JSON.
+func detectMode(stdout io.Writer) mode {
+	type statter interface {
+		Stat() (os.FileInfo, error)
+	}
+	f, ok := stdout.(statter)
+	if !ok {
+		return modeJSON
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return modeJSON
+	}
+	if info.Mode()&os.ModeCharDevice != 0 {
+		return modeHuman
+	}
+	return modeJSON
 }
 
-// failAs renders an error on stderr as the JSON error object and returns
+// fail renders an error on stderr in the mode selected by stdout and returns
+// the generic failure exit code.
+func fail(m mode, stderr io.Writer, code, message string) int {
+	return failAs(m, stderr, exitError, code, message)
+}
+
+// failAs renders an error on stderr in the mode selected by stdout and returns
 // exitCode.
-func failAs(stderr io.Writer, exitCode int, code, message string) int {
-	payload, err := json.Marshal(errorPayload{Error: errorBody{Code: code, Message: message}})
-	if err == nil {
-		fmt.Fprintf(stderr, "%s\n", payload)
+func failAs(m mode, stderr io.Writer, exitCode int, code, message string) int {
+	if m == modeJSON {
+		payload, err := json.Marshal(errorPayload{Error: errorBody{Code: code, Message: message}})
+		if err == nil {
+			fmt.Fprintf(stderr, "%s\n", payload)
+			return exitCode
+		}
 	}
+	fmt.Fprintf(stderr, "blip: %s\n", message)
 	return exitCode
 }
 
@@ -84,6 +120,8 @@ func failAs(stderr io.Writer, exitCode int, code, message string) int {
 // process exit code.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	// ctx is threaded through to the search client for cancellation.
+
+	m := detectMode(stdout)
 
 	fs := pflag.NewFlagSet("blip", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -95,10 +133,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	help := fs.Bool("help", false, "show help")
 	version := fs.Bool("version", false, "print build information")
 	if err := fs.Parse(args); err != nil {
-		return fail(stderr, codeInvalidFlag, err.Error())
+		return fail(m, stderr, codeInvalidFlag, err.Error())
 	}
 
-	// --help and --version are always text.
+	// --help and --version are always text, in either mode.
 	if *help {
 		fmt.Fprint(stdout, usageText)
 		return exitOK
@@ -110,10 +148,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	positional := fs.Args()
 	if len(positional) == 0 {
 		// M1's order: a bad --url is reported before the missing command.
-		if !checkURLFlag(stderr, *url, fs.Changed("url")) {
+		if !checkURLFlag(m, stderr, *url, fs.Changed("url")) {
 			return exitError
 		}
-		return fail(stderr, codeUsage, "no command given\n"+usageText)
+		return fail(m, stderr, codeUsage, "no command given\n"+usageText)
 	}
 
 	switch positional[0] {
@@ -121,13 +159,13 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		// The --url validation is deferred to the command: search parses its
 		// own flagset first, so --help in either position wins over a bad
 		// --url (M1's order).
-		return runSearch(ctx, positional[1:], *url, fs.Changed("url"), stdout, stderr)
+		return runSearch(ctx, positional[1:], *url, fs.Changed("url"), m, stdout, stderr)
 	case "doctor":
 		// Commands that talk to an instance resolve the URL first; read is
 		// direct egress and instance is a later milestone, so neither does.
-		return runStubCommand(positional[0], positional[1:], *url, fs.Changed("url"), true, stdout, stderr)
+		return runStubCommand(positional[0], positional[1:], *url, fs.Changed("url"), true, m, stdout, stderr)
 	case "read":
-		return runStubCommand(positional[0], positional[1:], *url, fs.Changed("url"), false, stdout, stderr)
+		return runStubCommand(positional[0], positional[1:], *url, fs.Changed("url"), false, m, stdout, stderr)
 	case "instance":
 		// A global flag may sit between "instance" and its subcommand: parse
 		// the rest with the globals-only interspersed flagset first (as M1's
@@ -139,7 +177,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		ihelp := ifs.Bool("help", false, "show help")
 		iversion := ifs.Bool("version", false, "print build information")
 		if err := ifs.Parse(positional[1:]); err != nil {
-			return fail(stderr, codeInvalidFlag, err.Error())
+			return fail(m, stderr, codeInvalidFlag, err.Error())
 		}
 
 		// --help and --version are always text, and win over any --url.
@@ -157,18 +195,18 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if ifs.Changed("url") {
 			flagURL, flagURLSet = *iflags, true
 		}
-		if !checkURLFlag(stderr, flagURL, flagURLSet) {
+		if !checkURLFlag(m, stderr, flagURL, flagURLSet) {
 			return exitError
 		}
 
 		words := ifs.Args()
 		if len(words) > 0 && (words[0] == "up" || words[0] == "down") {
-			return runStubCommand("instance "+words[0], words[1:], flagURL, flagURLSet, false, stdout, stderr)
+			return runStubCommand("instance "+words[0], words[1:], flagURL, flagURLSet, false, m, stdout, stderr)
 		}
 		name := joinCommand(append([]string{"instance"}, words...))
-		return fail(stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", name))
+		return fail(m, stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", name))
 	default:
-		return runUnknownCommand(positional[:1], positional[1:], *url, fs.Changed("url"), stdout, stderr)
+		return runUnknownCommand(positional[:1], positional[1:], *url, fs.Changed("url"), m, stdout, stderr)
 	}
 }
 
@@ -178,7 +216,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 // unknown flag behave the same in either position. Help and version win over
 // URL validation; a bad URL wins over the unknown command, as M1's top-level
 // parse did. The error names the command words only, never the flags.
-func runUnknownCommand(command []string, args []string, globalURL string, globalURLSet bool, stdout, stderr io.Writer) int {
+func runUnknownCommand(command []string, args []string, globalURL string, globalURLSet bool, m mode, stdout, stderr io.Writer) int {
 	fs := pflag.NewFlagSet("blip", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.SortFlags = false
@@ -186,7 +224,7 @@ func runUnknownCommand(command []string, args []string, globalURL string, global
 	help := fs.Bool("help", false, "show help")
 	version := fs.Bool("version", false, "print build information")
 	if err := fs.Parse(args); err != nil {
-		return fail(stderr, codeInvalidFlag, err.Error())
+		return fail(m, stderr, codeInvalidFlag, err.Error())
 	}
 
 	// --help and --version are always text, and win over any --url.
@@ -204,11 +242,11 @@ func runUnknownCommand(command []string, args []string, globalURL string, global
 	if fs.Changed("url") {
 		flagURL, flagURLSet = *url, true
 	}
-	if !checkURLFlag(stderr, flagURL, flagURLSet) {
+	if !checkURLFlag(m, stderr, flagURL, flagURLSet) {
 		return exitError
 	}
 	name := joinCommand(append(append([]string{}, command...), fs.Args()...))
-	return fail(stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", name))
+	return fail(m, stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", name))
 }
 
 // runStubCommand runs a command with no flags of its own (read, doctor,
@@ -217,7 +255,7 @@ func runUnknownCommand(command []string, args []string, globalURL string, global
 // as the top-level one was in M1, so --help, --version, --url and an unknown
 // flag behave the same in either position. needsInstance selects the M1 flow
 // for commands that talk to an instance: resolve first, then the stub.
-func runStubCommand(name string, args []string, globalURL string, globalURLSet, needsInstance bool, stdout, stderr io.Writer) int {
+func runStubCommand(name string, args []string, globalURL string, globalURLSet, needsInstance bool, m mode, stdout, stderr io.Writer) int {
 	fs := pflag.NewFlagSet("blip", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.SortFlags = false
@@ -225,7 +263,7 @@ func runStubCommand(name string, args []string, globalURL string, globalURLSet, 
 	help := fs.Bool("help", false, "show help")
 	version := fs.Bool("version", false, "print build information")
 	if err := fs.Parse(args); err != nil {
-		return fail(stderr, codeInvalidFlag, err.Error())
+		return fail(m, stderr, codeInvalidFlag, err.Error())
 	}
 
 	// --help and --version are always text, and win over any --url.
@@ -243,13 +281,13 @@ func runStubCommand(name string, args []string, globalURL string, globalURLSet, 
 	if fs.Changed("url") {
 		flagURL, flagURLSet = *url, true
 	}
-	if !checkURLFlag(stderr, flagURL, flagURLSet) {
+	if !checkURLFlag(m, stderr, flagURL, flagURLSet) {
 		return exitError
 	}
-	if needsInstance && !requireInstance(stderr, flagURL) {
+	if needsInstance && !requireInstance(m, stderr, flagURL) {
 		return exitNoConfig
 	}
-	return notImplemented(stderr, name)
+	return notImplemented(m, stderr, name)
 }
 
 // writeVersion prints the --version payload, which is always text.
@@ -262,21 +300,21 @@ func writeVersion(stdout io.Writer) int {
 // absent flag is not validated and falls through to env/state resolution; a
 // passed one, even empty or host-less, must name a usable instance and is a
 // usage error otherwise. It writes the error and reports false when bad.
-func checkURLFlag(stderr io.Writer, raw string, changed bool) bool {
+func checkURLFlag(m mode, stderr io.Writer, raw string, changed bool) bool {
 	if !changed || usableHTTPURL(raw) {
 		return true
 	}
-	fail(stderr, codeInvalidFlag, fmt.Sprintf("invalid --url %q: want an http or https URL", raw))
+	fail(m, stderr, codeInvalidFlag, fmt.Sprintf("invalid --url %q: want an http or https URL", raw))
 	return false
 }
 
 // requireInstance resolves the instance URL for a command that needs one,
 // writing the exit-4 hint and returning false when nothing is configured.
-func requireInstance(stderr io.Writer, flagURL string) bool {
+func requireInstance(m mode, stderr io.Writer, flagURL string) bool {
 	if _, _, ok := config.Resolve(flagURL); ok {
 		return true
 	}
-	failAs(stderr, exitNoConfig, codeNoURL, msgNoURL)
+	failAs(m, stderr, exitNoConfig, codeNoURL, msgNoURL)
 	return false
 }
 
@@ -294,8 +332,8 @@ func usableHTTPURL(raw string) bool {
 }
 
 // notImplemented is the transitional body of every command in this task.
-func notImplemented(stderr io.Writer, command string) int {
-	return fail(stderr, codeNotImplemented, command+" is not implemented yet")
+func notImplemented(m mode, stderr io.Writer, command string) int {
+	return fail(m, stderr, codeNotImplemented, command+" is not implemented yet")
 }
 
 // joinCommand renders the leading positional arguments as one command name.
