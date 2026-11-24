@@ -1002,3 +1002,23 @@ func TestCharDeviceSearchIsModeless(t *testing.T) {
 		t.Fatalf("zero results on a char device wrote to stderr: %q", errb2.String())
 	}
 }
+
+// Green lock pinned by review 0035: an empty unresponsive entry warns
+// nothing and breaks nothing.
+
+func TestUnresponsiveEmptyEntrySkips(t *testing.T) {
+	isolate(t)
+	s := testutil.Start(t)
+	s.RespondSearch("nerdctl", []testutil.Result{
+		{Title: "t", URL: "https://example.com/x", Content: "c", Engines: []string{"google"}},
+	}, [][]string{{}, {"brave", "Suspended: too many requests"}})
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "search", "nerdctl", "--url", s.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d, want 0", code)
+	}
+	if want := "blip: unresponsive engine brave: Suspended: too many requests\n"; errb.String() != want {
+		t.Fatalf("stderr:\n got: %q\nwant: %q (the empty entry is skipped)", errb.String(), want)
+	}
+}
