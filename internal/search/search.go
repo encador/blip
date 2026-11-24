@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -101,15 +102,13 @@ type Envelope struct {
 }
 
 // rawEnvelope is the subset of the upstream format=json response the
-// client reads; every other key is dropped by not being decoded. Results is
-// kept raw so its presence can be told from its content: a usable search
-// response carries the key with a non-null value (even as `[]`), while `{}`,
-// `{"results":null}` or an object without it is not a search response at
-// all.
+// client reads; every other key is dropped by not being decoded. The
+// results key is not part of the struct: encoding/json would match it
+// case-insensitively, and usability requires the upstream spelling (see
+// resultsValue), so it is probed on the raw object instead.
 type rawEnvelope struct {
-	Query               string          `json:"query"`
-	Results             json.RawMessage `json:"results"`
-	UnresponsiveEngines [][]string      `json:"unresponsive_engines"`
+	Query               string     `json:"query"`
+	UnresponsiveEngines [][]string `json:"unresponsive_engines"`
 }
 
 // rawResult is one upstream result. SearXNG returns many UI-only keys;
@@ -159,17 +158,27 @@ func Do(ctx context.Context, base string, p Params) (*Envelope, error) {
 		return nil, &Error{Kind: KindHTTPError, Status: resp.StatusCode}
 	}
 
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, &Error{Kind: KindUnreachable}
+	}
+
+	// A 2xx that is not a usable format=json response means the instance did
+	// not answer a search. Decoding as JSON is not enough: a search response
+	// carries the upstream results key (spelled exactly as the instance
+	// writes it), and a null value for it is an instance anomaly, not an
+	// empty search.
+	resultsRaw, ok := resultsValue(body)
+	if !ok {
+		return nil, &Error{Kind: KindUnreachable}
+	}
+
 	var raw rawEnvelope
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil || !usableResults(raw.Results) {
-		// A 2xx that is not a usable format=json response means the
-		// instance did not answer a search. Decoding as JSON is not
-		// enough: a search response carries the upstream results key,
-		// and a null value for it is an instance anomaly, not an empty
-		// search.
+	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, &Error{Kind: KindUnreachable}
 	}
 	var results []rawResult
-	if err := json.Unmarshal(raw.Results, &results); err != nil {
+	if err := json.Unmarshal(resultsRaw, &results); err != nil {
 		return nil, &Error{Kind: KindUnreachable}
 	}
 
@@ -201,6 +210,23 @@ func Do(ctx context.Context, base string, p Params) (*Envelope, error) {
 	}
 
 	return env, nil
+}
+
+// resultsValue returns the raw value of the upstream `results` key. The key
+// must be present under its literal lowercase spelling, because
+// encoding/json matches struct fields case-insensitively and would otherwise
+// accept `{"Results":[]}` as an empty search. A wrongly shaped value is
+// rejected by the caller's unmarshal.
+func resultsValue(body []byte) (json.RawMessage, bool) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return nil, false
+	}
+	raw, ok := fields["results"]
+	if !ok || !usableResults(raw) {
+		return nil, false
+	}
+	return raw, true
 }
 
 // usableResults reports whether the upstream results value can hold a
