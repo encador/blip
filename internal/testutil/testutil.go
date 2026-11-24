@@ -7,6 +7,7 @@
 package testutil
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,17 @@ import (
 	"sync"
 	"testing"
 )
+
+// jsonstr renders s as a JSON string literal. The raw results carry
+// control characters (ANSI, NUL) that must arrive as valid JSON escapes
+// (\u001b), not Go %q escapes (\x1b), which encoding/json would reject.
+func jsonstr(s string) string {
+	b, err := json.Marshal(s)
+	if err != nil {
+		panic(fmt.Sprintf("testutil: cannot marshal %q: %v", s, err))
+	}
+	return string(b)
+}
 
 // Request is one recorded incoming request.
 type Request struct {
@@ -103,32 +115,32 @@ type Result struct {
 func SearchBody(echoedQuery string, results []Result, unresponsive [][]string) string {
 	var b strings.Builder
 	b.WriteString(`{"query":`)
-	fmt.Fprintf(&b, "%q", echoedQuery)
+	b.WriteString(jsonstr(echoedQuery))
 	b.WriteString(`,"number_of_results":999,"results":[`)
 	for i, r := range results {
 		if i > 0 {
 			b.WriteString(",")
 		}
 		b.WriteString(`{"title":`)
-		fmt.Fprintf(&b, "%q", r.Title)
+		b.WriteString(jsonstr(r.Title))
 		b.WriteString(`,"url":`)
-		fmt.Fprintf(&b, "%q", r.URL)
+		b.WriteString(jsonstr(r.URL))
 		b.WriteString(`,"content":`)
-		fmt.Fprintf(&b, "%q", r.Content)
+		b.WriteString(jsonstr(r.Content))
 		b.WriteString(`,"engine":`)
-		fmt.Fprintf(&b, "%q", strings.Join(r.Engines, ","))
+		b.WriteString(jsonstr(strings.Join(r.Engines, ",")))
 		b.WriteString(`,"engines":[`)
 		for j, e := range r.Engines {
 			if j > 0 {
 				b.WriteString(",")
 			}
-			fmt.Fprintf(&b, "%q", e)
+			b.WriteString(jsonstr(e))
 		}
 		b.WriteString(`],"score":`)
 		fmt.Fprintf(&b, "%g", r.Score)
 		if r.PublishedDate != "" {
 			b.WriteString(`,"publishedDate":`)
-			fmt.Fprintf(&b, "%q", r.PublishedDate)
+			b.WriteString(jsonstr(r.PublishedDate))
 		}
 		b.WriteString(`,"positions":[1],"category":"general","template":"default.html","parsed_url":["https","example.com","/x","","",""]`)
 		b.WriteString("}")
@@ -143,7 +155,7 @@ func SearchBody(echoedQuery string, results []Result, unresponsive [][]string) s
 			if j > 0 {
 				b.WriteString(",")
 			}
-			fmt.Fprintf(&b, "%q", part)
+			b.WriteString(jsonstr(part))
 		}
 		b.WriteString("]")
 	}
