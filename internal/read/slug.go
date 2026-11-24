@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // mdSection is one heading-started chunk of the article's markdown.
@@ -44,10 +45,12 @@ func (s *idSink) id(title string) string {
 // into a single dash, trimming dashes at both ends. Letters, digits and
 // combining marks are the stdlib's: CJK, Arabic and Hebrew letters,
 // non-ASCII digits and the marks that belong to their base letters are
-// letters, not separators.
+// letters, not separators. A slug with no letter or digit - a heading of
+// only marks, say - folds to empty, so the id sink's fallback fires.
 func slugify(title string) string {
 	var b strings.Builder
 	dash := false
+	word := false
 	for _, r := range strings.ToLower(strings.TrimSpace(title)) {
 		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) {
 			dash = true
@@ -58,6 +61,12 @@ func slugify(title string) string {
 		}
 		dash = false
 		b.WriteRune(r)
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			word = true
+		}
+	}
+	if !word {
+		return ""
 	}
 	return b.String()
 }
@@ -152,76 +161,289 @@ func atxHeading(line string) (int, string, bool) {
 
 const escapableASCII = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
 
+func escapable(b byte) bool {
+	return b < utf8.RuneSelf && strings.IndexByte(escapableASCII, b) >= 0
+}
+
+// inlinePiece is one piece of a heading's inline source: either literal
+// text or a run of emphasis delimiters awaiting a balanced partner.
+type inlinePiece struct {
+	text     string
+	delim    byte
+	count    int
+	canOpen  bool
+	canClose bool
+	paired   bool
+}
+
 // plainHeadingText reduces inline markdown to the text it renders as:
-// backslash escapes are resolved, a link or image label replaces its
-// destination, and code-span backticks and emphasis markers carry no
-// text. The heading's title and slug are built from this text, never
-// from the markdown source.
+// backslash escapes are resolved, a link, image or autolink is replaced
+// by its text, code-span backticks carry no text, and an emphasis run is
+// dropped only when it has a balanced partner. An unmatched delimiter
+// and a delimiter inside a word are literal text. The heading's title
+// and slug are built from this text, never from the markdown source.
 func plainHeadingText(s string) string {
+	s = unescapeBackticks(s)
+	pieces := inlinePieces(s)
+	resolveEmphasis(pieces)
 	var b strings.Builder
-	for i := 0; i < len(s); {
-		switch c := s[i]; {
-		case c == '\\' && i+1 < len(s) && strings.IndexByte(escapableASCII, s[i+1]) >= 0:
-			b.WriteByte(s[i+1])
-			i += 2
-		case c == '`':
-			if j := strings.IndexByte(s[i+1:], '`'); j >= 0 {
-				b.WriteString(s[i+1 : i+1+j])
-				i += j + 2
-			} else {
-				i++
-			}
-		case c == '!' && i+1 < len(s) && s[i+1] == '[':
-			if label, next, ok := linkLabel(s, i+1); ok {
-				b.WriteString(label)
-				i = next
-			} else {
-				b.WriteByte(c)
-				i++
-			}
-		case c == '[':
-			if label, next, ok := linkLabel(s, i); ok {
-				b.WriteString(label)
-				i = next
-			} else {
-				b.WriteByte(c)
-				i++
-			}
-		case c == '*' || c == '_' || c == '~':
-			i++
-		default:
-			b.WriteByte(c)
-			i++
+	for _, p := range pieces {
+		if p.delim == 0 {
+			b.WriteString(p.text)
+			continue
+		}
+		if !p.paired {
+			b.WriteString(strings.Repeat(string(p.delim), p.count))
 		}
 	}
 	return strings.TrimSpace(b.String())
 }
 
+// unescapeBackticks drops the escape html2md puts before every literal
+// backtick. Code-span delimiters are recognised on the unescaped run, so
+// a doubled delimiter keeps its inner backtick; a backtick that never
+// pairs is put back literally by the code-span branch.
+func unescapeBackticks(s string) string {
+	if !strings.Contains(s, "\\`") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && s[i+1] == '`' {
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// inlinePieces splits heading source into literal text and emphasis runs,
+// resolving escapes, code spans, links, images and autolinks as it goes.
+func inlinePieces(s string) []inlinePiece {
+	var pieces []inlinePiece
+	var lit strings.Builder
+	flush := func() {
+		if lit.Len() == 0 {
+			return
+		}
+		pieces = append(pieces, inlinePiece{text: lit.String()})
+		lit.Reset()
+	}
+	for i := 0; i < len(s); {
+		switch c := s[i]; {
+		case c == '\\' && i+1 < len(s) && escapable(s[i+1]):
+			lit.WriteByte(s[i+1])
+			i += 2
+		case c == '`':
+			n := 1
+			for i+n < len(s) && s[i+n] == '`' {
+				n++
+			}
+			closeStart := -1
+			for j := i + n; j < len(s); {
+				if s[j] != '`' {
+					j++
+					continue
+				}
+				m := 1
+				for j+m < len(s) && s[j+m] == '`' {
+					m++
+				}
+				if m == n {
+					closeStart = j
+					break
+				}
+				j += m
+			}
+			if closeStart < 0 {
+				lit.WriteString(s[i : i+n])
+				i += n
+				continue
+			}
+			lit.WriteString(s[i+n : closeStart])
+			i = closeStart + n
+		case c == '!' && i+1 < len(s) && s[i+1] == '[':
+			if label, next, ok := linkLabel(s, i+1); ok {
+				lit.WriteString(label)
+				i = next
+			} else {
+				lit.WriteByte(c)
+				i++
+			}
+		case c == '[':
+			if label, next, ok := linkLabel(s, i); ok {
+				lit.WriteString(label)
+				i = next
+			} else {
+				lit.WriteByte(c)
+				i++
+			}
+		case c == '<':
+			if text, next, ok := autolink(s, i); ok {
+				lit.WriteString(text)
+				i = next
+			} else {
+				lit.WriteByte(c)
+				i++
+			}
+		case c == '*' || c == '_' || c == '~':
+			n := 1
+			for i+n < len(s) && s[i+n] == c {
+				n++
+			}
+			prev, hasPrev := runeBefore(s, i)
+			next, hasNext := runeAt(s, i+n)
+			if hasPrev && hasNext && isWordRune(prev) && isWordRune(next) {
+				// A delimiter inside a word is literal text.
+				lit.WriteString(s[i : i+n])
+				i += n
+				continue
+			}
+			flush()
+			pieces = append(pieces, inlinePiece{
+				delim:    c,
+				count:    n,
+				canOpen:  hasNext && !unicode.IsSpace(next),
+				canClose: hasPrev && !unicode.IsSpace(prev),
+			})
+			i += n
+		default:
+			lit.WriteByte(c)
+			i++
+		}
+	}
+	flush()
+	return pieces
+}
+
+// resolveEmphasis drops delimiter runs only in balanced pairs of the same
+// character; an unmatched run stays literal text.
+func resolveEmphasis(pieces []inlinePiece) {
+	var stack []int
+	for i := range pieces {
+		p := &pieces[i]
+		if p.delim == 0 {
+			continue
+		}
+		if p.canClose && len(stack) > 0 && pieces[stack[len(stack)-1]].delim == p.delim {
+			open := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			pieces[open].paired = true
+			p.paired = true
+			continue
+		}
+		if p.canOpen {
+			stack = append(stack, i)
+		}
+	}
+}
+
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r)
+}
+
+func runeBefore(s string, i int) (rune, bool) {
+	if i <= 0 {
+		return 0, false
+	}
+	r, _ := utf8.DecodeLastRuneInString(s[:i])
+	return r, true
+}
+
+func runeAt(s string, i int) (rune, bool) {
+	if i >= len(s) {
+		return 0, false
+	}
+	r, _ := utf8.DecodeRuneInString(s[i:])
+	return r, true
+}
+
 // linkLabel parses an inline link starting at the '[' at s[start] and
 // returns the plain text of its label and the index just past the
-// destination. ok is false when s[start:] is not an inline link.
+// destination. An escaped bracket does not close the label, and balanced
+// inner parens (or an escaped ')') stay inside the destination. ok is
+// false when s[start:] is not an inline link.
 func linkLabel(s string, start int) (string, int, bool) {
 	depth := 0
+	labelEnd := -1
 	for i := start; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && escapable(s[i+1]) {
+			i++
+			continue
+		}
 		switch s[i] {
 		case '[':
 			depth++
 		case ']':
 			depth--
-			if depth > 0 {
-				continue
+			if depth == 0 {
+				labelEnd = i
 			}
-			if i+1 >= len(s) || s[i+1] != '(' {
+		}
+		if labelEnd >= 0 {
+			break
+		}
+	}
+	if labelEnd < 0 || labelEnd+1 >= len(s) || s[labelEnd+1] != '(' {
+		return "", 0, false
+	}
+	depth = 1
+	end := -1
+	for i := labelEnd + 2; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && escapable(s[i+1]) {
+			i++
+			continue
+		}
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				end = i
+			}
+		}
+		if end >= 0 {
+			break
+		}
+	}
+	if end < 0 {
+		return "", 0, false
+	}
+	return plainHeadingText(s[start+1 : labelEnd]), end + 1, true
+}
+
+// autolink reduces an autolink starting at s[start] ('<') to its URL
+// text. Whitespace or another '<' inside the brackets means it is not an
+// autolink, and neither does text that is not a URI or email.
+func autolink(s string, start int) (string, int, bool) {
+	for i := start + 1; i < len(s); i++ {
+		switch s[i] {
+		case '<', ' ', '\t', '\n', '\r':
+			return "", 0, false
+		case '>':
+			inner := s[start+1 : i]
+			if !looksLikeAutolink(inner) {
 				return "", 0, false
 			}
-			closing := strings.IndexByte(s[i+2:], ')')
-			if closing < 0 {
-				return "", 0, false
-			}
-			return plainHeadingText(s[start+1 : i]), i + 2 + closing + 1, true
+			return inner, i + 1, true
 		}
 	}
 	return "", 0, false
+}
+
+func looksLikeAutolink(s string) bool {
+	for i, r := range s {
+		switch {
+		case r == ':':
+			return i > 0
+		case r == '@':
+			return i > 0 && i < len(s)-1
+		case !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '+' && r != '.' && r != '-':
+			return false
+		}
+	}
+	return false
 }
 
 // assemble renders the final content under the char cap: sections are
