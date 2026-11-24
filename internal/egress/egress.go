@@ -2,34 +2,77 @@ package egress
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/http"
+	"strings"
+
+	"golang.org/x/net/idna"
+
+	"github.com/encador/blip/internal/build"
 )
 
 // Rule is the host allowlist for one call: the instance's host for search;
 // the hosts the caller named (plus in-domain redirect hops) for read.
 type Rule struct{ Hosts []string }
 
+// normaliseHost puts a host into its ASCII (punycode) form, lowercased, so
+// that unicode and punycode spellings of the same name compare equal. Hosts
+// IDNA cannot map (e.g. names with an underscore) are compared as written,
+// case-insensitively, rather than being refused outright.
+func normaliseHost(host string) string {
+	host = strings.TrimSuffix(host, ".")
+	if ascii, err := idna.Lookup.ToASCII(host); err == nil {
+		host = ascii
+	}
+	return strings.ToLower(host)
+}
+
 // Allows reports whether host is inside the rule. Both sides are
 // IDNA-normalised and compared case-insensitively; hosts arrive without
 // ports.
-//
-// Stub: compile-time interface only; the task implementation replaces this.
 func (r Rule) Allows(host string) bool {
-	panic("egress: not implemented")
+	want := normaliseHost(host)
+	if want == "" {
+		return false
+	}
+	for _, allowed := range r.Hosts {
+		if normaliseHost(allowed) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // New returns an http.Client whose dialer connects only to hosts the rule
 // allows, and whose transport ignores the proxy environment.
-//
-// Stub: compile-time interface only; the task implementation replaces this.
 func New(hosts ...string) *http.Client {
-	panic("egress: not implemented")
+	rule := Rule{Hosts: append([]string(nil), hosts...)}
+	dialer := &net.Dialer{}
+	transport := &http.Transport{
+		// No proxy: HTTP(S)_PROXY must not divert or break a request.
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("egress: bad dial address %q: %w", addr, err)
+			}
+			if !rule.Allows(host) {
+				return nil, fmt.Errorf("egress: host %q is outside the rule", host)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
+		},
+	}
+	return &http.Client{Transport: transport}
 }
 
 // NewRequest builds a request that carries blip's User-Agent
 // ("blip/<version>").
-//
-// Stub: compile-time interface only; the task implementation replaces this.
 func NewRequest(ctx context.Context, method, rawURL string) (*http.Request, error) {
-	panic("egress: not implemented")
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "blip/"+build.Version)
+	return req, nil
 }
