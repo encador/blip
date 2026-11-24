@@ -167,12 +167,44 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	case "read":
 		return runStubCommand(positional[0], positional[1:], *url, fs.Changed("url"), false, m, stdout, stderr)
 	case "instance":
-		if len(positional) >= 2 {
-			if positional[1] == "up" || positional[1] == "down" {
-				return runStubCommand("instance "+positional[1], positional[2:], *url, fs.Changed("url"), false, m, stdout, stderr)
-			}
+		// A global flag may sit between "instance" and its subcommand: parse
+		// the rest with the globals-only interspersed flagset first (as M1's
+		// top-level parse did), then dispatch on the first remaining word.
+		ifs := pflag.NewFlagSet("blip", pflag.ContinueOnError)
+		ifs.SetOutput(io.Discard)
+		ifs.SortFlags = false
+		iflags := ifs.String("url", "", "instance URL")
+		ihelp := ifs.Bool("help", false, "show help")
+		iversion := ifs.Bool("version", false, "print build information")
+		if err := ifs.Parse(positional[1:]); err != nil {
+			return fail(m, stderr, codeInvalidFlag, err.Error())
 		}
-		return runUnknownCommand(positional[:1], positional[1:], *url, fs.Changed("url"), m, stdout, stderr)
+
+		// --help and --version are always text, and win over any --url.
+		if *ihelp {
+			fmt.Fprint(stdout, usageText)
+			return exitOK
+		}
+		if *iversion {
+			return writeVersion(stdout)
+		}
+
+		// A post-word --url takes the same precedence as search's: it
+		// replaces the one parsed before the command word.
+		flagURL, flagURLSet := *url, fs.Changed("url")
+		if ifs.Changed("url") {
+			flagURL, flagURLSet = *iflags, true
+		}
+		if !checkURLFlag(m, stderr, flagURL, flagURLSet) {
+			return exitError
+		}
+
+		words := ifs.Args()
+		if len(words) > 0 && (words[0] == "up" || words[0] == "down") {
+			return runStubCommand("instance "+words[0], words[1:], flagURL, flagURLSet, false, m, stdout, stderr)
+		}
+		name := joinCommand(append([]string{"instance"}, words...))
+		return fail(m, stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", name))
 	default:
 		return runUnknownCommand(positional[:1], positional[1:], *url, fs.Changed("url"), m, stdout, stderr)
 	}
