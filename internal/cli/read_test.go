@@ -415,3 +415,80 @@ func TestReadPositionalURLTrimmed(t *testing.T) {
 		t.Fatalf("the padded positional must resolve to the page, got %v", arr)
 	}
 }
+
+// Cases pinned by review 0062 (0061 triage): the trim's edges.
+
+func TestReadBlankPositionalRefused(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "   ")
+	if code != 2 {
+		t.Fatalf("read: exit code %d, want 2 (a whitespace-only URL is absent)", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("stdout must stay empty, got %q", out.String())
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+}
+
+func TestReadBlankInMultiFailsWholeCall(t *testing.T) {
+	good := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "   ", good)
+	if code != 2 {
+		t.Fatalf("read: exit code %d, want 2", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a bad-argument call fetches nothing, got %q", out.String())
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+}
+
+func TestReadPaddedMalformedNotRescued(t *testing.T) {
+	good := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "  not a url  ", good)
+	if code != 2 {
+		t.Fatalf("read: exit code %d, want 2 (trimming never rescues a malformed URL)", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("stdout must stay empty, got %q", out.String())
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+}
+
+func TestReadTabNewlinePaddingTrimmed(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "\t"+page+"\n")
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 (all whitespace padding trims)", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 || arr[0]["url"] != page || arr[0]["final_url"] != page {
+		t.Fatalf("the padded positional must resolve to the bare page, got %v", arr)
+	}
+}
+
+func TestReadPaddedDashRefused(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", " - ")
+	if code != 2 {
+		t.Fatalf("read: exit code %d, want 2 (a padded dash is not the stdin path)", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+}
