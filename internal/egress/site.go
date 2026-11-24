@@ -19,8 +19,8 @@ import (
 )
 
 // ErrPrivate marks a dial refused by the private-address guard: the target
-// resolved to a loopback, private or link-local address and the call did
-// not allow private targets.
+// resolved to an unspecified, loopback, private or link-local address and
+// the call did not allow private targets.
 var ErrPrivate = errors.New("egress: private address refused")
 
 // SiteRule derives the read allowlist from the hosts the caller named
@@ -69,11 +69,12 @@ func registrableDomain(host string) (string, bool) {
 }
 
 // NewSiteWithTimeout is NewWithTimeout's shape with the read site rule and
-// the private-address guard instead of the exact rule. The guard runs
-// post-resolution (a hostname may resolve privately) on every dial.
-// allowPrivate skips the guard. total is accepted for symmetry with
-// NewWithTimeout and is not the client's Timeout: the chain budget is the
-// caller's context, so the client's Timeout stays 0.
+// the private-address guard instead of the exact rule, except that it sets
+// no client Timeout of its own (the client's Timeout stays 0): total is
+// accepted only for the shared signature and is unused, because the
+// whole-chain budget is the caller's context. The guard runs
+// post-resolution (a hostname may resolve privately) on every dial;
+// allowPrivate skips it.
 func NewSiteWithTimeout(dial, total time.Duration, allowPrivate bool, hosts ...string) *http.Client {
 	return newSiteClient(dial, total, nil, false, allowPrivate, hosts...)
 }
@@ -137,8 +138,11 @@ func guardPrivate(network, address string, _ syscall.RawConn) error {
 	return nil
 }
 
-// isPrivateIP reports whether ip is a target the guard refuses: loopback,
-// RFC 1918 or IPv6 ULA (IsPrivate), and link-local unicast or multicast.
+// isPrivateIP reports whether ip is a target the guard refuses:
+// unspecified (0.0.0.0, :: — on Linux a dial there reaches the local host),
+// loopback, RFC 1918 or IPv6 ULA (IsPrivate), and link-local unicast or
+// multicast.
 func isPrivateIP(ip netip.Addr) bool {
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+	return ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
 }

@@ -40,8 +40,8 @@ const (
 )
 
 // Error is one fetch failure. Code is the taxonomy code; Target names the
-// refused redirect target for CodeRedirectBlocked; Status carries the final
-// HTTP status for CodeHTTPError.
+// refused redirect target for CodeRedirectBlocked in redacted form (no
+// credentials); Status carries the final HTTP status for CodeHTTPError.
 type Error struct {
 	Code    string
 	Target  string
@@ -167,10 +167,10 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 			}
 			hops++
 			if hops > maxHops {
-				return nil, &Error{Code: CodeRedirectBlocked, Target: next.String(), Message: fmt.Sprintf("refused hop %d: at most %d redirects are followed", hops, maxHops)}
+				return nil, &Error{Code: CodeRedirectBlocked, Target: next.Redacted(), Message: fmt.Sprintf("refused hop %d: at most %d redirects are followed", hops, maxHops)}
 			}
 			if reason := f.refuseHop(u, next); reason != "" {
-				return nil, &Error{Code: CodeRedirectBlocked, Target: next.String(), Message: reason}
+				return nil, &Error{Code: CodeRedirectBlocked, Target: next.Redacted(), Message: reason}
 			}
 			referer = ""
 			if sameOrigin(u, next) {
@@ -180,6 +180,13 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 			continue
 		}
 
+		// The final status decides before the body is read: a non-2xx
+		// answer is http_error whatever its body size, so the body is
+		// never buffered and the cap never applies to it.
+		if resp.StatusCode < 200 || resp.StatusCode > 299 {
+			resp.Body.Close()
+			return nil, &Error{Code: CodeHTTPError, Status: resp.StatusCode, Message: fmt.Sprintf("%s: status %d", u.Redacted(), resp.StatusCode)}
+		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, bodyCap+1))
 		resp.Body.Close()
 		if err != nil {
@@ -187,9 +194,6 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 		}
 		if len(body) > bodyCap {
 			return nil, &Error{Code: CodeTooLarge, Message: fmt.Sprintf("%s: body exceeds %d bytes", u.Redacted(), bodyCap)}
-		}
-		if resp.StatusCode < 200 || resp.StatusCode > 299 {
-			return nil, &Error{Code: CodeHTTPError, Status: resp.StatusCode, Message: fmt.Sprintf("%s: status %d", u.Redacted(), resp.StatusCode)}
 		}
 		return &FetchResult{
 			FinalURL:    u.String(),
