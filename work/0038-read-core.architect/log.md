@@ -107,3 +107,8 @@ Blocked: -
 - changed: internal/cli/read.go (stub with real flag parsing + M1 pins), internal/cli/cli.go (dispatch case wired to runRead), internal/cli/read_test.go (14 cases) - task 3 test freeze: array-always single, taxonomy exits 2/3/4/5, per-URL error entries with no content key, exit 7, stdin dash semantics, --max-chars composition and validation, --help text; 13 fail on the stub, TestReadHelpStaysText pins behaviour the stub keeps
 - commit: 81c2de3 task 3 tests frozen
 - changed: work/0059-read-cli.worker/job.md - task 3 worker job; code-to-exit mapping decided there (blocked_target 2, needs_js/empty 3, unreachable 4, http_error/too_large/redirect_blocked 5), single-line array on stdout like search's envelope, one Fetcher per invocation over every named URL, failed multi-URL entries carry exactly url+error
+- dispatch: 0059 read-cli from 4b069e9 - the tree was clean; checks clean on return; 11/13 green, the last two blocked on my third title-duplicate fixture of the run (readBodyPage titled Service Page over an h2 Service - the same readability rule hit in the Big and Docs fixtures)
+- changed: internal/cli/read_test.go (629eaa1) - case correction: the fixture title is now Manual; assertions unchanged
+- ran: acceptance - go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 - fully green, all 13 cases and every earlier pin
+- commit: c5a0a54 task 3 (worker 0059's read.go + log); diff at /tmp/0059/diff.patch (192 lines)
+- changed: work/0060-review-t0059.review/job.md - review of task 3
