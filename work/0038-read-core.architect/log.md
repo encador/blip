@@ -68,6 +68,11 @@ Blocked: -
 - dispatch: 0052 review-t0051 from 993d684 - the tree was clean; on return the tree held only its log
 - commit: 74c4497 review 0052 log; 9dcfbad the eight pins (7 fail against 0051)
 - changed: work/0053-fix-review-0052.worker/job.md - fix-forward; triage in D9
+- dispatch: 0053 fix-review-0052 from 55ea942 - the tree was clean; checks clean on return; six of seven cases green, the seventh blocked on my fixture: <title>Big</title> duplicated <h2>Big</h2> and go-readability strips title-similar headings, so the section never existed - the worker proved all four assertions pass with any non-colliding title and did not touch the test
+- changed: internal/read/extract_test.go (432bec4) - case correction: fixture title now Mix; assertions unchanged
+- ran: acceptance - go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 - fully green, all seven cases
+- commit: 4701043 task 2 fix-forward (worker 0053's changes + log); the worker also reported the converter renders hrefs verbatim while readability resolves relative hrefs against the base, so the FinalURL base change does affect M3 output
+- changed: work/0054-review-t0053.review/job.md - review of the fix; diff at /tmp/0053/diff.patch (389 lines)
 - changed: work/0050-extract-model.worker/job.md - task 2 worker job; mechanisms decided (charset.NewReader pre-decode, tokenizer pre-scan, readability on decoded HTML, ConvertNode per section or whole-then-split left to the worker as implementation detail, slug+duplicate suffix, 500-char threshold, end-drop truncation with first-section-exceeds rule and exact marker form)
 ## Decisions
 - D1: read's stdout payload is an array always, one object per URL, whatever the count; single-URL failure is the stderr error object with empty stdout. User decision 2026-11-24 - same family as 0032's JSON-always: one shape per command, no consumer-side branching. Alternative discarded: bare object for single (human-eyeball convenience, and that reader was established not to exist in 0032).
