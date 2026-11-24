@@ -5,9 +5,9 @@ status: working
 Base: 2431b671a2ac468494cc5a9cebad2defca319f48
 Dispatch: -
 Milestones: M1 done, M2 done, contract change done; M3 active, M4–M6 remaining
-Done: phase 0 contract edits; task 1 tests frozen (f407a22)
-Remaining: task 1 worker run + review; tasks 2–3; closing
-Tree: dirty (task 1 worker job, uncommitted)
+Done: phase 0 contract edits; task 1 tests frozen (f407a22, corrected 58529a7); task 1 implemented (4fba7a5, worker 0040)
+Remaining: task 1 review + triage; tasks 2–3; closing
+Tree: dirty (review job, uncommitted)
 Blocked: -
 ## Work
 - read: DESIGN.md §3/§5/§7/§11/§12, PLAN.md rows, DECISIONS.md, internal/cli/cli.go, internal/cli/search.go, internal/search/search.go, internal/egress/egress.go, internal/cli/search_test.go, internal/testutil/testutil.go - grounded the M3 draft in code, not just the plan documents
@@ -22,6 +22,12 @@ Blocked: -
 - changed: work/0039-fetch-redirect.worker/job.md - task 1 worker job; API decided there (SiteRule derivation incl. PSL fallback, Control-hook guard wrapping ErrPrivate, TLS-root test seams, manual hop policy incl. relative Location resolution, same-origin-only Referer, per-URL 30 s chain budget with client Timeout 0)
 - dispatch: 0039 fetch-redirect from 1b504aa - the tree was clean; blocked on return (correctly): the job's ## Do required extending egress.Rule/Allows, declared in internal/egress/egress.go, which files: omitted while ## Do not read as freezing the file itself. No source was written; log kept at 39d4d2e
 - changed: work/0040-fetch-redirect.worker/job.md - replacement for 0039, same contract with egress.go added to the write scope and the reading-1 decision recorded; nothing else differs
+- dispatch: 0040 fetch-redirect from e209a98 - the tree was clean; checks clean on return (exactly the three job files plus its log, rev-count 0); 16/17 cases green, blocked on TestFetchSendsRefererOnSameOriginHop
+- ran: verification of the worker's block claim - read fetch_test.go's probe myself: correct, the frozen case was unsatisfiable (probe redirected /to to itself forever); my test bug, same class as 0033/0023 (a frozen pin that no implementation can satisfy)
+- changed: internal/read/fetch_test.go (58529a7) - new test commit: the probe redirect is single-use; the count bookkeeping error in my commit message ("18 cases" — the list names 17) is corrected in the log
+- ran: acceptance for task 1 after the correction - go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 - fully green
+- commit: 4fba7a5 task 1 - worker 0040's implementation plus its log; the worker's development loop and its overlay evidence were not the decision, my own acceptance run was
+- changed: work/0041-review-t0040.review/job.md + /tmp/0040/diff.patch (436 lines) - review job for the task diff
 ## Decisions
 - D1: read's stdout payload is an array always, one object per URL, whatever the count; single-URL failure is the stderr error object with empty stdout. User decision 2026-11-24 - same family as 0032's JSON-always: one shape per command, no consumer-side branching. Alternative discarded: bare object for single (human-eyeball convenience, and that reader was established not to exist in 0032).
 - D2: `paywall` is reserved, never emitted in v1; paywalled pages surface as whatever a plain fetch yields. User decision 2026-11-24, overriding my draft's prose-marker heuristic - their counterargument was better: markers false-positive on CTA-only pages and miss teaser-bearing paywalls; the isAccessibleForFree declaration alternative covers too few pages to be worth code. Phase 0 edits DESIGN to mark the reservation.
