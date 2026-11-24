@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -135,5 +136,72 @@ func TestUserAgentIsBlipVersion(t *testing.T) {
 	resp.Body.Close()
 	if got, _ := rec.ua.Load().(string); got != "blip/"+build.Version {
 		t.Fatalf("User-Agent %q, want %q", got, "blip/"+build.Version)
+	}
+}
+
+// Cases pinned by review 0011 for the task 3 diff.
+
+func TestRedirectHopOutsideRuleRefused(t *testing.T) {
+	in := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://out-of-rule.invalid/hop", http.StatusFound)
+	}))
+	defer in.Close()
+
+	req, err := egress.NewRequest(context.Background(), "GET", in.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := egress.New("127.0.0.1")
+	_, doErr := client.Do(req)
+	if doErr == nil {
+		t.Fatal("a redirect hop outside the rule must fail")
+	}
+	if !strings.Contains(doErr.Error(), "outside the rule") {
+		t.Fatalf("hop must be refused by the rule dialer, got: %v", doErr)
+	}
+}
+
+func TestTrailingDotMatches(t *testing.T) {
+	rule := egress.Rule{Hosts: []string{"example.com"}}
+	if !rule.Allows("example.com.") {
+		t.Fatal("a trailing dot must not defeat the rule")
+	}
+}
+
+func TestEmptyRuleRefusesEverything(t *testing.T) {
+	if (egress.Rule{}).Allows("") {
+		t.Fatal("an empty rule must not allow the empty host")
+	}
+	rec := &recorder{}
+	srv := httptest.NewServer(rec)
+	defer srv.Close()
+	req, err := egress.NewRequest(context.Background(), "GET", srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := egress.New() // no hosts: nothing may be dialled
+	if _, doErr := client.Do(req); doErr == nil {
+		t.Fatal("a client with an empty rule must refuse every request")
+	}
+	if atomic.LoadInt64(&rec.hits) != 0 {
+		t.Fatalf("server was contacted despite the empty rule: %d hits", rec.hits)
+	}
+}
+
+func TestIPv6LiteralExactMatch(t *testing.T) {
+	if !((egress.Rule{Hosts: []string{"::1"}}).Allows("::1")) {
+		t.Fatal("an IPv6 literal must match itself")
+	}
+	if (egress.Rule{Hosts: []string{"127.0.0.1"}}).Allows("::1") {
+		t.Fatal("an IPv6 literal must not match a different address")
+	}
+}
+
+func TestMixedIDNAEquivalence(t *testing.T) {
+	// One IDNA-invalid label (underscore) must not break the
+	// unicode<->punycode equivalence of the remaining labels.
+	rule := egress.Rule{Hosts: []string{"a_b.bücher.example"}}
+	if !rule.Allows("a_b.xn--bcher-kva.example") {
+		t.Fatal("a_b.bücher.example must match its punycode form")
 	}
 }
