@@ -354,3 +354,33 @@ func TestSiteClientAllowsPrivateWhenAllowed(t *testing.T) {
 		t.Fatalf("server saw %d requests, want 1", rec.hits)
 	}
 }
+
+// Cases pinned by review 0041 (task 1 triage).
+
+func TestSiteClientRefusesUnspecifiedWithoutAllow(t *testing.T) {
+	// On Linux a dial to 0.0.0.0 connects to the local host: an
+	// unspecified target must be refused like any other private one.
+	rec := &recorder{}
+	srv := httptest.NewServer(rec)
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := egress.NewSiteWithTimeout(time.Second, 5*time.Second, false, "0.0.0.0")
+	req, err := egress.NewRequest(context.Background(), "GET", "http://0.0.0.0:"+u.Port()+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, doErr := client.Do(req)
+	if doErr == nil {
+		t.Fatal("an unspecified target must be refused without allowPrivate")
+	}
+	if !errors.Is(doErr, egress.ErrPrivate) {
+		t.Fatalf("the refusal must wrap egress.ErrPrivate, got: %v", doErr)
+	}
+	if atomic.LoadInt64(&rec.hits) != 0 {
+		t.Fatal("the guard must refuse before the connection is made")
+	}
+}

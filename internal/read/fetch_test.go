@@ -358,3 +358,119 @@ func TestNewFetcherRejectsBadURL(t *testing.T) {
 		t.Fatal("a non-http(s) named URL must be an error")
 	}
 }
+
+// Cases pinned by review 0041 (task 1 triage).
+
+func TestFetchHTTPErrorWinsOverTooLarge(t *testing.T) {
+	// A non-2xx answer with an oversized body: the status decides, and
+	// the body is never buffered.
+	p := &probe{status: http.StatusNotFound, body: make([]byte, 5<<20+1)}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+
+	f := mustFetcher(t, srv.URL+"/missing")
+	_, ferr := f.Fetch(context.Background(), srv.URL+"/missing")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeHTTPError {
+		t.Fatalf("code %q, want http_error: the final status decides", rerr.Code)
+	}
+	if rerr.Status != http.StatusNotFound {
+		t.Fatalf("status %d, want 404", rerr.Status)
+	}
+}
+
+func TestFetchExactlyAtBodyCap(t *testing.T) {
+	p := &probe{body: make([]byte, 5<<20)}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+
+	f := mustFetcher(t, srv.URL+"/edge")
+	res, ferr := f.Fetch(context.Background(), srv.URL+"/edge")
+	if ferr != nil {
+		t.Fatalf("a body of exactly 5 MiB must succeed: %v", ferr)
+	}
+	if len(res.Body) != 5<<20 {
+		t.Fatalf("body length %d, want %d", len(res.Body), 5<<20)
+	}
+}
+
+func TestFetchRefusesProtocolRelativeHop(t *testing.T) {
+	// "//host:port/x" inherits the current scheme and here crosses the
+	// site: same refusal as an absolute cross-site Location.
+	victim := &probe{}
+	srv2 := httptest.NewUnstartedServer(victim)
+	ln, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Fatalf("binding 127.0.0.2: %v", err)
+	}
+	srv2.Listener = ln
+	srv2.Start()
+	defer srv2.Close()
+
+	first := &probe{}
+	srv1 := httptest.NewServer(first)
+	defer srv1.Close()
+	first.next = "//127.0.0.2:" + portOf(t, srv2.URL) + "/target"
+
+	f := mustFetcher(t, srv1.URL+"/start")
+	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeRedirectBlocked {
+		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	}
+	if rerr.Target != "http://127.0.0.2:"+portOf(t, srv2.URL)+"/target" {
+		t.Fatalf("the refusal must name the resolved target, got %q", rerr.Target)
+	}
+	if atomic.LoadInt64(&victim.hits) != 0 {
+		t.Fatal("the refused hop must not be dialled")
+	}
+}
+
+func TestFetchHTTPErrorOnLocationlessRedirect(t *testing.T) {
+	// A 3xx with no Location cannot be followed: it is simply a non-2xx
+	// final answer.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+
+	f := mustFetcher(t, srv.URL+"/loop")
+	_, ferr := f.Fetch(context.Background(), srv.URL+"/loop")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeHTTPError {
+		t.Fatalf("code %q, want http_error", rerr.Code)
+	}
+	if rerr.Status != http.StatusFound {
+		t.Fatalf("status %d, want 302", rerr.Status)
+	}
+}
+
+func TestFetchRedactsTargetCredentials(t *testing.T) {
+	first := &probe{}
+	srv1 := httptest.NewServer(first)
+	defer srv1.Close()
+	first.next = "http://user:pw@127.0.0.9/x"
+
+	f := mustFetcher(t, srv1.URL+"/start")
+	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeRedirectBlocked {
+		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	}
+	if strings.Contains(rerr.Target, "user:pw") {
+		t.Fatalf("Target must not carry credentials, got %q", rerr.Target)
+	}
+	if !strings.Contains(rerr.Target, "127.0.0.9") {
+		t.Fatalf("Target must still name the refused host, got %q", rerr.Target)
+	}
+}
+
+// portOf extracts a URL's port.
+func portOf(t *testing.T, raw string) string {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u.Port()
+}
