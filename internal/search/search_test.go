@@ -619,3 +619,72 @@ func TestUnterminatedCSISwallowsTail(t *testing.T) {
 		t.Fatalf("content %q, want %q (unterminated CSI swallows its tail)", env.Results[0].Content, want)
 	}
 }
+
+// Cases pinned by review 0020 for the fix-forward 0019 diff.
+
+func TestUnterminatedCSIConsumesTrailingText(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		content string
+		want    string
+	}{
+		// A non-class rune after the parameters is not a final byte:
+		// terminal semantics consume to the end, they do not stop and
+		// resume text mid-sequence.
+		{"c1 with non-ascii tail", "fl\u009b31é après", "fl"},
+		{"esc with non-ascii tail", "a\x1b[31文b", "a"},
+		{"esc unterminated at end", "fl\x1b[31", "fl"},
+		// Entities decode before the ANSI pass, so the escaped form of
+		// the same tail must go too.
+		{"c1 with entity tail", "fl\u009b31&#233;", "fl"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := testutil.Start(t)
+			s.RespondSearch("x", []testutil.Result{{
+				Title: "t", URL: "https://example.com/x",
+				Content: tt.content, Engines: []string{"google"},
+			}}, nil)
+			env := okDo(t, s.URL, search.Params{Query: "x"})
+			if env.Results[0].Content != tt.want {
+				t.Fatalf("content %q, want %q (unterminated CSI consumes its tail)", env.Results[0].Content, tt.want)
+			}
+		})
+	}
+}
+
+func TestResultsKeyIsCaseSensitive(t *testing.T) {
+	// encoding/json matches field names case-insensitively; a response
+	// spelling "Results" is not a SearXNG format=json response, and
+	// usability requires the upstream key as the instance writes it.
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"query":"x","Results":[]}`)
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal(`200 with "Results": no error, want unreachable (not the upstream key)`)
+	}
+	var se *search.Error
+	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+		t.Fatalf(`200 with "Results": error %v, want unreachable`, err)
+	}
+}
+
+func TestWhitespaceAroundNullResultsIsUnreachable(t *testing.T) {
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, "{\"query\":\"x\",\"results\":\n null }")
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	if err == nil {
+		t.Fatal("200 with whitespace-padded null results: no error, want unreachable")
+	}
+	var se *search.Error
+	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
+		t.Fatalf("200 with whitespace-padded null results: error %v, want unreachable", err)
+	}
+}
