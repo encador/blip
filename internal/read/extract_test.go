@@ -1144,3 +1144,84 @@ with enough surrounding prose to keep the paragraph healthy.</p>
 		t.Fatalf("links %v, want the uppercase-scheme anchor kept as written", links)
 	}
 }
+
+// --- fix review 0070 pins ---
+
+func TestExtractLinksLeadingControlByteDropped(t *testing.T) {
+	// A control byte before the scheme terminator: smuggle or
+	// corruption, dropped even though the scheme behind it is
+	// javascript either way.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Lead</title></head>
+<body><article><h1>Lead</h1>
+<p>Click <a href="&#1;javascript:alert(1)">here</a> for the demo, plus
+enough surrounding prose to keep the paragraph healthy for extraction.</p>
+</article></body></html>`
+
+	if links := linksViewBody(t, page); len(links) != 0 {
+		t.Fatalf("links %v, want the leading-control-byte anchor dropped", links)
+	}
+}
+
+func TestExtractLinksTabInHTTPSchemeKeptAsWritten(t *testing.T) {
+	// A tab inside an http scheme classifies as http (browsers strip
+	// it) and is kept exactly as written, tab included.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Tab HTTP</title></head>
+<body><article><h1>Tab HTTP</h1>
+<p>The <a href="ht&#9;tp://example.org/50%-off">sale</a> runs this
+week, with enough surrounding prose to keep the paragraph healthy.</p>
+</article></body></html>`
+
+	want := []read.Link{{Text: "sale", URL: "ht\ttp://example.org/50%-off"}}
+	if links := linksViewBody(t, page); len(links) != 1 || links[0] != want[0] {
+		t.Fatalf("links %v, want the tab-scheme anchor kept as written", links)
+	}
+}
+
+func TestExtractLinksLFInMalformedRelativeKept(t *testing.T) {
+	// Tab/LF/CR are not "other" controls: a malformed relative href
+	// carrying one is data, kept as written.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>LF Deal</title></head>
+<body><article><h1>LF Deal</h1>
+<p>The <a href="/deal%2&#10;x">deal</a> runs this week, with enough
+surrounding prose to keep the paragraph healthy.</p>
+</article></body></html>`
+
+	want := []read.Link{{Text: "deal", URL: "/deal%2\nx"}}
+	if links := linksViewBody(t, page); len(links) != 1 || links[0] != want[0] {
+		t.Fatalf("links %v, want the malformed relative kept as written", links)
+	}
+}
+
+func TestExtractLinksControlByteAfterSchemeKept(t *testing.T) {
+	// A control byte after the scheme terminator does not smuggle a
+	// scheme: an http target is kept as written, byte included.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>After</title></head>
+<body><article><h1>After</h1>
+<p>The <a href="http://example.org/50%-off&#1;">sale</a> runs this
+week, with enough surrounding prose to keep the paragraph healthy.</p>
+</article></body></html>`
+
+	want := []read.Link{{Text: "sale", URL: "http://example.org/50%-off\x01"}}
+	if links := linksViewBody(t, page); len(links) != 1 || links[0] != want[0] {
+		t.Fatalf("links %v, want the control-after-scheme anchor kept as written", links)
+	}
+}
+
+func TestExtractLinksControlByteInParseableFragment(t *testing.T) {
+	// The control-byte rule is a verbatim-path rule: a parseable href
+	// with a control byte in the fragment resolves and is emitted as
+	// the valid escaped URL.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Frag</title></head>
+<body><article><h1>Frag</h1>
+<p>Jump to <a href="/one#&#1;">one</a> for the details, with enough
+surrounding prose to keep the paragraph healthy.</p>
+</article></body></html>`
+
+	links := linksViewBody(t, page)
+	if len(links) != 1 {
+		t.Fatalf("links %v, want the parseable fragment link kept", links)
+	}
+	if links[0].URL != "http://example.org/one#%01" {
+		t.Fatalf("url %q, want the escaped fragment", links[0].URL)
+	}
+}
