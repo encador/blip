@@ -71,14 +71,19 @@ outside the call's rule (egress assertion).
 
 ## M4 — `read` views
 
-Cases: `--outline` (`[{id, level, title, chars}]`); section ids slug +
-numeric suffix on duplicates, stable within a run; `--section` by id and by
-heading text, repeatable; `--for` BM25 over ≤900-char paragraph chunks,
-deterministic across runs, top 3 passages; `--links` main-content only
+Cases: `--outline` (`[{id, level, title, chars}]`, content empty); section
+ids slug + numeric suffix on duplicates, stable within a run; `--section` by
+id and by heading text, repeatable, document-order output, all-or-nothing per
+URL — an unmatched value → `no_section` (exit 3); `--for` BM25 over
+≤900-char paragraph chunks, deterministic across runs, top 3 passages, an
+all-zero query → `no_match` (exit 3); `--links` main-content only
 (`{text, url}`); any two view flags together → exit 2; `--max-chars`
-composes with every view.
+composes with every view by rounding down to whole items, `truncated: true`
+plus a marker whenever the cap fired.
 
-Acceptance: `go test ./...`.
+Acceptance: `go test ./...`; a live smoke — `--outline` on a public page,
+then `--for <query>`, then `--section <an id from that outline>`, the agent
+flow the views exist for.
 
 ## M5 — `doctor`
 

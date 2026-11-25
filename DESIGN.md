@@ -246,6 +246,35 @@ JSON form — an array always, one object per URL, whatever the count:
   a marker, never a split word.
 - **Links** are filtered to the main content region.
 
+**View payloads and cap composition** (pinned 2026-11-25, DECISIONS): the
+cap rounds down to whole items on every view — sections, passages, outline
+entries, links — and `truncated: true` plus the M3-style marker in
+`content` always says when the cap fired; one 20000 default serves every
+view. Per view:
+
+- `--outline`: `outline` populated, `content` empty (or the marker),
+  `sections` and `links` empty; the cap bounds the cumulative section
+  `chars` of outline entries, whole trailing entries dropped.
+- `--section`: `sections` carries the matched entries in document order
+  (argument order is irrelevant), `content` their markdown joined in the
+  same order. An id match is exact and wins over a title collision; a
+  title match is the exact plain-text heading title, first match on
+  duplicates. All-or-nothing per URL: one unmatched value fails the URL
+  with `no_section` naming every missing value. The cap drops whole
+  matched sections from the end.
+- `--for`: top 3 passages in rank order, ties broken by document order;
+  `sections` carries one entry per passage — the parent section's
+  `id`/`level`/`title` and the passage's own `chars` (duplicate parent ids
+  allowed) — and `content` is the passages in rank order, each under its
+  parent heading line. Every score zero — no chunk carries any query term
+  — is `no_match`, never a document-order fallback. The cap drops whole
+  passages from the rank tail.
+- `--links`: `links` in document order as `{text, url}`, no dedup;
+  fragment-only hrefs, non-http(s) schemes and empty-text anchors are
+  skipped; hrefs resolved absolute against the userinfo-stripped
+  `final_url`; the cap bounds the cumulative text+url chars, whole
+  trailing links dropped.
+
 **Redirects stay within the named site.** A hop is followed when its hostname
 shares the registrable domain (eTLD+1) of a URL the caller named in that
 call; IP literals compare by exact host; `http`→`https` is allowed,
@@ -276,6 +305,8 @@ instead of guessing):
 | `redirect_blocked` | hop outside the named site's registrable domain | 5 |
 | `needs_js` | extracted body below threshold while the page carries scripts | 3 |
 | `empty` | nothing extractable | 3 |
+| `no_section` | a `--section` value matched no section of the page (DECISIONS 2026-11-25); per-URL, all-or-nothing per URL | 3 |
+| `no_match` | a `--for` query matched no passage — every BM25 chunk scored zero (DECISIONS 2026-11-25) | 3 |
 | `blocked_target` | private/refused address without `--allow-private` | 2 |
 
 ## 8. `blip doctor`
