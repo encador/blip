@@ -1225,3 +1225,65 @@ surrounding prose to keep the paragraph healthy.</p>
 		t.Fatalf("url %q, want the escaped fragment", links[0].URL)
 	}
 }
+
+// --- comment-fix review 0072 pins (rule compositions) ---
+
+func TestExtractLinksControlByteInMalformedRelativeDropped(t *testing.T) {
+	// A scheme-less href with a non-tab/LF/CR control byte: smuggle or
+	// corruption, dropped — unlike the LF pin, which is kept.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Ctrl Deal</title></head>
+<body><article><h1>Ctrl Deal</h1>
+<p>The <a href="/deal%2&#1;">deal</a> runs this week, with enough
+surrounding prose to keep the paragraph healthy.</p>
+</article></body></html>`
+
+	if links := linksViewBody(t, page); len(links) != 0 {
+		t.Fatalf("links %v, want the control-bearing relative dropped", links)
+	}
+}
+
+func TestExtractLinksUppercaseSchemeWithControlKept(t *testing.T) {
+	// Uppercase HTTP and a control byte after the terminator: kept as
+	// written, both pinned rules composed.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Both</title></head>
+<body><article><h1>Both</h1>
+<p>The <a href="HTTP://example.org/50%-off&#1;">sale</a> runs this
+week, with enough surrounding prose to keep the paragraph healthy.</p>
+</article></body></html>`
+
+	want := []read.Link{{Text: "sale", URL: "HTTP://example.org/50%-off\x01"}}
+	if links := linksViewBody(t, page); len(links) != 1 || links[0] != want[0] {
+		t.Fatalf("links %v, want the anchor kept as written", links)
+	}
+}
+
+func TestExtractLinksLeadingTabHTTPResolves(t *testing.T) {
+	// A leading tab is padding around a valid http href: the parseable
+	// path trims it and resolves normally.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Pad</title></head>
+<body><article><h1>Pad</h1>
+<p>The <a href="&#9;http://example.org/50%-off">sale</a> runs this
+week, with enough surrounding prose to keep the paragraph healthy.</p>
+</article></body></html>`
+
+	want := []read.Link{{Text: "sale", URL: "http://example.org/50%-off"}}
+	if links := linksViewBody(t, page); len(links) != 1 || links[0] != want[0] {
+		t.Fatalf("links %v, want the padded href resolved clean", links)
+	}
+}
+
+func TestExtractLinksTabSchemeWithControlKept(t *testing.T) {
+	// A tab inside the scheme and a control byte after the terminator:
+	// classification strips the tab, the http scheme decides alone, and
+	// the link is kept as written with both bytes.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Two Bytes</title></head>
+<body><article><h1>Two Bytes</h1>
+<p>The <a href="ht&#9;tp://example.org/x&#1;">sale</a> runs this week,
+with enough surrounding prose to keep the paragraph healthy.</p>
+</article></body></html>`
+
+	want := []read.Link{{Text: "sale", URL: "ht\ttp://example.org/x\x01"}}
+	if links := linksViewBody(t, page); len(links) != 1 || links[0] != want[0] {
+		t.Fatalf("links %v, want the anchor kept as written with both bytes", links)
+	}
+}
