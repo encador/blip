@@ -938,3 +938,98 @@ func TestExtractViewDefaultMatchesExtract(t *testing.T) {
 		t.Fatalf("the default view drifted from Extract:\n%s\n%s", vb, pb)
 	}
 }
+
+// --- task 1 review pins (job 0066's uncovered cases) ---
+
+func TestExtractOutlineViewFirstItemExceeds(t *testing.T) {
+	// The first entry alone exceeds the cap: it is kept whole, the rest
+	// dropped with the marker (M3's first-section-exceeds rule).
+	doc := outlineView(t, bigPage(3, 3000), 1000)
+
+	if len(doc.Outline) != 1 || doc.Outline[0].ID != "s1" {
+		t.Fatalf("outline %v, want only the first section kept whole", doc.Outline)
+	}
+	if !doc.Truncated {
+		t.Fatal("the cap fired; truncated must be true")
+	}
+	if !strings.HasPrefix(doc.Content, "… 2 sections omitted (") || !strings.HasSuffix(doc.Content, " chars)\n") {
+		t.Fatalf("content %q, want the marker over the two dropped entries", doc.Content)
+	}
+}
+
+func TestExtractLinksViewFirstItemExceeds(t *testing.T) {
+	// 41 chars per link against a 30-char cap: the first link is kept
+	// whole, the other four dropped with the marker.
+	doc := linksView(t, linksCapPage, 30)
+
+	if len(doc.Links) != 1 || doc.Links[0].URL != "http://example.org/l1" {
+		t.Fatalf("links %v, want only the first link kept whole", doc.Links)
+	}
+	if !doc.Truncated {
+		t.Fatal("the cap fired; truncated must be true")
+	}
+	if !strings.HasPrefix(doc.Content, "… 4 links omitted (") || !strings.HasSuffix(doc.Content, " chars)\n") {
+		t.Fatalf("content %q, want the marker over the four dropped links", doc.Content)
+	}
+}
+
+func TestExtractLinksViewCapBoundary(t *testing.T) {
+	// 41 chars per link: 5×41 = 205 fits exactly, 204 drops the fifth.
+	all := linksView(t, linksCapPage, 205)
+	if len(all.Links) != 5 || all.Truncated || all.Content != "" {
+		t.Fatalf("cap 205 must keep all five links unmarked: %d links, truncated %v, content %q", len(all.Links), all.Truncated, all.Content)
+	}
+
+	four := linksView(t, linksCapPage, 204)
+	if len(four.Links) != 4 || !four.Truncated {
+		t.Fatalf("cap 204 must drop the fifth link: %d links, truncated %v", len(four.Links), four.Truncated)
+	}
+	if four.Content != "… 1 links omitted (41 chars)\n" {
+		t.Fatalf("content %q, want the exact one-link marker", four.Content)
+	}
+}
+
+func TestExtractLinksBaseStripped(t *testing.T) {
+	// A credentialed final URL never leaks into resolved link targets
+	// (the --links analogue of the M3 content pin).
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Next</title></head>
+<body><article><h1>Next</h1>
+<p>Continue with the <a href="next">next page</a> for the rest of the
+story, plus enough prose around it to keep the paragraph healthy.</p>
+</article></body></html>`
+	fr := &read.FetchResult{
+		FinalURL:    "http://user:pw@example.org/dir/page",
+		Status:      200,
+		ContentType: "text/html; charset=utf-8",
+		Body:        []byte(page),
+	}
+
+	doc, err := read.ExtractView("http://user:pw@example.org/dir/page", fr, read.View{Kind: read.ViewLinks}, 0)
+	if err != nil {
+		t.Fatalf("the links view must succeed: %v", err)
+	}
+	if len(doc.Links) != 1 {
+		t.Fatalf("links %v, want exactly the one relative link", doc.Links)
+	}
+	if doc.Links[0].URL != "http://example.org/dir/next" {
+		t.Fatalf("url %q, want resolution against the stripped base", doc.Links[0].URL)
+	}
+	if strings.Contains(doc.Links[0].URL, "user:pw") {
+		t.Fatal("a credential must never reach a link target")
+	}
+}
+
+func TestExtractLinksMultilineAnchorText(t *testing.T) {
+	// Anchor text spanning lines collapses to single spaces.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Wrap</title></head>
+<body><article><h1>Wrap</h1>
+<p>Read the <a href="/x">multi
+   line</a> anchor for the details, with enough surrounding prose to
+keep the paragraph well above every threshold.</p>
+</article></body></html>`
+
+	doc := linksView(t, page, 0)
+	if len(doc.Links) != 1 || doc.Links[0].Text != "multi line" {
+		t.Fatalf("links %v, want the collapsed anchor text", doc.Links)
+	}
+}
