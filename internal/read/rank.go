@@ -288,10 +288,18 @@ func fenceEnds(line, run string) bool {
 // the tokens. Unbalanced parens are not a destination and stay as text.
 // An inline code span is code, not a link: its body is copied verbatim and
 // nothing inside it is stripped, so handlers[i](request) in backticks
-// keeps its tokens. A backtick run that never pairs is literal text.
+// keeps its tokens. A backslash escape is consumed with its character
+// (slug.go's escapable), so an escaped backtick is literal text and can
+// neither open nor close a span. A backtick run that never pairs is
+// literal text.
 func stripDestinations(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); {
+		if s[i] == '\\' && i+1 < len(s) && escapable(s[i+1]) {
+			b.WriteString(s[i : i+2])
+			i += 2
+			continue
+		}
 		if s[i] == '`' {
 			n := 1
 			for i+n < len(s) && s[i+n] == '`' {
@@ -321,9 +329,14 @@ func stripDestinations(s string) string {
 // codeSpanEnd returns the index where the run of n backticks closing a
 // code span opened at start begins, or -1 when no run of exactly n
 // follows (slug.go's inlinePieces: a longer run is inner text, not a
-// close).
+// close). A backslash escape is consumed with its character, so an
+// escaped backtick never closes a span.
 func codeSpanEnd(s string, start, n int) int {
 	for i := start; i < len(s); {
+		if s[i] == '\\' && i+1 < len(s) && escapable(s[i+1]) {
+			i += 2
+			continue
+		}
 		if s[i] != '`' {
 			i++
 			continue
