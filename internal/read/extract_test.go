@@ -2248,3 +2248,91 @@ func TestExtractForHeadingSpanScores(t *testing.T) {
 		t.Fatalf("content %q, want the span in the passage", doc.Content)
 	}
 }
+
+// --- grammar boundary pins (review 0084) ---
+
+func TestExtractForStrippingAfterSpanLineCrossesParagraphs(t *testing.T) {
+	// A span line disables nothing: stripping continues in the
+	// paragraphs that follow it too.
+	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Syntax Notes</title></head><body><article>\n" +
+		"<h2>Markup</h2>\n" +
+		"<p><code>```</code> opens a fence in markdown, per the syntax.</p>\n" +
+		"<p>Read <a href=\"https://a.io/zebra\">the docs</a> for the full set of constructs and rules that apply here.</p>\n" +
+		"</article></body></html>"
+
+	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoMatch {
+		t.Fatalf("code %q, want no_match: stripping stays active after a span line", rerr.Code)
+	}
+
+	doc := forView(t, page, "docs", 0)
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "markup" {
+		t.Fatalf("sections %v, want the label match", doc.Sections)
+	}
+}
+
+func TestExtractForLanguageFenceAtomic(t *testing.T) {
+	// A language-tagged fence (info string) is a fence: whole,
+	// balanced, its code scoring verbatim.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Code Samples</title></head><body><article>
+<h2>Samples</h2>
+<pre><code class="language-go">handlers[i](request)
+
+sentinelfence line after the inner blank
+</code></pre>
+<p>Prose about the sample closes the section with ordinary words.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "sentinelfence", 0)
+
+	if len(doc.Sections) != 1 {
+		t.Fatalf("sections %v, want the one matching passage", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "handlers[i](request)") {
+		t.Fatalf("content %q, want the code verbatim", doc.Content)
+	}
+	if strings.Count(doc.Content, "```") < 2 {
+		t.Fatalf("content %q, want a balanced fence", doc.Content)
+	}
+}
+
+func TestExtractForEscapedTicksAtLineStart(t *testing.T) {
+	// A prose line of literal ticks arrives escaped (\`\`\`) — it
+	// never opens anything, and stripping stays active.
+	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Literal Marks</title></head><body><article>\n" +
+		"<h2>Escaping</h2>\n" +
+		"<p>``` opens a fence, then read <a href=\"https://a.io/zebra\">the docs</a> for the escaping rules and their details.</p>\n" +
+		"</article></body></html>"
+
+	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoMatch {
+		t.Fatalf("code %q, want no_match: an escaped tick line opens nothing", rerr.Code)
+	}
+
+	doc := forView(t, page, "docs", 0)
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "escaping" {
+		t.Fatalf("sections %v, want the label match", doc.Sections)
+	}
+}
+
+func TestExtractForEncodedParensDestination(t *testing.T) {
+	// The form html2md actually emits: percent-encoded parens in a
+	// destination never score; the label does.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>URL Forms</title></head><body><article>
+<h2>Reference Shapes</h2>
+<p>See the <a href="https://a.io/Foo_%28bar%29/zebra">label text</a> for the reference forms and their details, with enough prose around.</p>
+</article></body></html>`
+
+	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoMatch {
+		t.Fatalf("code %q, want no_match: an encoded-paren destination never scores", rerr.Code)
+	}
+
+	doc := forView(t, page, "label", 0)
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "reference-shapes" {
+		t.Fatalf("sections %v, want the label match", doc.Sections)
+	}
+}
