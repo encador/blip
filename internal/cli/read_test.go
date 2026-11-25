@@ -876,3 +876,79 @@ func TestReadViewDoesNotBypassGuard(t *testing.T) {
 		t.Fatalf("error code %q, want blocked_target: a view flag never bypasses the guard", errCode)
 	}
 }
+
+// --- fix review 0088 pins ---
+
+func TestReadSectionRefusalBeforeFetch(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--section", "", deadURL(t))
+	if code != 2 {
+		t.Fatalf("read --section '' on a dead target: exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag before the fetch", errCode)
+	}
+}
+
+func TestReadExclusionWinsOverEmptyValue(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--outline", "--section", "", page)
+	if code != 2 {
+		t.Fatalf("exclusion with an empty value: exit code %d, want 2", code)
+	}
+	errCode, errMsg := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+	if !strings.Contains(errMsg, "cannot be combined") {
+		t.Fatalf("message %q, want the exclusion message, not the empty-value one", errMsg)
+	}
+}
+
+func TestReadSectionBlankAmongRepeats(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--section", "service", "--section", "   ", page)
+	if code != 2 {
+		t.Fatalf("blank among valid repeats: exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+}
+
+func TestReadSectionPaddedValueTrims(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	// Shell padding is not part of the value (the M3 URL rule): the
+	// trimmed value selects.
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--section", " service ", page)
+	if code != 0 {
+		t.Fatalf("read --section ' service ': exit code %d, want 0", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	sections, _ := arr[0]["sections"].([]any)
+	if len(sections) != 1 {
+		t.Fatalf("sections %v, want the trimmed selection", sections)
+	}
+}
+
+func TestReadForBlankRefused(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--for", "   ", page)
+	if code != 2 {
+		t.Fatalf("read --for blanks: exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag: blanks name nothing to rank", errCode)
+	}
+}
