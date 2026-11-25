@@ -273,7 +273,11 @@ view. Per view:
   fragment-only hrefs, non-http(s) schemes and empty-text anchors are
   skipped; hrefs resolved absolute against the userinfo-stripped
   `final_url`, and **an href that cannot be parsed or resolved is
-  emitted as written** — a malformed target is data, not a drop
+  emitted as written** — a malformed target is data, not a drop —
+  unless classification says otherwise: ASCII tab/LF/CR are stripped
+  first (browsers do the same), an http(s) scheme is kept, a
+  non-http(s) scheme is skipped, and any other control byte before
+  the scheme terminator marks a smuggled or corrupt target, skipped
   (DECISIONS 2026-11-25); the cap bounds the cumulative text+url chars,
   whole trailing links dropped.
 

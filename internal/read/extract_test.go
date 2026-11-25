@@ -1060,3 +1060,87 @@ func TestExtractLinksMalformedHrefKept(t *testing.T) {
 		}
 	}
 }
+
+// --- fix review 0068 pins ---
+
+func linksViewBody(t *testing.T, body string) []read.Link {
+	t.Helper()
+	return linksView(t, body, 0).Links
+}
+
+func TestExtractLinksUnparseableFTPDropped(t *testing.T) {
+	// An unparseable href with a non-http(s) scheme is skipped, not
+	// kept verbatim: the verbatim rule serves http(s) targets and clean
+	// relatives only.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>FTP Files</title></head>
+<body><article><h1>Files</h1>
+<p>See <a href="ftp://example.org/%zz">files</a> for the archive, with
+enough surrounding prose to keep the paragraph healthy for extraction.</p>
+</article></body></html>`
+
+	if links := linksViewBody(t, page); len(links) != 0 {
+		t.Fatalf("links %v, want the unparseable ftp anchor dropped", links)
+	}
+}
+
+func TestExtractLinksControlByteSchemeDropped(t *testing.T) {
+	// java&#x09;script: decodes to a tab inside the scheme; browsers
+	// strip tab/newline within URLs, so this is a live javascript:
+	// target, never data. A control byte before the scheme terminator
+	// is a smuggle or corruption marker: dropped.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Tricky</title></head>
+<body><article><h1>Tricky</h1>
+<p>Click <a href="java&#x09;script:alert(1)">here</a> for the demo, plus
+enough surrounding prose to keep the paragraph healthy for extraction.</p>
+</article></body></html>`
+
+	if links := linksViewBody(t, page); len(links) != 0 {
+		t.Fatalf("links %v, want the control-byte javascript anchor dropped", links)
+	}
+}
+
+func TestExtractLinksInArticleNavKept(t *testing.T) {
+	// A nav inside the article is content by definition (readability
+	// removes footer/aside, not nav): its anchors are kept.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Menu Test</title></head>
+<body><article><h1>Menus</h1>
+<nav><a href="/x">Menu</a></nav>
+<p>Follow the menu above for navigation, with enough surrounding prose
+to keep the paragraph healthy for the extraction pipeline.</p>
+</article></body></html>`
+
+	want := []read.Link{{Text: "Menu", URL: "http://example.org/x"}}
+	if links := linksViewBody(t, page); len(links) != 1 || links[0] != want[0] {
+		t.Fatalf("links %v, want the in-article nav anchor kept", links)
+	}
+}
+
+func TestExtractLinksInArticleAsideDropped(t *testing.T) {
+	// readability removes aside (and footer) from the article: their
+	// anchors never reach the links view.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Aside Test</title></head>
+<body><article><h1>Sides</h1>
+<aside><a href="/side">Side</a></aside>
+<p>The aside is stripped by the extractor, with enough surrounding
+prose to keep the paragraph healthy for the extraction pipeline.</p>
+</article></body></html>`
+
+	if links := linksViewBody(t, page); len(links) != 0 {
+		t.Fatalf("links %v, want the in-article aside anchor dropped", links)
+	}
+}
+
+func TestExtractLinksUppercaseSchemeKeptAsWritten(t *testing.T) {
+	// The verbatim path case-folds the scheme check only: an
+	// unparseable HTTP href is kept exactly as written.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Case Test</title></head>
+<body><article><h1>Cases</h1>
+<p>The <a href="HTTP://example.org/50%-off">sale</a> runs this week,
+with enough surrounding prose to keep the paragraph healthy.</p>
+</article></body></html>`
+
+	want := []read.Link{{Text: "sale", URL: "HTTP://example.org/50%-off"}}
+	if links := linksViewBody(t, page); len(links) != 1 || links[0] != want[0] {
+		t.Fatalf("links %v, want the uppercase-scheme anchor kept as written", links)
+	}
+}
