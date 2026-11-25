@@ -780,7 +780,7 @@ func TestExtractOutlineViewSmallCap(t *testing.T) {
 
 const linksPage = `<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Guide</title></head>
+<head><meta charset="utf-8"><title>Links and More</title></head>
 <body>
 <article>
 <h1>Guide</h1>
@@ -819,7 +819,7 @@ func TestExtractLinksView(t *testing.T) {
 
 const linksFilterPage = `<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Filter</title></head>
+<head><meta charset="utf-8"><title>Filtering Rules</title></head>
 <body>
 <article>
 <h1>Filter</h1>
@@ -842,7 +842,7 @@ func TestExtractLinksFiltering(t *testing.T) {
 
 const linksNavPage = `<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Main</title></head>
+<head><meta charset="utf-8"><title>Main Content Page</title></head>
 <body>
 <nav><a href="/home">Home</a> <a href="/about">About</a></nav>
 <article>
@@ -868,7 +868,7 @@ func TestExtractLinksMainContentOnly(t *testing.T) {
 // 42 chars per entry.
 const linksCapPage = `<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Cap</title></head>
+<head><meta charset="utf-8"><title>Cap Test</title></head>
 <body>
 <article>
 <h1>Cap</h1>
