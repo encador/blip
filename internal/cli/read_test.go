@@ -789,3 +789,90 @@ func TestReadViewMaxCharsComposes(t *testing.T) {
 		t.Fatalf("content %q, want the marker", c)
 	}
 }
+
+// --- task 3 review 0086 pins ---
+
+func TestReadSectionEmptyValueRefused(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--section", "", page)
+	if code != 2 {
+		t.Fatalf("read --section '': exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag: an empty value names nothing", errCode)
+	}
+}
+
+func TestReadViewFlagAfterPositional(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page, "--outline")
+	if code != 0 {
+		t.Fatalf("view flag after the positional: exit code %d, want 0", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if c, _ := arr[0]["content"].(string); c != "" {
+		t.Fatalf("content %q, want the outline view", c)
+	}
+}
+
+func TestReadExclusionBeforeFetch(t *testing.T) {
+	// The argument error wins over any fetch work: no --allow-private,
+	// so the target would be refused — but the exclusion fires first.
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--outline", "--links", deadURL(t))
+	if code != 2 {
+		t.Fatalf("two view flags on a refused target: exit code %d, want 2", code)
+	}
+	errCode, errMsg := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag before the fetch", errCode)
+	}
+	if !strings.Contains(errMsg, "--outline") || !strings.Contains(errMsg, "--links") {
+		t.Fatalf("message %q, want both flags named", errMsg)
+	}
+}
+
+func TestReadHelpWinsOverExclusion(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--help", "--outline", "--links")
+	if code != 0 {
+		t.Fatalf("read --help with view flags: exit code %d, want 0", code)
+	}
+	if !strings.Contains(out.String(), "Read flags") || strings.Contains(out.String(), "{") {
+		t.Fatalf("stdout %q, want the text usage with the read flags", out.String())
+	}
+	if errb.Len() != 0 {
+		t.Fatalf("help must not write to stderr: %q", errb.String())
+	}
+}
+
+func TestReadViewSingleFetchFailure(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--links", deadURL(t))
+	if code != 4 {
+		t.Fatalf("read --links on a dead target: exit code %d, want 4", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "unreachable" {
+		t.Fatalf("error code %q, want unreachable under a view flag", errCode)
+	}
+}
+
+func TestReadViewDoesNotBypassGuard(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--section", "service", page)
+	if code != 2 {
+		t.Fatalf("read --section without --allow-private: exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "blocked_target" {
+		t.Fatalf("error code %q, want blocked_target: a view flag never bypasses the guard", errCode)
+	}
+}
