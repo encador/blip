@@ -4,8 +4,8 @@ status: working
 ## State
 Base: 3e44df24f9368016dfdf29cc9453355b1bace46f
 Milestones: M1 done, M2 done, M3 done; M4 in flight (this job); M5-M6 remaining
-Done: phase 0 contract edits; task 1 (0064 via probe 0065; fixes 0067, 0069, 0071; reviews 0066, 0068, 0070, 0072); task 2 (0073 via probe 0074 with the positive-only correction; fixes 0076, 0078, re-split 0080 + 0081, close-out 0083; reviews 0075, 0077, 0079, 0082, 0084)
-Remaining: task 3 (CLI dispatch); closing run + live smoke
+Done: phase 0 contract edits; task 1 (0064 via probe 0065; fixes 0067, 0069, 0071; reviews 0066, 0068, 0070, 0072); task 2 (0073 via probe 0074 with the positive-only correction; fixes 0076, 0078, re-split 0080 + 0081, close-out 0083; reviews 0075, 0077, 0079, 0082, 0084); task 3 (0085; fixes 0087, 0089; reviews 0086, 0088, 0090)
+Remaining: closing run + live smoke
 Tree: clean
 Blocked: -
 ## Work
@@ -66,6 +66,14 @@ Blocked: -
 - dispatch: 0084 review-t0083 over the close-out - findings: the paragraph splitter's pre-existing prefix-toggle shape (cosmetic at the cap, contrived), the tilde rule (unreachable), five uncovered
 - triage 0084: findings 1-2 recorded as the grammar boundary (M3 D12 precedent - stripping and ranking stay correct; the corner needs an oversize four-tick block with an inner fence and a blank line at the cap); finding 3 discarded unreachable (measured twice); four constructible uncovered shapes frozen green (stripping across paragraphs after a span line, language fences, escaped tick lines, encoded-paren destinations - the form html2md actually emits) - two more of my title collisions caught before the freeze; DECISIONS carries the closure
 - commit: f11497d grammar boundary pins + boundary recorded - task 2 triage clean, task 2 ACCEPTED (44 pins green across the two views: 17 frozen + 10 review + 5 grammar + 12 final)
+- commit: b057fe0 task 3 tests frozen (12 cases, 11 red on the stub's unknown-flag rejection, the empty-query pin riding it as designed); c8bcf46 worker job 0085
+- dispatch: 0085 read-views-cli from c8bcf46 - checks clean; acceptance green; 12/12 on my own run; commit c38949c; diff at /tmp/0085/diff.patch (141 lines)
+- dispatch: 0086 review-t0085 from 448aa50 - one finding (--section '' unchecked, unlike --for '') + five uncovered plumbing cases, all accepted/frozen: one red, five green (7b34aae)
+- dispatch: 0087 fix-review-0086 from d9a341c - checks clean; acceptance green; commit 362163c
+- dispatch: 0088 review-t0087 from 3fb8985 - one finding (values not trimmed: --section ' service ' untrimmed into selection, --for never trims) + five uncovered; triage by the M3 URL-trim precedent (D13: padding is not part of the value): trim both, refuse blank-after-trim for both; pins frozen three green two red (54e849d)
+- dispatch: 0089 trim-view-values from c125d82 - checks clean; acceptance green; commit 90d921b
+- dispatch: 0090 review-t0089 from 9386396 - findings: none; five symmetric --for plumbing pins frozen, all green (8ca3d57)
+- task 3 triage clean, task 3 ACCEPTED (23 CLI view pins green: 12 frozen + 6 review-0086 + 5 review-0090)
 ## Decisions
 
 - T1-D1: pin corrections before dispatch were mine and free (fixture title-duplicates, comment arithmetic 306/41); the probe (0065) proved every other case satisfiable before the writer ran, so no worker cycle was spent on an unsatisfiable pin this task - the M3 lesson applied
