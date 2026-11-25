@@ -1,11 +1,11 @@
 ---
-status: working
+status: done
 ---
 ## State
 Base: 3e44df24f9368016dfdf29cc9453355b1bace46f
 Milestones: M1 done, M2 done, M3 done; M4 in flight (this job); M5-M6 remaining
 Done: phase 0 contract edits; task 1 (0064 via probe 0065; fixes 0067, 0069, 0071; reviews 0066, 0068, 0070, 0072); task 2 (0073 via probe 0074 with the positive-only correction; fixes 0076, 0078, re-split 0080 + 0081, close-out 0083; reviews 0075, 0077, 0079, 0082, 0084); task 3 (0085; fixes 0087, 0089; reviews 0086, 0088, 0090)
-Remaining: closing run + live smoke
+Remaining: -
 Tree: clean
 Blocked: -
 ## Work
@@ -74,6 +74,8 @@ Blocked: -
 - dispatch: 0089 trim-view-values from c125d82 - checks clean; acceptance green; commit 90d921b
 - dispatch: 0090 review-t0089 from 9386396 - findings: none; five symmetric --for plumbing pins frozen, all green (8ca3d57)
 - task 3 triage clean, task 3 ACCEPTED (23 CLI view pins green: 12 frozen + 6 review-0086 + 5 review-0090)
+- ran: closing run go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 -> fully green
+- ran: live smoke - read --outline on the Go article (exit 0, empty content, populated outline; the 20000 default caps it to one entry with the whole-item marker, the full map at --max-chars 200000); read --for 'concurrency goroutines channels' -> exit 0, 3 passages all under the concurrency section's heading; read --section concurrency-goroutines-and-channels (an id from that outline) -> exit 0, the section; read --for 'zebra-quartz-unheard' -> exit 3 no_match naming the query, live
 ## Decisions
 
 - T1-D1: pin corrections before dispatch were mine and free (fixture title-duplicates, comment arithmetic 306/41); the probe (0065) proved every other case satisfiable before the writer ran, so no worker cycle was spent on an unsatisfiable pin this task - the M3 lesson applied
