@@ -952,3 +952,84 @@ func TestReadForBlankRefused(t *testing.T) {
 		t.Fatalf("error code %q, want invalid_flag: blanks name nothing to rank", errCode)
 	}
 }
+
+// --- fix review 0090 pins (the --for symmetric plumbing) ---
+
+func TestReadForRefusalBeforeFetch(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--for", "   ", deadURL(t))
+	if code != 2 {
+		t.Fatalf("read --for blanks on a dead target: exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag before the fetch", errCode)
+	}
+}
+
+func TestReadForExclusionWins(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--for", "", "--links", page)
+	if code != 2 {
+		t.Fatalf("exclusion with an empty --for: exit code %d, want 2", code)
+	}
+	errCode, errMsg := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+	if !strings.Contains(errMsg, "cannot be combined") {
+		t.Fatalf("message %q, want the exclusion message, not the empty-value one", errMsg)
+	}
+}
+
+func TestReadForPaddedValueTrims(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--for", "  service  ", page)
+	if code != 0 {
+		t.Fatalf("read --for ' service ': exit code %d, want 0", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	sections, _ := arr[0]["sections"].([]any)
+	if len(sections) != 1 {
+		t.Fatalf("sections %v, want the trimmed selection", sections)
+	}
+	first, _ := sections[0].(map[string]any)
+	if first["id"] != "service" {
+		t.Fatalf("passage parent %v, want the trimmed query's match", first["id"])
+	}
+}
+
+func TestReadSectionBlankRefusalBeforeGuard(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--section", "  ", page)
+	if code != 2 {
+		t.Fatalf("blank --section without --allow-private: exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag: the refusal precedes the guard", errCode)
+	}
+}
+
+func TestReadForBlankRefusedMultiURL(t *testing.T) {
+	good := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--for", "   ", good, deadURL(t))
+	if code != 2 {
+		t.Fatalf("blank --for over two URLs: exit code %d, want 2", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a whole-call refusal writes nothing to stdout, got %q", out.String())
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+}
