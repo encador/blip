@@ -171,10 +171,13 @@ func articleLinks(node *html.Node, base *url.URL) []Link {
 // text and is http(s). Fragment-only detection sees the raw href:
 // readability leaves "#…" unresolved, so a post-resolution scheme check
 // would keep it. Resolution against the stripped base leaves an href
-// readability already made absolute unchanged. An href url.Parse refuses
-// (a malformed escape) is emitted as written, with no resolution: a
+// readability already made absolute unchanged. An href url.Parse refuses is
+// classified before the verbatim rule and emitted as written, with no
+// resolution, only when it is an http(s) target or a clean relative one: a
 // malformed-but-http target is data, not a drop (DECISIONS 2026-11-25,
-// DESIGN §7 links bullet).
+// DESIGN §7 links bullet). url.Parse refuses an href for more than a
+// malformed escape: control bytes, invalid hosts and bad fragment escapes
+// all fail it.
 func articleLink(n *html.Node, base *url.URL) (Link, bool) {
 	raw := strings.TrimSpace(attr(n, "href"))
 	if raw == "" || strings.HasPrefix(raw, "#") {
@@ -186,9 +189,11 @@ func articleLink(n *html.Node, base *url.URL) (Link, bool) {
 	}
 	ref, err := url.Parse(raw)
 	if err != nil {
-		// The skip list still applies to an unparseable href: a
-		// non-http(s) scheme is dropped, a relative one is kept.
-		if s := rawScheme(raw); s != "" && !httpScheme(s) {
+		// The skip list still applies to an unparseable href, judged on
+		// the effective scheme: tab/LF/CR are stripped first because a
+		// consumer's URL parser does the same, so java\tscript: is a
+		// live javascript: target and not data.
+		if !keepVerbatimHref(raw) {
 			return Link{}, false
 		}
 		return Link{Text: text, URL: raw}, true
@@ -205,10 +210,50 @@ func httpScheme(s string) bool {
 	return strings.EqualFold(s, "http") || strings.EqualFold(s, "https")
 }
 
-// rawScheme returns the scheme prefix of an href url.Parse refused, or ""
-// when it carries none (a relative reference). It follows the scheme
-// grammar url.Parse itself accepts, so the skip list keeps its meaning for
-// the hrefs that do not parse.
+// keepVerbatimHref reports whether an href url.Parse refused is emitted as
+// written: an http(s) scheme (case-folded) and a clean relative href are,
+// every other scheme and any href carrying another ASCII control byte are
+// not. The scheme is read from the href with ASCII tab/LF/CR stripped, the
+// WHATWG normalization a consumer's URL parser applies; the control-byte
+// scan looks at the raw href for a smuggle or corruption marker (DECISIONS
+// 2026-11-25).
+func keepVerbatimHref(raw string) bool {
+	if s := rawScheme(stripURLSpace(raw)); s != "" {
+		return httpScheme(s)
+	}
+	return !hasOtherControlByte(raw)
+}
+
+// stripURLSpace removes the ASCII tab, LF and CR a consumer's URL parser
+// strips inside a URL.
+func stripURLSpace(raw string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '\t', '\n', '\r':
+			return -1
+		}
+		return r
+	}, raw)
+}
+
+// hasOtherControlByte reports whether raw carries an ASCII control byte
+// other than the tab/LF/CR stripURLSpace removes: a smuggle or corruption
+// marker, never clean data.
+func hasOtherControlByte(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		switch c := raw[i]; {
+		case c == '\t', c == '\n', c == '\r':
+		case c < 0x20, c == 0x7f:
+			return true
+		}
+	}
+	return false
+}
+
+// rawScheme returns the scheme prefix of an href (already stripped of
+// tab/LF/CR) url.Parse refused, or "" when it carries none (a relative
+// reference). It follows the scheme grammar url.Parse itself accepts, so
+// the skip list keeps its meaning for the hrefs that do not parse.
 func rawScheme(raw string) string {
 	for i := 0; i < len(raw); i++ {
 		switch c := raw[i]; {
