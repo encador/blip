@@ -29,6 +29,36 @@ func Extract(rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 		maxChars = defaultMaxChars
 	}
 
+	ex, err := buildExtraction(fr)
+	if err != nil {
+		return nil, err
+	}
+
+	content, truncated := assemble(ex.preamble, ex.sections, maxChars)
+
+	doc := ex.document(rawURL, fr)
+	doc.Content = content
+	doc.Chars = runeCount(content)
+	doc.Truncated = truncated
+	return doc, nil
+}
+
+// extraction is the artifact the views share: the front matter, the
+// section chunks with their model entries, and the main-content links.
+// Extracting once is the whole pipeline, so the failure taxonomy fires
+// here, before any view shapes the payload.
+type extraction struct {
+	meta     pageInfo
+	preamble string
+	sections []mdSection
+	outline  []Section
+	links    []Link
+}
+
+// buildExtraction runs the fetch-to-model pipeline: decode, the hostile
+// page pre-scan, readability, the body thresholds, then the section split
+// and the main-content links.
+func buildExtraction(fr *FetchResult) (*extraction, error) {
 	decoded := decodeBody(fr)
 
 	// Hostile-page pre-scan: too many start tags is too_large before any
@@ -84,25 +114,83 @@ func Extract(rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 		}
 	}
 
-	content, truncated := assemble(preamble, raw, maxChars)
+	return &extraction{
+		meta:     meta,
+		preamble: preamble,
+		sections: raw,
+		outline:  sections,
+		links:    articleLinks(article.Node, pageURL),
+	}, nil
+}
 
+// document is the payload shell every view fills in: the metadata, the
+// populated outline and the two always-present, empty-by-default lists.
+func (ex *extraction) document(rawURL string, fr *FetchResult) *Document {
 	return &Document{
 		URL:         rawURL,
 		FinalURL:    fr.FinalURL,
-		Title:       meta.title,
-		Published:   meta.published,
-		Modified:    meta.modified,
-		Lang:        meta.lang,
+		Title:       ex.meta.title,
+		Published:   ex.meta.published,
+		Modified:    ex.meta.modified,
+		Lang:        ex.meta.lang,
 		ContentType: fr.ContentType,
 		Extraction:  "http",
-		Chars:       runeCount(content),
-		Truncated:   truncated,
-		Content:     content,
-		Outline:     sections,
+		Outline:     ex.outline,
 		Sections:    []Section{},
 		Links:       []Link{},
-	}, nil
+	}
 }
+
+// articleLinks collects the main-content links from the extracted article
+// node in document order. Navigation and footer never reach this node, so
+// no further region filter is needed.
+func articleLinks(node *html.Node, base *url.URL) []Link {
+	links := []Link{}
+	if node == nil {
+		return links
+	}
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == "a" {
+			if l, ok := articleLink(n, base); ok {
+				links = append(links, l)
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(node)
+	return links
+}
+
+// articleLink turns one anchor into a link, keeping it only when it has
+// text and resolves to an http(s) URL. Fragment-only detection sees the
+// raw href: readability leaves "#…" unresolved, so a post-resolution
+// scheme check would keep it. Resolution against the stripped base leaves
+// an href readability already made absolute unchanged.
+func articleLink(n *html.Node, base *url.URL) (Link, bool) {
+	raw := strings.TrimSpace(attr(n, "href"))
+	if raw == "" || strings.HasPrefix(raw, "#") {
+		return Link{}, false
+	}
+	text := collapseSpace(textContent(n))
+	if text == "" {
+		return Link{}, false
+	}
+	ref, err := url.Parse(raw)
+	if err != nil {
+		return Link{}, false
+	}
+	abs := base.ResolveReference(ref)
+	if !strings.EqualFold(abs.Scheme, "http") && !strings.EqualFold(abs.Scheme, "https") {
+		return Link{}, false
+	}
+	return Link{Text: text, URL: abs.String()}, true
+}
+
+// collapseSpace folds every whitespace run to a single space and trims.
+func collapseSpace(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 // baseURL parses raw and strips any userinfo, so credentials in a named
 // URL cannot reach the links readability resolves against the base. A
