@@ -24,11 +24,27 @@ import (
 // exits by its taxonomy code, and a multi-URL run whose entries all failed
 // reports one aggregate instead.
 const (
-	exitReadNoContent   = 3 // needs_js or empty: nothing extractable
+	exitReadNoContent   = 3 // needs_js, empty, no_section or no_match: nothing extractable
 	exitReadUnreachable = 4 // the target could not be reached
 	exitReadUpstream    = 5 // http_error, too_large or redirect_blocked
 	exitReadAllFailed   = 7 // every URL failed: no entry produced content
 )
+
+// readUsageText is read's --help output: the global command surface plus
+// read's own flags, their mutual exclusion and cap composition (DESIGN §7).
+// It is always text.
+const readUsageText = usageText + `
+Read flags:
+  --max-chars int         output cap in characters (default 20000)
+  --outline               only the heading outline
+  --section <id|heading>  one section by id or heading text; repeatable
+  --for <query>           rank passages against the query
+  --links                 main-content links only
+  --allow-private         permit loopback/private/link-local targets
+
+The view flags --outline, --section, --for and --links are mutually
+exclusive: any two in one call is exit 2. --max-chars composes with each.
+`
 
 // readFailure is the payload entry of a failed URL in a multi-URL run: the
 // named URL and the error object, with no content keys.
@@ -49,13 +65,17 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 	version := fs.Bool("version", false, "print build information")
 	maxChars := fs.Int("max-chars", 20000, "output cap in characters")
 	allowPrivate := fs.Bool("allow-private", false, "permit loopback/private/link-local targets")
+	outline := fs.Bool("outline", false, "only the heading outline")
+	sections := fs.StringArray("section", nil, "one section by id or heading text; repeatable")
+	forQuery := fs.String("for", "", "rank passages against the query")
+	links := fs.Bool("links", false, "main-content links only")
 	if err := fs.Parse(args); err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 
 	// --help and --version are always text and win over a bad --url.
 	if *help {
-		fmt.Fprint(stdout, usageText)
+		fmt.Fprint(stdout, readUsageText)
 		return exitOK
 	}
 	if *version {
@@ -77,6 +97,13 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 		return fail(stderr, codeInvalidFlag, fmt.Sprintf("invalid --max-chars %d: want a non-negative number of characters", *maxChars))
 	}
 
+	// The four view flags are mutually exclusive (DESIGN §7), and an empty
+	// --for query names nothing to rank against.
+	view, viewMsg := readView(fs, *outline, *sections, *forQuery, *links)
+	if viewMsg != "" {
+		return fail(stderr, codeInvalidFlag, viewMsg)
+	}
+
 	urls, usageMsg := readNamedURLs(fs.Args())
 	if usageMsg != "" {
 		return fail(stderr, codeInvalidFlag, usageMsg)
@@ -96,7 +123,7 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 	entries := make([]any, 0, len(urls))
 	produced := 0
 	for _, named := range urls {
-		doc, rerr := readOne(ctx, fetcher, named, *maxChars)
+		doc, rerr := readOne(ctx, fetcher, named, view, *maxChars)
 		if rerr != nil {
 			if single {
 				return failAs(stderr, readExitCode(rerr.Code), rerr.Code, rerr.Message)
@@ -121,6 +148,35 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 		return exitReadAllFailed
 	}
 	return exitOK
+}
+
+// readView selects the invocation's view from the four flags and reports a
+// usage message for the shapes that are refused: any two view flags at once,
+// and an empty --for query. The flags' fixed order is the reporting order.
+func readView(fs *pflag.FlagSet, outline bool, sections []string, forQuery string, links bool) (read.View, string) {
+	set := make([]string, 0, 4)
+	for _, name := range []string{"outline", "section", "for", "links"} {
+		if fs.Changed(name) {
+			set = append(set, "--"+name)
+		}
+	}
+	if len(set) > 1 {
+		return read.View{}, fmt.Sprintf("the view flags %s and %s cannot be combined", set[0], set[1])
+	}
+	if fs.Changed("for") && forQuery == "" {
+		return read.View{}, "invalid --for: want a non-empty query"
+	}
+	switch {
+	case outline:
+		return read.View{Kind: read.ViewOutline}, ""
+	case len(sections) > 0:
+		return read.View{Kind: read.ViewSection, Sections: sections}, ""
+	case fs.Changed("for"):
+		return read.View{Kind: read.ViewFor, ForQuery: forQuery}, ""
+	case links:
+		return read.View{Kind: read.ViewLinks}, ""
+	}
+	return read.View{Kind: read.ViewDefault}, ""
 }
 
 // readNamedURLs returns the URLs one read invocation names: the positional
@@ -160,14 +216,15 @@ func readNamedURLs(args []string) (urls []string, usageMsg string) {
 	return urls, ""
 }
 
-// readOne fetches and extracts one URL; the failure is the read library's
-// taxonomy error, or an unreachable one for an error outside it.
-func readOne(ctx context.Context, fetcher *read.Fetcher, named string, maxChars int) (*read.Document, *read.Error) {
+// readOne fetches one URL and extracts it under the invocation's view; the
+// failure is the read library's taxonomy error, or an unreachable one for an
+// error outside it.
+func readOne(ctx context.Context, fetcher *read.Fetcher, named string, view read.View, maxChars int) (*read.Document, *read.Error) {
 	fr, err := fetcher.Fetch(ctx, named)
 	if err != nil {
 		return nil, readError(err)
 	}
-	doc, err := read.Extract(named, fr, maxChars)
+	doc, err := read.ExtractView(named, fr, view, maxChars)
 	if err != nil {
 		return nil, readError(err)
 	}
@@ -189,7 +246,7 @@ func readExitCode(code string) int {
 	switch code {
 	case read.CodeBlockedTarget:
 		return exitError
-	case read.CodeNeedsJS, read.CodeEmpty:
+	case read.CodeNeedsJS, read.CodeEmpty, read.CodeNoSection, read.CodeNoMatch:
 		return exitReadNoContent
 	case read.CodeUnreachable:
 		return exitReadUnreachable
