@@ -141,9 +141,12 @@ func (ex *extraction) document(rawURL string, fr *FetchResult) *Document {
 	}
 }
 
-// articleLinks collects the main-content links from the extracted article
-// node in document order. Navigation and footer never reach this node, so
-// no further region filter is needed.
+// articleLinks collects the links inside the extracted article node in
+// document order. That node is the main-content region readability
+// extracted: nav and footer around the article never arrive (the frozen
+// linksNavPage case), and markup within it is content by definition -
+// readability removes footer and aside from the article but not nav, so an
+// in-article <nav> keeps its anchors on purpose.
 func articleLinks(node *html.Node, base *url.URL) []Link {
 	links := []Link{}
 	if node == nil {
@@ -165,10 +168,13 @@ func articleLinks(node *html.Node, base *url.URL) []Link {
 }
 
 // articleLink turns one anchor into a link, keeping it only when it has
-// text and resolves to an http(s) URL. Fragment-only detection sees the
-// raw href: readability leaves "#…" unresolved, so a post-resolution
-// scheme check would keep it. Resolution against the stripped base leaves
-// an href readability already made absolute unchanged.
+// text and is http(s). Fragment-only detection sees the raw href:
+// readability leaves "#…" unresolved, so a post-resolution scheme check
+// would keep it. Resolution against the stripped base leaves an href
+// readability already made absolute unchanged. An href url.Parse refuses
+// (a malformed escape) is emitted as written, with no resolution: a
+// malformed-but-http target is data, not a drop (DECISIONS 2026-11-25,
+// DESIGN §7 links bullet).
 func articleLink(n *html.Node, base *url.URL) (Link, bool) {
 	raw := strings.TrimSpace(attr(n, "href"))
 	if raw == "" || strings.HasPrefix(raw, "#") {
@@ -180,13 +186,44 @@ func articleLink(n *html.Node, base *url.URL) (Link, bool) {
 	}
 	ref, err := url.Parse(raw)
 	if err != nil {
-		return Link{}, false
+		// The skip list still applies to an unparseable href: a
+		// non-http(s) scheme is dropped, a relative one is kept.
+		if s := rawScheme(raw); s != "" && !httpScheme(s) {
+			return Link{}, false
+		}
+		return Link{Text: text, URL: raw}, true
 	}
 	abs := base.ResolveReference(ref)
-	if !strings.EqualFold(abs.Scheme, "http") && !strings.EqualFold(abs.Scheme, "https") {
+	if !httpScheme(abs.Scheme) {
 		return Link{}, false
 	}
 	return Link{Text: text, URL: abs.String()}, true
+}
+
+// httpScheme reports whether s is the http or https scheme, case-folded.
+func httpScheme(s string) bool {
+	return strings.EqualFold(s, "http") || strings.EqualFold(s, "https")
+}
+
+// rawScheme returns the scheme prefix of an href url.Parse refused, or ""
+// when it carries none (a relative reference). It follows the scheme
+// grammar url.Parse itself accepts, so the skip list keeps its meaning for
+// the hrefs that do not parse.
+func rawScheme(raw string) string {
+	for i := 0; i < len(raw); i++ {
+		switch c := raw[i]; {
+		case c == ':':
+			return raw[:i]
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case c >= '0' && c <= '9', c == '+', c == '-', c == '.':
+			if i == 0 {
+				return ""
+			}
+		default:
+			return ""
+		}
+	}
+	return ""
 }
 
 // collapseSpace folds every whitespace run to a single space and trims.
