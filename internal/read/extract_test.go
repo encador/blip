@@ -2088,3 +2088,28 @@ healthy here.</p>
 		t.Fatalf("code %q, want no_match — the destination never scores", rerr.Code)
 	}
 }
+
+// --- re-split follow-on: escaped backticks are not span delimiters ---
+
+func TestExtractForEscapedBackticksNotSpans(t *testing.T) {
+	// html2md escapes a literal prose backtick as \`; two of them with a
+	// real link between must not pair into a code span: the link's
+	// destination strips and never scores, its label does. Escapes are
+	// not delimiters (CommonMark: a backslash-escaped backtick cannot
+	// open or close a span).
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Escaping Notes</title></head><body><article>
+<h2>Ticks</h2>
+<p>Prose tick ` + "`" + ` mark one and <a href="https://a.io/zebra">label</a> tick ` + "`" + ` mark two with enough surrounding words to keep the paragraph healthy and readable.</p>
+</article></body></html>`
+
+	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoMatch {
+		t.Fatalf("code %q, want no_match: an escaped backtick pair must not shield a destination", rerr.Code)
+	}
+
+	doc := forView(t, page, "label", 0)
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "ticks" {
+		t.Fatalf("sections %v, want the label match", doc.Sections)
+	}
+}
