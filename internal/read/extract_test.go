@@ -1033,3 +1033,30 @@ keep the paragraph well above every threshold.</p>
 		t.Fatalf("links %v, want the collapsed anchor text", doc.Links)
 	}
 }
+
+// --- task 1 accepted-finding pin (review 0066, DECISIONS 2026-11-25) ---
+
+func TestExtractLinksMalformedHrefKept(t *testing.T) {
+	// An href that cannot be parsed or resolved is emitted as written,
+	// not dropped: a malformed-but-http target is data. (Measured:
+	// readability keeps both anchors in the article node with their raw
+	// hrefs intact.)
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Sale Week</title></head>
+<body><article><h1>Deals</h1>
+<p>The <a href="http://example.org/50%-off">sale</a> and the <a href="/deal%2">deal</a> run this week with plenty of prose around them to keep the paragraph healthy for the extractor.</p>
+</article></body></html>`
+
+	doc := linksView(t, page, 0)
+	want := []read.Link{
+		{Text: "sale", URL: "http://example.org/50%-off"},
+		{Text: "deal", URL: "/deal%2"},
+	}
+	if len(doc.Links) != len(want) {
+		t.Fatalf("links %v, want both malformed-href anchors kept", doc.Links)
+	}
+	for i, w := range want {
+		if doc.Links[i] != w {
+			t.Fatalf("links[%d] is %+v, want %+v", i, doc.Links[i], w)
+		}
+	}
+}

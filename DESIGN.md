@@ -272,8 +272,10 @@ view. Per view:
 - `--links`: `links` in document order as `{text, url}`, no dedup;
   fragment-only hrefs, non-http(s) schemes and empty-text anchors are
   skipped; hrefs resolved absolute against the userinfo-stripped
-  `final_url`; the cap bounds the cumulative text+url chars, whole
-  trailing links dropped.
+  `final_url`, and **an href that cannot be parsed or resolved is
+  emitted as written** — a malformed target is data, not a drop
+  (DECISIONS 2026-11-25); the cap bounds the cumulative text+url chars,
+  whole trailing links dropped.
 
 **Redirects stay within the named site.** A hop is followed when its hostname
 shares the registrable domain (eTLD+1) of a URL the caller named in that
