@@ -225,11 +225,14 @@ func rankPassages(ps []passage, query string) []passage {
 
 // rankingText returns the text a passage is ranked on: its plain prose.
 // Link and image labels and ordinary text stay, link and image
-// destinations are dropped; a fenced code block keeps every line as
-// written, because its text is content and call syntax like
-// dispatch(handler)(request) is not a link target. Fences are tracked by
-// length - a block opened by N backticks (or tildes) closes only on a run
-// of at least N - so an inner ``` line stays inert.
+// destinations are dropped; code keeps every line as written, because its
+// text is content and call syntax like dispatch(handler)(request) is not a
+// link target. That holds for a fenced block and for an inline code span
+// alike: a span is a run of N backticks closed by the next run of N
+// (slug.go's inlinePieces scanner), its body scoring verbatim with
+// nothing stripped. Fences are tracked by length - a block opened by N
+// backticks (or tildes) closes only on a run of at least N - so an inner
+// ``` line stays inert.
 func rankingText(s string) string {
 	lines := strings.Split(s, "\n")
 	fence := "" // the opening run: its fence character repeated
@@ -283,18 +286,58 @@ func fenceEnds(line, run string) bool {
 // parentheses and backslash escapes (slug.go's linkLabel grammar), so
 // Foo_(bar) is dropped whole; the first-')' rule would leak its tail into
 // the tokens. Unbalanced parens are not a destination and stay as text.
+// An inline code span is code, not a link: its body is copied verbatim and
+// nothing inside it is stripped, so handlers[i](request) in backticks
+// keeps its tokens. A backtick run that never pairs is literal text.
 func stripDestinations(s string) string {
 	var b strings.Builder
-	for i := 0; i < len(s); i++ {
+	for i := 0; i < len(s); {
+		if s[i] == '`' {
+			n := 1
+			for i+n < len(s) && s[i+n] == '`' {
+				n++
+			}
+			if end := codeSpanEnd(s, i+n, n); end >= 0 {
+				b.WriteString(s[i : end+n])
+				i = end + n
+				continue
+			}
+			b.WriteString(s[i : i+n])
+			i += n
+			continue
+		}
 		if s[i] == ']' && i+1 < len(s) && s[i+1] == '(' {
 			if end := destinationEnd(s, i+2); end >= 0 {
-				i = end
+				i = end + 1
 				continue
 			}
 		}
 		b.WriteByte(s[i])
+		i++
 	}
 	return b.String()
+}
+
+// codeSpanEnd returns the index where the run of n backticks closing a
+// code span opened at start begins, or -1 when no run of exactly n
+// follows (slug.go's inlinePieces: a longer run is inner text, not a
+// close).
+func codeSpanEnd(s string, start, n int) int {
+	for i := start; i < len(s); {
+		if s[i] != '`' {
+			i++
+			continue
+		}
+		m := 1
+		for i+m < len(s) && s[i+m] == '`' {
+			m++
+		}
+		if m == n {
+			return i
+		}
+		i += m
+	}
+	return -1
 }
 
 // destinationEnd returns the index of the ')' closing a link destination
