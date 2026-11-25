@@ -98,7 +98,7 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 	}
 
 	// The four view flags are mutually exclusive (DESIGN §7), and an empty
-	// --for query names nothing to rank against.
+	// --for query or --section value names nothing to select.
 	view, viewMsg := readView(fs, *outline, *sections, *forQuery, *links)
 	if viewMsg != "" {
 		return fail(stderr, codeInvalidFlag, viewMsg)
@@ -152,7 +152,8 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 
 // readView selects the invocation's view from the four flags and reports a
 // usage message for the shapes that are refused: any two view flags at once,
-// and an empty --for query. The flags' fixed order is the reporting order.
+// an empty --section value, and an empty --for query. The flags' fixed order
+// is the reporting order.
 func readView(fs *pflag.FlagSet, outline bool, sections []string, forQuery string, links bool) (read.View, string) {
 	set := make([]string, 0, 4)
 	for _, name := range []string{"outline", "section", "for", "links"} {
@@ -162,6 +163,11 @@ func readView(fs *pflag.FlagSet, outline bool, sections []string, forQuery strin
 	}
 	if len(set) > 1 {
 		return read.View{}, fmt.Sprintf("the view flags %s and %s cannot be combined", set[0], set[1])
+	}
+	for _, section := range sections {
+		if strings.TrimSpace(section) == "" {
+			return read.View{}, "invalid --section: want a non-empty section id or heading"
+		}
 	}
 	if fs.Changed("for") && forQuery == "" {
 		return read.View{}, "invalid --for: want a non-empty query"
