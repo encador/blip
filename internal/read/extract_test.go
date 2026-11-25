@@ -1287,3 +1287,344 @@ with enough surrounding prose to keep the paragraph healthy.</p>
 		t.Fatalf("links %v, want the anchor kept as written with both bytes", links)
 	}
 }
+
+// --- M4 task 2: --section and --for (job 0063) ---
+
+func sectionView(t *testing.T, body string, args []string, maxChars int) *read.Document {
+	t.Helper()
+	doc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/html; charset=utf-8"), read.View{Kind: read.ViewSection, Sections: args}, maxChars)
+	if err != nil {
+		t.Fatalf("the section view must succeed on a plain page: %v", err)
+	}
+	return doc
+}
+
+func forView(t *testing.T, body, query string, maxChars int) *read.Document {
+	t.Helper()
+	doc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: query}, maxChars)
+	if err != nil {
+		t.Fatalf("the for view must succeed on a plain page: %v", err)
+	}
+	return doc
+}
+
+// sectionPage: ids in order are service, setup, service-2,
+// service-2-2 (the "service-2" title collides with the suffixed
+// duplicate), using-service, using-service-2.
+const sectionPage = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Operations Guide</title></head>
+<body>
+<article>
+<h2>Service</h2><p>The service handles requests with care and answers politely every single time.</p>
+<h2>Setup</h2><p>Run the installer once and follow the steps it prints on the console.</p>
+<h2>Service</h2><p>The second service section repeats the heading with different prose inside.</p>
+<h2>service-2</h2><p>A section literally titled service-2, distinct from the suffixed duplicate above.</p>
+<h2>Using Service</h2><p>First using-service section with its own prose to fill the line.</p>
+<h2>Using Service</h2><p>Second using-service section, same title, later in the document order.</p>
+</article>
+</body>
+</html>`
+
+func TestExtractSectionByID(t *testing.T) {
+	doc := sectionView(t, sectionPage, []string{"service"}, 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "service" {
+		t.Fatalf("sections %v, want the service entry", doc.Sections)
+	}
+	if !strings.HasPrefix(doc.Content, "## Service\n") {
+		t.Fatalf("content %q, want the section's own heading line first", doc.Content)
+	}
+	if !strings.Contains(doc.Content, "handles requests") {
+		t.Fatalf("content %q, want the first service section's prose", doc.Content)
+	}
+	if strings.Contains(doc.Content, "second service section") {
+		t.Fatalf("content %q, must not carry the duplicate section", doc.Content)
+	}
+	if doc.Truncated {
+		t.Fatal("a single small section must not be truncated")
+	}
+}
+
+func TestExtractSectionByTitle(t *testing.T) {
+	// "Setup" is not an id (ids are lowercased slugs); it matches the
+	// heading text.
+	doc := sectionView(t, sectionPage, []string{"Setup"}, 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "setup" {
+		t.Fatalf("sections %v, want the setup entry", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "follow the steps") {
+		t.Fatalf("content %q, want the setup section's prose", doc.Content)
+	}
+}
+
+func TestExtractSectionIDWinsOverTitleCollision(t *testing.T) {
+	// "service-2" is the id of the duplicated Service section and also
+	// the literal title of another section: the id address wins.
+	doc := sectionView(t, sectionPage, []string{"service-2"}, 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "service-2" {
+		t.Fatalf("sections %v, want the id match", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "second service section") {
+		t.Fatalf("content %q, want the duplicated section's prose", doc.Content)
+	}
+	if strings.Contains(doc.Content, "literally titled") {
+		t.Fatalf("content %q, the title collision must not win", doc.Content)
+	}
+}
+
+func TestExtractSectionDuplicateTitlesFirstMatch(t *testing.T) {
+	// "Using Service" matches two sections by title; the first in
+	// document order wins.
+	doc := sectionView(t, sectionPage, []string{"Using Service"}, 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "using-service" {
+		t.Fatalf("sections %v, want the first duplicate by title", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "First using-service") {
+		t.Fatalf("content %q, want the first match's prose", doc.Content)
+	}
+}
+
+func TestExtractSectionDocumentOrder(t *testing.T) {
+	// Argument order is irrelevant: matched sections come back in
+	// document order.
+	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 0)
+
+	if len(doc.Sections) != 2 {
+		t.Fatalf("sections %v, want both matches", doc.Sections)
+	}
+	if doc.Sections[0].ID != "service" || doc.Sections[1].ID != "setup" {
+		t.Fatalf("sections %v, want document order service then setup", doc.Sections)
+	}
+	if !strings.HasPrefix(doc.Content, "## Service\n") || !strings.Contains(doc.Content, "follow the steps") {
+		t.Fatalf("content %q, want both sections in document order", doc.Content)
+	}
+}
+
+func TestExtractSectionMissingAmongSeveral(t *testing.T) {
+	// All-or-nothing: one unmatched value fails the URL and the
+	// message names every missing one.
+	_, err := read.ExtractView("http://example.org/page", pageResult(sectionPage, "text/html; charset=utf-8"), read.View{Kind: read.ViewSection, Sections: []string{"service", "nope", "gone-forever"}}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoSection {
+		t.Fatalf("code %q, want no_section", rerr.Code)
+	}
+	if !strings.Contains(rerr.Message, "nope") || !strings.Contains(rerr.Message, "gone-forever") {
+		t.Fatalf("message %q, want every missing value named", rerr.Message)
+	}
+}
+
+func TestExtractSectionMissingSingle(t *testing.T) {
+	_, err := read.ExtractView("http://example.org/page", pageResult(sectionPage, "text/html; charset=utf-8"), read.View{Kind: read.ViewSection, Sections: []string{"missing-section"}}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoSection {
+		t.Fatalf("code %q, want no_section", rerr.Code)
+	}
+	if !strings.Contains(rerr.Message, "missing-section") {
+		t.Fatalf("message %q, want the missing value named", rerr.Message)
+	}
+}
+
+func TestExtractSectionSmallCap(t *testing.T) {
+	// The cap drops whole matched sections from the end: service stays
+	// (~90 chars), setup is dropped with the marker.
+	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 120)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "service" {
+		t.Fatalf("sections %v, want only the first match under the cap", doc.Sections)
+	}
+	if !doc.Truncated {
+		t.Fatal("the cap fired; truncated must be true")
+	}
+	if !strings.HasPrefix(doc.Content, "## Service\n") || !strings.HasSuffix(doc.Content, " chars)\n") {
+		t.Fatalf("content %q, want the kept section and the marker", doc.Content)
+	}
+	if !strings.Contains(doc.Content, "1 sections omitted (") {
+		t.Fatalf("content %q, want the one-dropped marker", doc.Content)
+	}
+}
+
+// forRankPage: three sections, one paragraph each — three chunks, and
+// the containers section is the only one the query can score.
+const forRankPage = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Systems Overview</title></head>
+<body>
+<article>
+<h2>Containers</h2>
+<p>Containers bundle an application with its libraries and runtime into a single image that runs on any host with the engine installed and configured.</p>
+<h2>Cooking</h2>
+<p>Cooking pasta needs salted water at a rolling boil and timing measured to the second for the best result.</p>
+<h2>Gardening</h2>
+<p>Spring gardening means turning the soil early and planting seeds only after the last frost has passed the region.</p>
+</article>
+</body>
+</html>`
+
+func TestExtractForRanking(t *testing.T) {
+	doc := forView(t, forRankPage, "containers image engine", 0)
+
+	if len(doc.Sections) != 3 {
+		t.Fatalf("sections %v, want the top 3 passages", doc.Sections)
+	}
+	s0 := doc.Sections[0]
+	if s0.ID != "containers" || s0.Level != 2 || s0.Title != "Containers" || s0.Chars == 0 {
+		t.Fatalf("sections[0] is %+v, want the containers passage entry with parent metadata", s0)
+	}
+	if !strings.HasPrefix(doc.Content, "## Containers\n") {
+		t.Fatalf("content %q, want the top passage under its parent heading line", doc.Content)
+	}
+	if !strings.Contains(doc.Content, "bundle an application") {
+		t.Fatalf("content %q, want the containers passage prose", doc.Content)
+	}
+	if doc.Truncated {
+		t.Fatal("a small page must not be truncated")
+	}
+}
+
+func TestExtractForDeterminism(t *testing.T) {
+	a := forView(t, forRankPage, "containers image engine", 0)
+	b := forView(t, forRankPage, "containers image engine", 0)
+
+	ab, merr := json.Marshal(a)
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	bb, merr := json.Marshal(b)
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	if string(ab) != string(bb) {
+		t.Fatalf("two identical runs differ:\n%s\n%s", ab, bb)
+	}
+}
+
+func TestExtractForTiesByDocumentOrder(t *testing.T) {
+	page := `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Ties</title></head><body><article>
+<h2>First</h2><p>Alpha appears here once in the prose of the first section.</p>
+<h2>Second</h2><p>Alpha appears again here once more in the second section.</p>
+<h2>Third</h2><p>No relevant term lives in this section at all today.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "alpha", 0)
+
+	if len(doc.Sections) != 3 {
+		t.Fatalf("sections %v, want the top 3 passages", doc.Sections)
+	}
+	if doc.Sections[0].ID != "first" || doc.Sections[1].ID != "second" {
+		t.Fatalf("sections %v, want the tied pair in document order", doc.Sections)
+	}
+}
+
+func TestExtractForChunking(t *testing.T) {
+	// Three ~400-char paragraphs in one section: greedy chunking packs
+	// the first two into one ≤900 passage; a query hitting only the
+	// first paragraph's sentinel returns both.
+	p1 := "The sentinel-one paragraph opens the section with " + strings.Repeat("filler-text ", 30) + "and ends here."
+	p2 := "The second paragraph carries " + strings.Repeat("other-text ", 30) + "inside the same section."
+	p3 := "The third paragraph holds " + strings.Repeat("third-text ", 30) + "and closes the page."
+	page := `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Chunking</title></head><body><article>
+<h2>Long</h2>
+<p>` + p1 + `</p>
+<p>` + p2 + `</p>
+<p>` + p3 + `</p>
+</article></body></html>`
+
+	doc := forView(t, page, "sentinel-one", 0)
+
+	if len(doc.Sections) != 1 {
+		t.Fatalf("sections %v, want the packed passage as the only match", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "sentinel-one") || !strings.Contains(doc.Content, "second paragraph carries") {
+		t.Fatalf("content %q, want both packed paragraphs in one passage", doc.Content)
+	}
+	if strings.Contains(doc.Content, "third paragraph holds") {
+		t.Fatalf("content %q, the third paragraph is its own chunk and did not match", doc.Content)
+	}
+}
+
+func TestExtractForOversizeParagraphWhole(t *testing.T) {
+	// A single paragraph over 900 chars is one chunk, never split
+	// mid-paragraph.
+	long := "The oversize paragraph begins with " + strings.Repeat("wall-text ", 160) + "and never splits."
+	page := `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Oversize</title></head><body><article>
+<h2>Wall</h2>
+<p>` + long + `</p>
+</article></body></html>`
+
+	doc := forView(t, page, "oversize", 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].Chars <= 900 {
+		t.Fatalf("sections %v, want one whole passage over 900 chars", doc.Sections)
+	}
+}
+
+func TestExtractForPreambleRankable(t *testing.T) {
+	// The pre-heading preamble is a heading-less chunk: rankable, with
+	// an empty parent and no heading line in the content.
+	page := `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Quokkas</title></head><body><article>
+<p>The preamble paragraph mentions quokkas uniquely before any heading exists in this document at all.</p>
+<h2>Later</h2><p>The later section talks about something entirely different from the start.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "quokkas", 0)
+
+	if len(doc.Sections) < 1 || doc.Sections[0].ID != "" || doc.Sections[0].Title != "" || doc.Sections[0].Level != 0 {
+		t.Fatalf("sections %v, want the preamble passage with an empty parent", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "quokkas") {
+		t.Fatalf("content %q, want the preamble passage", doc.Content)
+	}
+	if strings.Contains(doc.Content, "##") {
+		t.Fatalf("content %q, a heading-less passage carries no heading line", doc.Content)
+	}
+}
+
+func TestExtractForFewerThanThree(t *testing.T) {
+	page := `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Two Only</title></head><body><article>
+<h2>Alpha</h2><p>The alpha section mentions apples once in its prose.</p>
+<h2>Beta</h2><p>The beta section mentions bread once in its prose.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "apples bread", 0)
+
+	if len(doc.Sections) != 2 {
+		t.Fatalf("sections %v, want both passages of a two-chunk page", doc.Sections)
+	}
+}
+
+func TestExtractForNoMatch(t *testing.T) {
+	// Every chunk scores zero: no results, per search's precedent —
+	// never passages that only look ranked.
+	_, err := read.ExtractView("http://example.org/page", pageResult(forRankPage, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "xyzzy-unheard-of"}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoMatch {
+		t.Fatalf("code %q, want no_match", rerr.Code)
+	}
+	if !strings.Contains(rerr.Message, "xyzzy-unheard-of") {
+		t.Fatalf("message %q, want the query named", rerr.Message)
+	}
+}
+
+func TestExtractForSmallCap(t *testing.T) {
+	// The cap drops whole passages from the rank tail with the marker.
+	doc := forView(t, forRankPage, "containers image engine", 200)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "containers" {
+		t.Fatalf("sections %v, want only the top passage under the cap", doc.Sections)
+	}
+	if !doc.Truncated {
+		t.Fatal("the cap fired; truncated must be true")
+	}
+	if !strings.HasPrefix(doc.Content, "## Containers\n") || !strings.Contains(doc.Content, "passages omitted (") {
+		t.Fatalf("content %q, want the top passage and the marker", doc.Content)
+	}
+}

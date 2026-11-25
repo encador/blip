@@ -44,3 +44,9 @@ const (
 	CodeNeedsJS = "needs_js"
 	CodeEmpty   = "empty"
 )
+
+// View failure codes (DESIGN §7 taxonomy, DECISIONS 2026-11-25).
+const (
+	CodeNoSection = "no_section"
+	CodeNoMatch   = "no_match"
+)
