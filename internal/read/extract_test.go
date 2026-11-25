@@ -1832,10 +1832,11 @@ func TestExtractForPlainLengthParity(t *testing.T) {
 }
 
 func TestExtractForParenDestinationStripped(t *testing.T) {
-	// A destination with balanced parens inside is stripped whole:
+	// A parened destination never scores: html2md renders the parens
+	// percent-encoded, and the strip removes the destination whole —
 	// nothing after it leaks into the ranking tokens.
 	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Parens</title></head><body><article>
-<h2>Parens</h2>
+<h2>Paren Links</h2>
 <p>Read the <a href="https://a.io/Foo_(bar)/zebra">label text</a> with
 prose around it to keep the paragraph healthy and long enough.</p>
 </article></body></html>`
@@ -1847,27 +1848,27 @@ prose around it to keep the paragraph healthy and long enough.</p>
 	}
 
 	doc := forView(t, page, "label", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "parens" {
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "paren-links" {
 		t.Fatalf("sections %v, want the label match", doc.Sections)
 	}
 }
 
 func TestExtractForCodeTextScores(t *testing.T) {
-	// Text inside a fenced code block is content: call syntax like
-	// dispatch(handler)(request) is not a link target, and its tokens
-	// score.
+	// Text inside a fenced code block is content: call syntax with a
+	// ](- shape like handlers[i](request) is not a link target, and
+	// its tokens score.
 	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Handlers</title></head><body><article>
-<h2>Handlers</h2>
-<pre><code>dispatch(handler)(request)</code></pre>
+<h2>Call Syntax</h2>
+<pre><code>handlers[i](request)</code></pre>
 <p>Prose about the handler dispatch call follows the block here.</p>
 </article></body></html>`
 
 	doc := forView(t, page, "request", 0)
 
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "handlers" {
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "call-syntax" {
 		t.Fatalf("sections %v, want the code-text match", doc.Sections)
 	}
-	if !strings.Contains(doc.Content, "dispatch(handler)(request)") {
+	if !strings.Contains(doc.Content, "handlers[i](request)") {
 		t.Fatalf("content %q, want the call syntax in the passage", doc.Content)
 	}
 }
