@@ -253,8 +253,12 @@ func rankingText(s string) string {
 }
 
 // fenceStart returns the opening fence run of line: a line whose trimmed
-// text starts with three or more backticks or tildes. The run is the
-// character repeated its length, so the close can be matched by size.
+// text starts with three or more backticks or tildes and carries no
+// further backtick after that run. The run is the character repeated its
+// length, so the close can be matched by size. A line-start code span is
+// not a fence: html2md renders a ``` span behind a longer delimiter run
+// closed on the same line, so a backtick after the opening run means
+// prose (CommonMark forbids backticks in a fence's info string).
 func fenceStart(line string) (string, bool) {
 	t := strings.TrimSpace(line)
 	for _, mark := range []byte{'`', '~'} {
@@ -262,7 +266,7 @@ func fenceStart(line string) (string, bool) {
 		for n < len(t) && t[n] == mark {
 			n++
 		}
-		if n >= 3 {
+		if n >= 3 && !strings.ContainsRune(t[n:], '`') {
 			return t[:n], true
 		}
 	}
