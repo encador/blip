@@ -492,3 +492,300 @@ func TestReadPaddedDashRefused(t *testing.T) {
 		t.Fatalf("error code %q, want invalid_flag", errCode)
 	}
 }
+
+// --- M4 task 3: the read view flags (job 0063) ---
+
+const readLinksPage = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>External References</title></head>
+<body><article>
+<h2>Sources</h2>
+<p>See the <a href="/docs">documentation</a> for the details, with
+enough surrounding prose to keep the paragraph healthy and readable.</p>
+</article></body></html>`
+
+const readNoServicePage = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Unrelated Subjects</title></head>
+<body><article>
+<h2>Other</h2>
+<p>This page carries a section that is not the one being asked for,
+with enough prose to keep the extraction healthy and happy.</p>
+</article></body></html>`
+
+// readLinksCapPage: five links, each 20 chars of text over a
+// loopback-relative URL — 41 chars per entry.
+const readLinksCapPage = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Further Reading</title></head>
+<body><article>
+<h2>Resources</h2>
+<p>Lead in with <a href="/l1">bbbbbbbbbbbbbbbbbbbb</a> plus
+<a href="/l2">cccccccccccccccccccc</a> and <a href="/l3">dddddddddddddddddddd</a>
+and <a href="/l4">eeeeeeeeeeeeeeeeeeee</a> and <a href="/l5">ffffffffffffffffffff</a>
+then close with plain words so the paragraph carries real prose too.</p>
+</article></body></html>`
+
+func TestReadOutlineView(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--outline", page)
+	if code != 0 {
+		t.Fatalf("read --outline: exit code %d, want 0", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	doc := arr[0]
+	if c, _ := doc["content"].(string); c != "" {
+		t.Fatalf("content %q, want empty for the outline view", c)
+	}
+	outline, _ := doc["outline"].([]any)
+	if len(outline) != 2 {
+		t.Fatalf("outline %v, want the two sections", outline)
+	}
+	if sections, _ := doc["sections"].([]any); len(sections) != 0 {
+		t.Fatalf("sections %v, want empty", sections)
+	}
+	if links, _ := doc["links"].([]any); len(links) != 0 {
+		t.Fatalf("links %v, want empty", links)
+	}
+	if doc["truncated"] != false {
+		t.Fatalf("truncated %v, want false", doc["truncated"])
+	}
+	if errb.Len() != 0 {
+		t.Fatalf("read wrote to stderr: %q", errb.String())
+	}
+}
+
+func TestReadLinksView(t *testing.T) {
+	page := readPage(t, readLinksPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--links", page)
+	if code != 0 {
+		t.Fatalf("read --links: exit code %d, want 0", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	doc := arr[0]
+	links, _ := doc["links"].([]any)
+	if len(links) != 1 {
+		t.Fatalf("links %v, want the one main-content link", links)
+	}
+	first, _ := links[0].(map[string]any)
+	if first["text"] != "documentation" {
+		t.Fatalf("link text %v, want documentation", first["text"])
+	}
+	if u, _ := first["url"].(string); !strings.HasPrefix(u, page+"/docs") && u != page+"/docs" {
+		t.Fatalf("link url %v, want the resolved absolute URL", first["url"])
+	}
+	if c, _ := doc["content"].(string); c != "" {
+		t.Fatalf("content %q, want empty for the links view", c)
+	}
+}
+
+func TestReadSectionView(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--section", "service", page)
+	if code != 0 {
+		t.Fatalf("read --section service: exit code %d, want 0", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	doc := arr[0]
+	sections, _ := doc["sections"].([]any)
+	if len(sections) != 1 {
+		t.Fatalf("sections %v, want the one match", sections)
+	}
+	first, _ := sections[0].(map[string]any)
+	if first["id"] != "service" {
+		t.Fatalf("section id %v, want service", first["id"])
+	}
+	if c, _ := doc["content"].(string); !strings.HasPrefix(c, "## Service") {
+		t.Fatalf("content %q, want the section markdown", c)
+	}
+}
+
+func TestReadSectionRepeatable(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--section", "usage", "--section", "service", page)
+	if code != 0 {
+		t.Fatalf("read with two --section values: exit code %d, want 0", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	doc := arr[0]
+	sections, _ := doc["sections"].([]any)
+	if len(sections) != 2 {
+		t.Fatalf("sections %v, want both matches", sections)
+	}
+	s0, _ := sections[0].(map[string]any)
+	if s0["id"] != "service" {
+		t.Fatalf("sections[0].id %v, want document order service first", s0["id"])
+	}
+}
+
+func TestReadForView(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--for", "service", page)
+	if code != 0 {
+		t.Fatalf("read --for service: exit code %d, want 0", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	doc := arr[0]
+	sections, _ := doc["sections"].([]any)
+	if len(sections) != 1 {
+		t.Fatalf("sections %v, want the one matching passage", sections)
+	}
+	first, _ := sections[0].(map[string]any)
+	if first["id"] != "service" {
+		t.Fatalf("passage parent %v, want the service section", first["id"])
+	}
+	if c, _ := doc["content"].(string); !strings.HasPrefix(c, "## Service") {
+		t.Fatalf("content %q, want the passage under its heading", c)
+	}
+}
+
+func TestReadViewFlagsMutuallyExclusive(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--outline", "--links", page)
+	if code != 2 {
+		t.Fatalf("two view flags: exit code %d, want 2", code)
+	}
+	errCode, errMsg := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+	if !strings.Contains(errMsg, "--outline") || !strings.Contains(errMsg, "--links") {
+		t.Fatalf("message %q, want both flags named", errMsg)
+	}
+
+	var out2, errb2 bytes.Buffer
+	code = runCLI(t, &out2, &errb2, "read", "--allow-private", "--outline", "--section", "service", "--for", "usage", page)
+	if code != 2 {
+		t.Fatalf("three view flags: exit code %d, want 2", code)
+	}
+	errCode, _ = decodeErr(t, strings.TrimSpace(errb2.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+}
+
+func TestReadSectionNoSectionExit(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--section", "missing-section", page)
+	if code != 3 {
+		t.Fatalf("read --section missing: exit code %d, want 3", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a single-URL failure writes nothing to stdout, got %q", out.String())
+	}
+	errCode, errMsg := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "no_section" {
+		t.Fatalf("error code %q, want no_section", errCode)
+	}
+	if !strings.Contains(errMsg, "missing-section") {
+		t.Fatalf("message %q, want the missing value named", errMsg)
+	}
+}
+
+func TestReadForNoMatchExit(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--for", "zebra-unheard-of", page)
+	if code != 3 {
+		t.Fatalf("read --for with no match: exit code %d, want 3", code)
+	}
+	errCode, errMsg := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "no_match" {
+		t.Fatalf("error code %q, want no_match", errCode)
+	}
+	if !strings.Contains(errMsg, "zebra-unheard-of") {
+		t.Fatalf("message %q, want the query named", errMsg)
+	}
+}
+
+func TestReadForEmptyQueryRefused(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--for", "", page)
+	if code != 2 {
+		t.Fatalf("read --for '': exit code %d, want 2", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+}
+
+func TestReadViewMultiMixedExit0(t *testing.T) {
+	good := readPage(t, readBodyPage)
+	other := readPage(t, readNoServicePage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--section", "service", good, other)
+	if code != 0 {
+		t.Fatalf("mixed multi-URL view: exit code %d, want 0", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 2 {
+		t.Fatalf("two URLs yield two entries, got %d", len(arr))
+	}
+	if _, ok := arr[0]["error"]; ok {
+		t.Fatalf("the good page must produce content: %v", arr[0])
+	}
+	e1, _ := arr[1]["error"].(map[string]any)
+	if e1["code"] != "no_section" {
+		t.Fatalf("entry error %v, want no_section", e1)
+	}
+}
+
+func TestReadViewMultiAllFailedExit7(t *testing.T) {
+	a := readPage(t, readNoServicePage)
+	b := readPage(t, readNoServicePage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--section", "service", a, b)
+	if code != 7 {
+		t.Fatalf("all-failed multi-URL view: exit code %d, want 7", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	for i, doc := range arr {
+		e, _ := doc["error"].(map[string]any)
+		if e["code"] != "no_section" {
+			t.Fatalf("entry %d error %v, want no_section", i, e)
+		}
+	}
+}
+
+func TestReadViewMaxCharsComposes(t *testing.T) {
+	page := readPage(t, readLinksCapPage)
+
+	var out, errb bytes.Buffer
+	// 41 chars per link: a 90-char cap keeps two and drops three.
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--links", "--max-chars", "90", page)
+	if code != 0 {
+		t.Fatalf("read --links --max-chars 90: exit code %d, want 0", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	doc := arr[0]
+	links, _ := doc["links"].([]any)
+	if len(links) != 2 {
+		t.Fatalf("links %v, want 2 under the cap", links)
+	}
+	if doc["truncated"] != true {
+		t.Fatalf("truncated %v, want true", doc["truncated"])
+	}
+	if c, _ := doc["content"].(string); !strings.Contains(c, "links omitted (") {
+		t.Fatalf("content %q, want the marker", c)
+	}
+}
