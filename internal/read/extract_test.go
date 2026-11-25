@@ -760,8 +760,9 @@ func TestExtractOutlineView(t *testing.T) {
 }
 
 func TestExtractOutlineViewSmallCap(t *testing.T) {
-	// bigPage(8, 300): eight sections of ~307 chars each. A 650-char cap
-	// keeps two whole entries (614) and drops the trailing six.
+	// bigPage(8, 300): eight sections of 306 chars each (measured, probe
+	// 0065). A 650-char cap keeps two whole entries (612) and drops the
+	// trailing six (1836).
 	doc := outlineView(t, bigPage(8, 300), 650)
 
 	if len(doc.Outline) != 2 {
@@ -881,7 +882,8 @@ then close with plain words so the paragraph carries real prose too.</p>
 </html>`
 
 func TestExtractLinksViewSmallCap(t *testing.T) {
-	// 42 chars per link: a 90-char cap keeps two (84) and drops three.
+	// 41 chars per link (20 text + 21 url, measured, probe 0065): a
+	// 90-char cap keeps two (82) and drops three (123).
 	doc := linksView(t, linksCapPage, 90)
 
 	if len(doc.Links) != 2 {

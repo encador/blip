@@ -42,7 +42,10 @@ default-view-equivalence pin that already passes.
     resolves relative hrefs against the parse base, so the hrefs in
     `article.Node` may be absolute already; the pinned outcome is the
     absolute URL either way. Skip fragment-only hrefs, non-http(s)
-    schemes and empty-text anchors; no dedup. `content` empty,
+    schemes and empty-text anchors; no dedup. Fragment-only detection
+    must see the raw href (probe 0065 measured that readability leaves
+    `#…` hrefs unresolved, so a post-resolution scheme check would not
+    catch them). `content` empty,
     `outline` populated, `sections` empty non-nil. The cap bounds the
     **cumulative text+url chars** per entry, same whole-item,
     first-item-exceeds and marker rules (`… N links omitted (N chars)`).
