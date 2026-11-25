@@ -1809,3 +1809,171 @@ details, with enough surrounding prose to keep the paragraph healthy.</p>
 		t.Fatalf("sections %v, want the label match", doc.Sections)
 	}
 }
+
+// --- fix review 0077 pins (follow-ons of the ranking-text rule) ---
+
+func TestExtractForPlainLengthParity(t *testing.T) {
+	// The BM25 length unit is the plain text: two passages with
+	// identical prose and labels, differing only in link destination
+	// length, tie — document order decides.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Parity</title></head><body><article>
+<h2>First</h2><p>The shared prose mentions widgets once with a <a href="http://a.io/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx">link</a> inside it here.</p>
+<h2>Second</h2><p>The shared prose mentions widgets once with a <a href="http://a.io/x">link</a> inside it here.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "widgets", 0)
+
+	if len(doc.Sections) != 2 {
+		t.Fatalf("sections %v, want both matching passages", doc.Sections)
+	}
+	if doc.Sections[0].ID != "first" || doc.Sections[1].ID != "second" {
+		t.Fatalf("sections %v, want the exact tie resolved by document order", doc.Sections)
+	}
+}
+
+func TestExtractForParenDestinationStripped(t *testing.T) {
+	// A destination with balanced parens inside is stripped whole:
+	// nothing after it leaks into the ranking tokens.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Parens</title></head><body><article>
+<h2>Parens</h2>
+<p>Read the <a href="https://a.io/Foo_(bar)/zebra">label text</a> with
+prose around it to keep the paragraph healthy and long enough.</p>
+</article></body></html>`
+
+	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoMatch {
+		t.Fatalf("code %q, want no_match: nothing after a parened destination scores", rerr.Code)
+	}
+
+	doc := forView(t, page, "label", 0)
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "parens" {
+		t.Fatalf("sections %v, want the label match", doc.Sections)
+	}
+}
+
+func TestExtractForCodeTextScores(t *testing.T) {
+	// Text inside a fenced code block is content: call syntax like
+	// dispatch(handler)(request) is not a link target, and its tokens
+	// score.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Handlers</title></head><body><article>
+<h2>Handlers</h2>
+<pre><code>dispatch(handler)(request)</code></pre>
+<p>Prose about the handler dispatch call follows the block here.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "request", 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "handlers" {
+		t.Fatalf("sections %v, want the code-text match", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "dispatch(handler)(request)") {
+		t.Fatalf("content %q, want the call syntax in the passage", doc.Content)
+	}
+}
+
+func TestExtractForJoinChargeBoundary(t *testing.T) {
+	// The --for cap charges the joins: two 68-rune passages joined are
+	// 139 runes — 139 keeps both unmarked, 138 drops the second.
+	all := forView(t, forTiesPage, "alpha", 139)
+	if len(all.Sections) != 2 || all.Truncated {
+		t.Fatalf("cap 139 must keep both passages unmarked: %v, truncated %v", all.Sections, all.Truncated)
+	}
+
+	one := forView(t, forTiesPage, "alpha", 138)
+	if len(one.Sections) != 1 || one.Sections[0].ID != "first" {
+		t.Fatalf("sections %v, want only the top passage at cap 138", one.Sections)
+	}
+	if !one.Truncated || !strings.Contains(one.Content, "… 1 passages omitted (68 chars)") {
+		t.Fatalf("content %q, truncated %v, want the exact one-passage marker", one.Content, one.Truncated)
+	}
+}
+
+func TestExtractForOversizeParagraphNotJoined(t *testing.T) {
+	// An oversize paragraph stays alone: the short paragraph after it
+	// packs with the heading, never with the wall.
+	wall := "The wall paragraph runs on with " + strings.Repeat("aaa ", 240) + "before it ends."
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Walls</title></head><body><article>
+<h2>Wall</h2>
+<p>` + wall + `</p>
+<p>The tail-word paragraph closes the section briefly.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "tail-word", 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "wall" {
+		t.Fatalf("sections %v, want the short passage", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "tail-word") {
+		t.Fatalf("content %q, want the short paragraph", doc.Content)
+	}
+	if strings.Contains(doc.Content, "wall paragraph runs") {
+		t.Fatalf("content %q, the oversize paragraph must not join it", doc.Content)
+	}
+}
+
+func TestExtractForPreambleFenceAtomic(t *testing.T) {
+	// An oversize fenced block in the preamble is one heading-less
+	// passage, balanced, never split at its inner blank line.
+	first := "FIRSTHALF " + strings.Repeat("aaa ", 180)
+	second := "sentinelword SECONDHALF " + strings.Repeat("bbb ", 180)
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Pre Fences</title></head><body><article>
+<pre><code>` + first + `
+
+` + second + `</code></pre>
+<h2>Later</h2><p>The later section talks about something entirely different from the start.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "sentinelword", 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "" {
+		t.Fatalf("sections %v, want the one heading-less passage", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "FIRSTHALF") || !strings.Contains(doc.Content, "SECONDHALF") {
+		t.Fatalf("content %q, want the whole fence in one passage", doc.Content)
+	}
+	if strings.Count(doc.Content, "```") != 2 {
+		t.Fatalf("content %q, want a balanced fence", doc.Content)
+	}
+}
+
+func TestExtractForLongFenceAtomic(t *testing.T) {
+	// A code block containing ``` renders behind a four-backtick
+	// fence: the inner ``` must not end the block, and the passage
+	// stays whole.
+	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Nested</title></head><body><article>\n" +
+		"<h2>Nested</h2>\n" +
+		"<pre><code>inner line with backticks:\n```\nsentinelword after inner fence\n</code></pre>\n" +
+		"<p>Prose closes the section with ordinary words here.</p>\n" +
+		"</article></body></html>"
+
+	doc := forView(t, page, "sentinelword", 0)
+
+	if len(doc.Sections) != 1 {
+		t.Fatalf("sections %v, want the one matching passage", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "inner line with backticks") {
+		t.Fatalf("content %q, want the whole fenced block — the inner ``` must not end it", doc.Content)
+	}
+	if !strings.Contains(doc.Content, "sentinelword after inner fence") {
+		t.Fatalf("content %q, want the sentinel line", doc.Content)
+	}
+}
+
+func TestExtractSectionHeadingOnly(t *testing.T) {
+	// --section on a heading-only section: the entry and its bare
+	// heading content.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Empty Sections</title></head><body><article>
+<h2>Notes</h2>
+<h2>Other</h2><p>The other section has prose and the page stays healthy.</p>
+</article></body></html>`
+
+	doc := sectionView(t, page, []string{"notes"}, 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "notes" {
+		t.Fatalf("sections %v, want the heading-only entry", doc.Sections)
+	}
+	if doc.Content != "## Notes\n" {
+		t.Fatalf("content %q, want the bare heading content", doc.Content)
+	}
+}
