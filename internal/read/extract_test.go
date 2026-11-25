@@ -1632,3 +1632,180 @@ func TestExtractForSmallCap(t *testing.T) {
 		t.Fatalf("content %q, want the top passage and the marker", doc.Content)
 	}
 }
+
+// --- task 2 review 0075 pins (accepted findings + uncovered cases) ---
+
+func TestExtractForFenceNeverSplit(t *testing.T) {
+	// A fenced code block is one atomic unit, never split at the blank
+	// line inside it (M3's splitSections tracks fences; splitParagraphs
+	// must too). The fence is deliberately oversize so greedy packing
+	// cannot paper over the split: a mid-fence cut would strand the
+	// sentinel half with an unbalanced fence.
+	first := "first-half " + strings.Repeat("aaa ", 150)
+	second := "sentinelword second-half " + strings.Repeat("bbb ", 150)
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Fences</title></head><body><article>
+<h2>Code</h2>
+<pre><code>` + first + `
+
+` + second + `</code></pre>
+<p>Prose after the block closes the section with ordinary words here.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "sentinelword", 0)
+
+	if len(doc.Sections) != 1 {
+		t.Fatalf("sections %v, want the one matching passage", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "first-half") || !strings.Contains(doc.Content, "second-half") {
+		t.Fatalf("content %q, want the whole fence in one passage", doc.Content)
+	}
+	if strings.Count(doc.Content, "```") != 2 {
+		t.Fatalf("content %q, want a balanced fence", doc.Content)
+	}
+}
+
+func TestExtractForPreamblePacks(t *testing.T) {
+	// The preamble packs at paragraph boundaries like any section:
+	// two ~380-rune paragraphs become one passage, the third its own.
+	p1 := "The sentinel-one paragraph opens with " + strings.Repeat("filler-text ", 30) + "and ends here."
+	p2 := "The second paragraph carries " + strings.Repeat("other-text ", 30) + "inside the preamble."
+	p3 := "The third paragraph holds " + strings.Repeat("third-text ", 30) + "and closes the preamble."
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Long Preambles</title></head><body><article>
+<p>` + p1 + `</p>
+<p>` + p2 + `</p>
+<p>` + p3 + `</p>
+<h2>Later</h2><p>The later section talks about something entirely different from the start.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "sentinel-one", 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "" {
+		t.Fatalf("sections %v, want the packed preamble passage", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "second paragraph carries") {
+		t.Fatalf("content %q, want the second paragraph packed with the first", doc.Content)
+	}
+	if strings.Contains(doc.Content, "third paragraph holds") {
+		t.Fatalf("content %q, the third paragraph is its own passage and did not match", doc.Content)
+	}
+}
+
+func TestExtractSectionCapChargesJoins(t *testing.T) {
+	// The cap measures the joined content (M3's assemble rule): 90+79
+	// weights fit 170, but the join is 171 — the second match drops.
+	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 170)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "service" {
+		t.Fatalf("sections %v, want the second match dropped over the join", doc.Sections)
+	}
+	if !doc.Truncated {
+		t.Fatal("the cap fired over the join; truncated must be true")
+	}
+	if !strings.Contains(doc.Content, "… 1 sections omitted (79 chars)") {
+		t.Fatalf("content %q, want the exact one-section marker", doc.Content)
+	}
+}
+
+func TestExtractSectionFirstItemExceeds(t *testing.T) {
+	// The first match alone exceeds the cap: kept whole, the rest
+	// dropped with the marker (M3's first-section-exceeds rule).
+	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 50)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "service" {
+		t.Fatalf("sections %v, want the first match kept whole", doc.Sections)
+	}
+	if !doc.Truncated {
+		t.Fatal("the cap fired; truncated must be true")
+	}
+	if !strings.Contains(doc.Content, "… 1 sections omitted (79 chars)") {
+		t.Fatalf("content %q, want the marker over the dropped match", doc.Content)
+	}
+}
+
+func TestExtractSectionRepeatedValueOnce(t *testing.T) {
+	// A repeated value names the same section: one entry, the chunk
+	// emitted once.
+	doc := sectionView(t, sectionPage, []string{"service", "service"}, 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "service" {
+		t.Fatalf("sections %v, want the one section once", doc.Sections)
+	}
+	if strings.Count(doc.Content, "handles requests") != 1 {
+		t.Fatalf("content %q, want the chunk emitted once", doc.Content)
+	}
+}
+
+func TestExtractForUppercaseQuery(t *testing.T) {
+	// Terms are lowercased: an uppercase query ranks the same.
+	doc := forView(t, forRankPage, "CONTAINERS IMAGE ENGINE", 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "containers" {
+		t.Fatalf("sections %v, want the same ranking as the lowercase query", doc.Sections)
+	}
+}
+
+func TestExtractSectionMarkupTitleMatches(t *testing.T) {
+	// A heading carrying inline markup matches by its plain text.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Marked</title></head><body><article>
+<h2><a href="http://example.org/x">Docs</a></h2>
+<p>The docs section prose fills the page with ordinary words here.</p>
+</article></body></html>`
+
+	doc := sectionView(t, page, []string{"Docs"}, 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "docs" {
+		t.Fatalf("sections %v, want the plain-text title match", doc.Sections)
+	}
+}
+
+func TestExtractForQueryWithNoTerms(t *testing.T) {
+	// A query that tokenizes to nothing matches nothing: no_match
+	// naming the query.
+	_, err := read.ExtractView("http://example.org/page", pageResult(forRankPage, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "!!!"}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoMatch {
+		t.Fatalf("code %q, want no_match", rerr.Code)
+	}
+	if !strings.Contains(rerr.Message, "!!!") {
+		t.Fatalf("message %q, want the query named", rerr.Message)
+	}
+}
+
+func TestExtractForHeadingOnlySectionRankable(t *testing.T) {
+	// A section whose chunk is only its heading is still a passage:
+	// a query naming it finds it, not no_match.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Empty Sections</title></head><body><article>
+<h2>Notes</h2>
+<h3>Sub Item</h3><p>The sub item prose fills this section instead of the bare one.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "notes", 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "notes" {
+		t.Fatalf("sections %v, want the heading-only passage", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "## Notes") {
+		t.Fatalf("content %q, want the heading-only passage content", doc.Content)
+	}
+}
+
+func TestExtractForLinkTargetsNeverScore(t *testing.T) {
+	// Ranking text is the passage's plain text: link labels score,
+	// link destinations never (M3's plainBody precedent).
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Link Scoring</title></head><body><article>
+<h2>Guide</h2>
+<p>Read the <a href="http://example.org/zebra-target">label text</a> for
+details, with enough surrounding prose to keep the paragraph healthy.</p>
+</article></body></html>`
+
+	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoMatch {
+		t.Fatalf("code %q, want no_match: a link destination is not prose", rerr.Code)
+	}
+
+	doc := forView(t, page, "label", 0)
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "guide" {
+		t.Fatalf("sections %v, want the label match", doc.Sections)
+	}
+}
