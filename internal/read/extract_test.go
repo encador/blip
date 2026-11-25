@@ -1978,3 +1978,113 @@ func TestExtractSectionHeadingOnly(t *testing.T) {
 		t.Fatalf("content %q, want the bare heading content", doc.Content)
 	}
 }
+
+// --- re-split: the complete ranking-text grammar (review 0079) ---
+
+func TestExtractForInlineCodeSpansScore(t *testing.T) {
+	// Inline code is code: a ](- shape inside backticks is not a link
+	// target, and its tokens score.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Span Syntax</title></head><body><article>
+<h2>Spans</h2>
+<p>Register with <code>handlers[i](request)</code> before use, with
+enough surrounding prose to keep the paragraph healthy here.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "request", 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "spans" {
+		t.Fatalf("sections %v, want the inline-code match", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "handlers[i](request)") {
+		t.Fatalf("content %q, want the span in the passage", doc.Content)
+	}
+}
+
+func TestExtractForLongFenceWithBlankLineAtomic(t *testing.T) {
+	// A four-backtick block carrying an inner ``` and a blank line is
+	// one unit: the fence closes only on a run at least as long as its
+	// opener, in the paragraph splitter as much as in the strip.
+	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Nested Blank</title></head><body><article>\n" +
+		"<h2>Nested Blank</h2>\n" +
+		"<pre><code>alpha start\n```\n\nbetasentinel words after the inner fence\n</code></pre>\n" +
+		"<p>Prose closes the section with ordinary words here.</p>\n" +
+		"</article></body></html>"
+
+	doc := forView(t, page, "betasentinel", 0)
+
+	if len(doc.Sections) != 1 {
+		t.Fatalf("sections %v, want the one matching passage", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "alpha start") {
+		t.Fatalf("content %q, want the whole block — the inner ``` must not close it", doc.Content)
+	}
+	if !strings.Contains(doc.Content, "betasentinel words") {
+		t.Fatalf("content %q, want the sentinel line", doc.Content)
+	}
+}
+
+func TestExtractForLinkedImageLabelsScore(t *testing.T) {
+	// A linked image: alt text and labels score; both destinations
+	// never do.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Images</title></head><body><article>
+<h2>Picture</h2>
+<p>See <a href="https://a.io/zebra"><img src="/img.png" alt="alt text"></a> for
+the details, with enough surrounding prose to keep it healthy.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "alt", 0)
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "picture" {
+		t.Fatalf("sections %v, want the alt-text match", doc.Sections)
+	}
+
+	for _, q := range []string{"zebra", "img"} {
+		_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: q}, 0)
+		rerr := fetchErr(t, err)
+		if rerr.Code != read.CodeNoMatch {
+			t.Fatalf("query %q: code %q, want no_match — a destination never scores", q, rerr.Code)
+		}
+	}
+}
+
+func TestExtractForHeadingLinkLabelScores(t *testing.T) {
+	// A heading carrying a link: the plain title scores, the
+	// destination never does.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Marked</title></head><body><article>
+<h2><a href="https://a.io/zebra">Docs</a></h2>
+<p>The docs section prose fills the page with ordinary words here.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "docs", 0)
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "docs" {
+		t.Fatalf("sections %v, want the heading-label match", doc.Sections)
+	}
+
+	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoMatch {
+		t.Fatalf("code %q, want no_match — the heading destination never scores", rerr.Code)
+	}
+}
+
+func TestExtractForMultilineLabelScores(t *testing.T) {
+	// A link label that was broken across lines in the anchor scores
+	// its words (html2md collapses the break to a space in the label);
+	// the destination never does.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Anchor Rendering</title></head><body><article>
+<h2>Wraps</h2>
+<p>Read the <a href="https://a.io/zebra">multi
+line</a> label for details, with enough surrounding prose to stay
+healthy here.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "multi", 0)
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "wraps" {
+		t.Fatalf("sections %v, want the label match", doc.Sections)
+	}
+
+	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoMatch {
+		t.Fatalf("code %q, want no_match — the destination never scores", rerr.Code)
+	}
+}
