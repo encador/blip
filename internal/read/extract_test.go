@@ -2113,3 +2113,138 @@ func TestExtractForEscapedBackticksNotSpans(t *testing.T) {
 		t.Fatalf("sections %v, want the label match", doc.Sections)
 	}
 }
+
+// --- final grammar pins (review 0082) ---
+
+func TestExtractForSpanBodyBackslashCloses(t *testing.T) {
+	// A code span body takes no escapes (CommonMark): `C:\` closes on
+	// its second tick, and stripping continues after it — the link's
+	// destination never scores.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Path Setup</title></head><body><article>
+<h2>Paths</h2>
+<p>Set <code>C:\</code> as the root directory, then read <a href="https://a.io/zebra">the docs</a> for the remaining setup steps and details.</p>
+</article></body></html>`
+
+	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoMatch {
+		t.Fatalf("code %q, want no_match: a span body ending in a backslash must still close", rerr.Code)
+	}
+
+	doc := forView(t, page, "docs", 0)
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "paths" {
+		t.Fatalf("sections %v, want the label match", doc.Sections)
+	}
+}
+
+func TestExtractForLineStartSpanIsNotAFence(t *testing.T) {
+	// A code span at the start of a line is not a fence: a real fence
+	// line carries no backticks after its opening run, and stripping
+	// must continue on the line and after it.
+	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Markup Tutorial</title></head><body><article>\n" +
+		"<h2>Markup</h2>\n" +
+		"<p><code>```</code> opens a fence in markdown, then read <a href=\"https://a.io/zebra\">the docs</a> for the full syntax of every construct.</p>\n" +
+		"</article></body></html>"
+
+	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoMatch {
+		t.Fatalf("code %q, want no_match: a line-start span must not disable stripping", rerr.Code)
+	}
+
+	doc := forView(t, page, "docs", 0)
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "markup" {
+		t.Fatalf("sections %v, want the label match", doc.Sections)
+	}
+}
+
+func TestExtractForSpanLabelWithCallShape(t *testing.T) {
+	// A link whose label is a code span containing ](: the span's
+	// content scores verbatim, the outer destination never does.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Registration Flow</title></head><body><article>
+<h2>Label Shapes</h2>
+<p>Register with <a href="https://a.io/zebra"><code>handlers[i](request)</code></a> before use, with enough prose around to stay healthy.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "request", 0)
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "label-shapes" {
+		t.Fatalf("sections %v, want the span-label match", doc.Sections)
+	}
+
+	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoMatch {
+		t.Fatalf("code %q, want no_match: the outer destination never scores", rerr.Code)
+	}
+}
+
+func TestExtractForSpanWithInnerTick(t *testing.T) {
+	// A span holding a single backtick renders behind a double-run
+	// delimiter; a following link's destination still strips.
+	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Markdown Delimiters</title></head><body><article>\n" +
+		"<h2>Tick Content</h2>\n" +
+		"<p>Type <code>a`b</code> then follow <a href=\"https://a.io/zebra\">the docs</a> for the syntax rules that apply to it here.</p>\n" +
+		"</article></body></html>"
+
+	doc := forView(t, page, "docs", 0)
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "tick-content" {
+		t.Fatalf("sections %v, want the label match", doc.Sections)
+	}
+
+	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoMatch {
+		t.Fatalf("code %q, want no_match after a tick-holding span", rerr.Code)
+	}
+}
+
+func TestExtractForFourTickSpanMidLine(t *testing.T) {
+	// A four-tick span holding a three-tick run mid-line closes only
+	// on the four-run; stripping continues after it.
+	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Fence Syntax Rules</title></head><body><article>\n" +
+		"<h2>Delimiter Runs</h2>\n" +
+		"<p>Use <code>```</code> fences, then follow <a href=\"https://a.io/zebra\">the docs</a> for every delimiter rule that the syntax carries.</p>\n" +
+		"</article></body></html>"
+
+	doc := forView(t, page, "docs", 0)
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "delimiter-runs" {
+		t.Fatalf("sections %v, want the label match", doc.Sections)
+	}
+
+	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNoMatch {
+		t.Fatalf("code %q, want no_match after a mid-line four-tick span", rerr.Code)
+	}
+}
+
+func TestExtractForBackslashBeforeSpan(t *testing.T) {
+	// An escaped backslash before a span does not escape the opening
+	// tick: the span's tokens score.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Root Directories</title></head><body><article>
+<h2>Drive Letters</h2>
+<p>Path C:\ then call <code>handlers[i](request)</code> early, with enough prose around to stay healthy here.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "request", 0)
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "drive-letters" {
+		t.Fatalf("sections %v, want the span match after an escaped backslash", doc.Sections)
+	}
+}
+
+func TestExtractForHeadingSpanScores(t *testing.T) {
+	// A heading carrying a code span: the span's content is part of
+	// the passage text and scores.
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Call Sites</title></head><body><article>
+<h2>Call <code>handlers[i](request)</code></h2>
+<p>The call sites section prose fills the page with ordinary words.</p>
+</article></body></html>`
+
+	doc := forView(t, page, "request", 0)
+	if len(doc.Sections) != 1 {
+		t.Fatalf("sections %v, want the heading-span match", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "handlers[i](request)") {
+		t.Fatalf("content %q, want the span in the passage", doc.Content)
+	}
+}
