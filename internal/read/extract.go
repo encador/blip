@@ -211,12 +211,17 @@ func httpScheme(s string) bool {
 }
 
 // keepVerbatimHref reports whether an href url.Parse refused is emitted as
-// written: an http(s) scheme (case-folded) and a clean relative href are,
-// every other scheme and any href carrying another ASCII control byte are
-// not. The scheme is read from the href with ASCII tab/LF/CR stripped, the
-// WHATWG normalization a consumer's URL parser applies; the control-byte
-// scan looks at the raw href for a smuggle or corruption marker (DECISIONS
-// 2026-11-25).
+// written. The scheme is read from the href with ASCII tab/LF/CR stripped,
+// the WHATWG normalization a consumer's URL parser applies, and a non-empty
+// scheme alone decides: http or https (case-folded) is kept, every other
+// scheme is not, whatever the rest of the href carries. An href with no
+// clean scheme behind it - a relative reference, or one with a control byte
+// before the scheme terminator - falls to the scan of the raw href: an ASCII
+// control byte other than tab/LF/CR is a smuggle or corruption marker and
+// means no emission, so only a clean relative href is kept as data. The
+// strip is for classification only, never from the emitted text, and an
+// http(s) href is kept as written whatever follows its scheme terminator
+// (DECISIONS 2026-11-25).
 func keepVerbatimHref(raw string) bool {
 	if s := rawScheme(stripURLSpace(raw)); s != "" {
 		return httpScheme(s)
