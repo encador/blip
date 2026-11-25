@@ -164,19 +164,25 @@ func readView(fs *pflag.FlagSet, outline bool, sections []string, forQuery strin
 	if len(set) > 1 {
 		return read.View{}, fmt.Sprintf("the view flags %s and %s cannot be combined", set[0], set[1])
 	}
+	// Shell padding is not part of a value (the M3 URL rule), so the
+	// refusal and the selection both use the trimmed form.
+	trimmed := make([]string, 0, len(sections))
 	for _, section := range sections {
-		if strings.TrimSpace(section) == "" {
+		section = strings.TrimSpace(section)
+		if section == "" {
 			return read.View{}, "invalid --section: want a non-empty section id or heading"
 		}
+		trimmed = append(trimmed, section)
 	}
+	forQuery = strings.TrimSpace(forQuery)
 	if fs.Changed("for") && forQuery == "" {
 		return read.View{}, "invalid --for: want a non-empty query"
 	}
 	switch {
 	case outline:
 		return read.View{Kind: read.ViewOutline}, ""
-	case len(sections) > 0:
-		return read.View{Kind: read.ViewSection, Sections: sections}, ""
+	case len(trimmed) > 0:
+		return read.View{Kind: read.ViewSection, Sections: trimmed}, ""
 	case fs.Changed("for"):
 		return read.View{Kind: read.ViewFor, ForQuery: forQuery}, ""
 	case links:
