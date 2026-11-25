@@ -169,13 +169,17 @@ func rankPassages(ps []passage, query string) []passage {
 	df := make(map[string]int, len(qterms))
 	for i, p := range ps {
 		docs[i] = map[string]int{}
-		// Ranking text is the passage's plain text: a link label scores,
-		// its destination never (M3's stripLinkTargets precedent). The
-		// emitted passage content stays markdown.
-		for _, t := range tokenize(stripLinkTargets(p.text)) {
+		// Ranking text is the passage's plain prose: a link label and
+		// ordinary text score, its destination never (M3's
+		// stripLinkTargets precedent), and a fenced code block is
+		// content left untouched. The emitted passage content stays
+		// markdown. The BM25 length term measures that same plain text,
+		// so a long URL cannot move a passage's score.
+		plain := rankingText(p.text)
+		for _, t := range tokenize(plain) {
 			docs[i][t]++
 		}
-		lens[i] = runeCount(p.text)
+		lens[i] = runeCount(plain)
 		total += lens[i]
 		for _, t := range qterms {
 			if docs[i][t] > 0 {
@@ -217,6 +221,102 @@ func rankPassages(ps []passage, query string) []passage {
 		out = append(out, h.passage)
 	}
 	return out
+}
+
+// rankingText returns the text a passage is ranked on: its plain prose.
+// Link and image labels and ordinary text stay, link and image
+// destinations are dropped; a fenced code block keeps every line as
+// written, because its text is content and call syntax like
+// dispatch(handler)(request) is not a link target. Fences are tracked by
+// length - a block opened by N backticks (or tildes) closes only on a run
+// of at least N - so an inner ``` line stays inert.
+func rankingText(s string) string {
+	lines := strings.Split(s, "\n")
+	fence := "" // the opening run: its fence character repeated
+	for i, line := range lines {
+		if fence != "" {
+			if fenceEnds(line, fence) {
+				fence = ""
+			}
+			continue
+		}
+		if run, ok := fenceStart(line); ok {
+			fence = run
+			continue
+		}
+		lines[i] = stripDestinations(line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// fenceStart returns the opening fence run of line: a line whose trimmed
+// text starts with three or more backticks or tildes. The run is the
+// character repeated its length, so the close can be matched by size.
+func fenceStart(line string) (string, bool) {
+	t := strings.TrimSpace(line)
+	for _, mark := range []byte{'`', '~'} {
+		n := 0
+		for n < len(t) && t[n] == mark {
+			n++
+		}
+		if n >= 3 {
+			return t[:n], true
+		}
+	}
+	return "", false
+}
+
+// fenceEnds reports whether line closes the fence opened by run: a line
+// whose trimmed text starts with a run of the same character at least as
+// long as the opening run.
+func fenceEnds(line, run string) bool {
+	t := strings.TrimSpace(line)
+	n := 0
+	for n < len(t) && t[n] == run[0] {
+		n++
+	}
+	return n >= len(run)
+}
+
+// stripDestinations drops the "(destination)" run of an inline link or
+// image, keeping the label text. The destination is parsed with balanced
+// parentheses and backslash escapes (slug.go's linkLabel grammar), so
+// Foo_(bar) is dropped whole; the first-')' rule would leak its tail into
+// the tokens. Unbalanced parens are not a destination and stay as text.
+func stripDestinations(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == ']' && i+1 < len(s) && s[i+1] == '(' {
+			if end := destinationEnd(s, i+2); end >= 0 {
+				i = end
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// destinationEnd returns the index of the ')' closing a link destination
+// that starts at start, or -1 when the parens never balance.
+func destinationEnd(s string, start int) int {
+	depth := 1
+	for i := start; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && escapable(s[i+1]) {
+			i++
+			continue
+		}
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // queryTerms returns the distinct query terms in first-appearance order.
