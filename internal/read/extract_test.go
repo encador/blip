@@ -2141,7 +2141,7 @@ func TestExtractForLineStartSpanIsNotAFence(t *testing.T) {
 	// A code span at the start of a line is not a fence: a real fence
 	// line carries no backticks after its opening run, and stripping
 	// must continue on the line and after it.
-	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Markup Tutorial</title></head><body><article>\n" +
+	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Syntax Notes</title></head><body><article>\n" +
 		"<h2>Markup</h2>\n" +
 		"<p><code>```</code> opens a fence in markdown, then read <a href=\"https://a.io/zebra\">the docs</a> for the full syntax of every construct.</p>\n" +
 		"</article></body></html>"
