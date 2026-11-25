@@ -262,8 +262,13 @@ view. Per view:
   duplicates. All-or-nothing per URL: one unmatched value fails the URL
   with `no_section` naming every missing value. The cap drops whole
   matched sections from the end.
-- `--for`: top 3 passages in rank order, ties broken by document order;
-  `sections` carries one entry per passage — the parent section's
+- `--for`: **positive only** — up to 3 passages that each carry at
+  least one query term, in rank order, ties broken by document order;
+  zero-score chunks are never filler (DECISIONS 2026-11-25: the model
+  has no score field, so filler would look ranked). BM25 with k1=1.2,
+  b=0.75, idf=ln(1+(N-df+0.5)/(df+0.5)), the length unit the rune
+  count of the chunk text. `sections` carries one entry per passage —
+  the parent section's
   `id`/`level`/`title` and the passage's own `chars` (duplicate parent ids
   allowed) — and `content` is the passages in rank order, each under its
   parent heading line. Every score zero — no chunk carries any query term

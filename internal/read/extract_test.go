@@ -1464,11 +1464,20 @@ const forRankPage = `<!doctype html>
 </body>
 </html>`
 
+// forTiesPage: two chunks with the same rune length and one alpha term
+// each — an exact BM25 tie — plus a zero-score third.
+const forTiesPage = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Ties</title></head><body><article>
+<h2>First</h2><p>Alpha appears here once in the prose of the first section.</p>
+<h2>Second</h2><p>Alpha appears again here once more in the second section.</p>
+<h2>Third</h2><p>No relevant term lives in this section at all today.</p>
+</article></body></html>`
+
 func TestExtractForRanking(t *testing.T) {
 	doc := forView(t, forRankPage, "containers image engine", 0)
 
-	if len(doc.Sections) != 3 {
-		t.Fatalf("sections %v, want the top 3 passages", doc.Sections)
+	if len(doc.Sections) != 1 {
+		t.Fatalf("sections %v, want only the matching passage", doc.Sections)
 	}
 	s0 := doc.Sections[0]
 	if s0.ID != "containers" || s0.Level != 2 || s0.Title != "Containers" || s0.Chars == 0 {
@@ -1503,17 +1512,10 @@ func TestExtractForDeterminism(t *testing.T) {
 }
 
 func TestExtractForTiesByDocumentOrder(t *testing.T) {
-	page := `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Ties</title></head><body><article>
-<h2>First</h2><p>Alpha appears here once in the prose of the first section.</p>
-<h2>Second</h2><p>Alpha appears again here once more in the second section.</p>
-<h2>Third</h2><p>No relevant term lives in this section at all today.</p>
-</article></body></html>`
+	doc := forView(t, forTiesPage, "alpha", 0)
 
-	doc := forView(t, page, "alpha", 0)
-
-	if len(doc.Sections) != 3 {
-		t.Fatalf("sections %v, want the top 3 passages", doc.Sections)
+	if len(doc.Sections) != 2 {
+		t.Fatalf("sections %v, want both matching passages", doc.Sections)
 	}
 	if doc.Sections[0].ID != "first" || doc.Sections[1].ID != "second" {
 		t.Fatalf("sections %v, want the tied pair in document order", doc.Sections)
@@ -1616,15 +1618,17 @@ func TestExtractForNoMatch(t *testing.T) {
 
 func TestExtractForSmallCap(t *testing.T) {
 	// The cap drops whole passages from the rank tail with the marker.
-	doc := forView(t, forRankPage, "containers image engine", 200)
+	// Two tied 68-rune passages against a 120-char cap: one kept, one
+	// dropped.
+	doc := forView(t, forTiesPage, "alpha", 120)
 
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "containers" {
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "first" {
 		t.Fatalf("sections %v, want only the top passage under the cap", doc.Sections)
 	}
 	if !doc.Truncated {
 		t.Fatal("the cap fired; truncated must be true")
 	}
-	if !strings.HasPrefix(doc.Content, "## Containers\n") || !strings.Contains(doc.Content, "passages omitted (") {
+	if !strings.HasPrefix(doc.Content, "## First") || !strings.Contains(doc.Content, "1 passages omitted (") {
 		t.Fatalf("content %q, want the top passage and the marker", doc.Content)
 	}
 }

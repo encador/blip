@@ -50,13 +50,20 @@ caller):
   over 900 is one whole chunk, never split.
 - Ranking: BM25 over the chunks. Terms are lowercase runs of letters,
   digits and marks, from both query and chunk text; constants k1=1.2,
-  b=0.75, idf=ln(1+(N-df+0.5)/(df+0.5)). Rank by score descending,
-  ties by document order. Top 3 passages.
+  b=0.75, idf=ln(1+(N-df+0.5)/(df+0.5)); the length unit is the
+  **rune count of the chunk text** (heading included — blip counts
+  chars as runes everywhere, and rune lengths are what make exact ties
+  possible; probe 0074 measured term-count lengths breaking the
+  frozen tie). Rank by score descending, ties by document order.
+- **Positive only**: a passage is returned only when its chunk
+  carries at least one query term; up to 3 by rank. Zero-score chunks
+  are never filler — the model has no score field, so a filler passage
+  would look ranked (probe 0074 proved no fill policy satisfies the
+  frozen cases).
 - **Every score zero** (no chunk carries any query term — including a
   query with no terms) is `*read.Error{Code: CodeNoMatch}` with a
   message naming the query (`no passage matched "…"` idiom; caller
-  input, safe to quote). Zero-score chunks never fill the top 3
-  unless fewer than 3 chunks scored above zero.
+  input, safe to quote).
 - Output: `sections` carries one entry per passage in rank order —
   the parent section's `ID`/`Level`/`Title` and the passage's own
   `Chars`; a preamble passage carries the empty parent (`ID` `""`,
