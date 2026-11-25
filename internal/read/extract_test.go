@@ -708,3 +708,231 @@ func TestExtractBareMarkSlugFallsBack(t *testing.T) {
 		t.Fatalf("id %q, want the section fallback", doc.Outline[0].ID)
 	}
 }
+
+// --- M4: the read views (DESIGN §7 view-payload block, job 0063) ---
+
+func outlineView(t *testing.T, body string, maxChars int) *read.Document {
+	t.Helper()
+	doc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/html; charset=utf-8"), read.View{Kind: read.ViewOutline}, maxChars)
+	if err != nil {
+		t.Fatalf("the outline view must succeed on a plain page: %v", err)
+	}
+	return doc
+}
+
+func linksView(t *testing.T, body string, maxChars int) *read.Document {
+	t.Helper()
+	doc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/html; charset=utf-8"), read.View{Kind: read.ViewLinks}, maxChars)
+	if err != nil {
+		t.Fatalf("the links view must succeed on a plain page: %v", err)
+	}
+	return doc
+}
+
+func TestExtractOutlineView(t *testing.T) {
+	doc := outlineView(t, simplePage, 0)
+
+	if doc.Content != "" {
+		t.Fatalf("content %q, want empty for the outline view", doc.Content)
+	}
+	if len(doc.Outline) != 2 {
+		t.Fatalf("outline has %d entries, want 2", len(doc.Outline))
+	}
+	s0 := doc.Outline[0]
+	if s0.ID != "service" || s0.Level != 2 || s0.Title != "Service" || s0.Chars == 0 {
+		t.Fatalf("outline[0] is %+v, want id service, level 2, title Service, chars > 0", s0)
+	}
+	if doc.Sections == nil || len(doc.Sections) != 0 {
+		t.Fatalf("sections must be empty for the outline view, got %v", doc.Sections)
+	}
+	if doc.Links == nil || len(doc.Links) != 0 {
+		t.Fatalf("links must be empty for the outline view, got %v", doc.Links)
+	}
+	if doc.Truncated {
+		t.Fatal("a small page must not be truncated")
+	}
+	if doc.Chars != 0 {
+		t.Fatalf("chars %d, want the rune count of the empty content", doc.Chars)
+	}
+	if doc.Title != "Sample Page" {
+		t.Fatalf("title %q, want the page title: views keep the metadata", doc.Title)
+	}
+}
+
+func TestExtractOutlineViewSmallCap(t *testing.T) {
+	// bigPage(8, 300): eight sections of ~307 chars each. A 650-char cap
+	// keeps two whole entries (614) and drops the trailing six.
+	doc := outlineView(t, bigPage(8, 300), 650)
+
+	if len(doc.Outline) != 2 {
+		t.Fatalf("outline has %d entries, want 2 under the cap", len(doc.Outline))
+	}
+	if !doc.Truncated {
+		t.Fatal("the cap fired; truncated must be true")
+	}
+	if !strings.HasPrefix(doc.Content, "… 6 sections omitted (") || !strings.HasSuffix(doc.Content, " chars)\n") {
+		t.Fatalf("content %q, want the whole-item marker", doc.Content)
+	}
+	if doc.Outline[0].Chars == 0 || doc.Outline[1].Chars == 0 {
+		t.Fatal("kept entries must carry their chars")
+	}
+}
+
+const linksPage = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Guide</title></head>
+<body>
+<article>
+<h1>Guide</h1>
+<p>See the <a href="/docs/intro">introduction</a> first, then the
+<a href="http://other.example.org/manual">manual</a> for every detail
+about how the service is configured and maintained over time.</p>
+</article>
+</body>
+</html>`
+
+func TestExtractLinksView(t *testing.T) {
+	doc := linksView(t, linksPage, 0)
+
+	want := []read.Link{
+		{Text: "introduction", URL: "http://example.org/docs/intro"},
+		{Text: "manual", URL: "http://other.example.org/manual"},
+	}
+	if len(doc.Links) != len(want) {
+		t.Fatalf("links %v, want exactly %d", doc.Links, len(want))
+	}
+	for i, w := range want {
+		if doc.Links[i] != w {
+			t.Fatalf("links[%d] is %+v, want %+v", i, doc.Links[i], w)
+		}
+	}
+	if doc.Content != "" {
+		t.Fatalf("content %q, want empty for the links view", doc.Content)
+	}
+	if len(doc.Outline) != 1 || doc.Outline[0].ID != "guide" {
+		t.Fatalf("outline %v, want the populated outline", doc.Outline)
+	}
+	if doc.Truncated {
+		t.Fatal("a small page must not be truncated")
+	}
+}
+
+const linksFilterPage = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Filter</title></head>
+<body>
+<article>
+<h1>Filter</h1>
+<p>Keep <a href="/one">one</a> and skip a <a href="#anchor">fragment</a>,
+a <a href="mailto:x@example.org">mail</a> address, and an
+<a href="/empty-text">   </a> anchor with no text at all, then close
+the paragraph with enough plain words to keep the body healthy.</p>
+</article>
+</body>
+</html>`
+
+func TestExtractLinksFiltering(t *testing.T) {
+	doc := linksView(t, linksFilterPage, 0)
+
+	want := []read.Link{{Text: "one", URL: "http://example.org/one"}}
+	if len(doc.Links) != 1 || doc.Links[0] != want[0] {
+		t.Fatalf("links %v, want exactly the http link with text", doc.Links)
+	}
+}
+
+const linksNavPage = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Main</title></head>
+<body>
+<nav><a href="/home">Home</a> <a href="/about">About</a></nav>
+<article>
+<h1>Main</h1>
+<p>The inner <a href="/inner">inner link</a> belongs to the main
+content, with surrounding prose long enough that the extraction keeps
+the whole paragraph as it stands here.</p>
+</article>
+<footer><a href="/tos">Terms</a></footer>
+</body>
+</html>`
+
+func TestExtractLinksMainContentOnly(t *testing.T) {
+	doc := linksView(t, linksNavPage, 0)
+
+	want := []read.Link{{Text: "inner link", URL: "http://example.org/inner"}}
+	if len(doc.Links) != 1 || doc.Links[0] != want[0] {
+		t.Fatalf("links %v, want exactly the main-content link", doc.Links)
+	}
+}
+
+// linksCapPage: five links, each 20 chars of text over a 22-char URL —
+// 42 chars per entry.
+const linksCapPage = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Cap</title></head>
+<body>
+<article>
+<h1>Cap</h1>
+<p>Lead in with <a href="/l1">bbbbbbbbbbbbbbbbbbbb</a> plus
+<a href="/l2">cccccccccccccccccccc</a> and <a href="/l3">dddddddddddddddddddd</a>
+and <a href="/l4">eeeeeeeeeeeeeeeeeeee</a> and <a href="/l5">ffffffffffffffffffff</a>
+then close with plain words so the paragraph carries real prose too.</p>
+</article>
+</body>
+</html>`
+
+func TestExtractLinksViewSmallCap(t *testing.T) {
+	// 42 chars per link: a 90-char cap keeps two (84) and drops three.
+	doc := linksView(t, linksCapPage, 90)
+
+	if len(doc.Links) != 2 {
+		t.Fatalf("links has %d entries, want 2 under the cap", len(doc.Links))
+	}
+	if !doc.Truncated {
+		t.Fatal("the cap fired; truncated must be true")
+	}
+	if !strings.HasPrefix(doc.Content, "… 3 links omitted (") || !strings.HasSuffix(doc.Content, " chars)\n") {
+		t.Fatalf("content %q, want the whole-item marker", doc.Content)
+	}
+	if doc.Links[0].URL != "http://example.org/l1" || doc.Links[1].URL != "http://example.org/l2" {
+		t.Fatalf("links %v, want the leading entries kept", doc.Links)
+	}
+}
+
+func TestExtractViewTaxonomyFiresFirst(t *testing.T) {
+	// The failure taxonomy runs before any view: a needs_js page
+	// answers needs_js even under --outline.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>App</title>
+<script src="/app.js"></script></head>
+<body><div id="root">Loading</div></body></html>`
+
+	_, err := read.ExtractView("http://example.org/app", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewOutline}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNeedsJS {
+		t.Fatalf("code %q, want needs_js: the taxonomy fires before the view", rerr.Code)
+	}
+}
+
+func TestExtractViewDefaultMatchesExtract(t *testing.T) {
+	// The default view is Extract byte for byte: no view flag, no
+	// behaviour change.
+	fr := pageResult(simplePage, "text/html; charset=utf-8")
+	viaView, err := read.ExtractView("http://example.org/page", fr, read.View{Kind: read.ViewDefault}, 0)
+	if err != nil {
+		t.Fatalf("the default view must extract: %v", err)
+	}
+	plain, err := read.Extract("http://example.org/page", pageResult(simplePage, "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("extract must succeed: %v", err)
+	}
+	vb, merr := json.Marshal(viaView)
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	pb, merr := json.Marshal(plain)
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	if string(vb) != string(pb) {
+		t.Fatalf("the default view drifted from Extract:\n%s\n%s", vb, pb)
+	}
+}
