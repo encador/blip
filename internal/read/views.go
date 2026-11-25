@@ -111,8 +111,9 @@ func linksPayload(ex *extraction, rawURL string, fr *FetchResult, maxChars int) 
 // sectionPayload is the --section view: every argument matched against
 // the outline (id first, then the first exact title), all-or-nothing,
 // and the matched sections in document order with their markdown chunks
-// joined in the same order. The cap bounds the cumulative section chars
-// and drops whole matched sections from the end.
+// joined in the same order. The cap bounds the joined content (M3's
+// assemble rule, so the joins are charged too) and drops whole matched
+// sections from the end.
 func sectionPayload(ex *extraction, args []string, rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 	matched := make([]bool, len(ex.sections))
 	var missing []string
@@ -143,7 +144,7 @@ func sectionPayload(ex *extraction, args []string, rawURL string, fr *FetchResul
 		parts = append(parts, ex.sections[i].chunk)
 		weights = append(weights, ex.outline[i].Chars)
 	}
-	kept, dropped, truncated := capItems(weights, maxChars)
+	kept, dropped, truncated := capJoined(parts, weights, maxChars)
 
 	doc := ex.document(rawURL, fr)
 	sections := make([]Section, kept)
@@ -182,8 +183,9 @@ func matchSection(ex *extraction, arg string) int {
 // forPayload is the --for view: BM25-ranked passages (positive only, up
 // to three), each reported under its parent section entry, the passages
 // joined in rank order with their heading lines. All scores zero is
-// no_match, never a document-order fallback. The cap bounds the passage
-// chars and drops whole passages from the rank tail.
+// no_match, never a document-order fallback. The cap bounds the joined
+// passage content (M3's assemble rule) and drops whole passages from the
+// rank tail.
 func forPayload(ex *extraction, rawURL string, fr *FetchResult, query string, maxChars int) (*Document, error) {
 	ranked := rankPassages(passageChunks(ex), query)
 	if len(ranked) == 0 {
@@ -196,7 +198,7 @@ func forPayload(ex *extraction, rawURL string, fr *FetchResult, query string, ma
 		weights[i] = runeCount(p.text)
 		parts[i] = p.text
 	}
-	kept, dropped, truncated := capItems(weights, maxChars)
+	kept, dropped, truncated := capJoined(parts, weights, maxChars)
 
 	doc := ex.document(rawURL, fr)
 	sections := make([]Section, kept)
@@ -215,8 +217,8 @@ func forPayload(ex *extraction, rawURL string, fr *FetchResult, query string, ma
 	return doc, nil
 }
 
-// items as fit by their weights, the whole trailing rest dropped and
-// counted. When not even the first item fits it is kept whole and the
+// capItems fits items by their weights, the whole trailing rest dropped
+// and counted. When not even the first item fits it is kept whole and the
 // rest dropped; the marker is never charged against the cap.
 func capItems(weights []int, maxChars int) (kept, droppedChars int, truncated bool) {
 	total := 0
@@ -237,6 +239,35 @@ func capItems(weights []int, maxChars int) (kept, droppedChars int, truncated bo
 		kept = 1
 	}
 	if kept >= len(weights) {
+		// Nothing was droppable, so no marker.
+		return kept, 0, true
+	}
+	for _, w := range weights[kept:] {
+		droppedChars += w
+	}
+	return kept, droppedChars, true
+}
+
+// capJoined fits whole joined parts under the char cap: the kept prefix
+// is the longest whose blank-line-joined content (M3's assemble rule)
+// fits maxChars, so the joins are charged like the parts themselves.
+// When not even the first part fits it is kept whole and the rest
+// dropped; the marker is never charged against the cap. droppedChars
+// counts the weights of the dropped parts.
+func capJoined(parts []string, weights []int, maxChars int) (kept, droppedChars int, truncated bool) {
+	joined := func(n int) int { return runeCount(joinParts("", parts[:n], "")) }
+	if joined(len(parts)) <= maxChars {
+		return len(parts), 0, false
+	}
+
+	for kept < len(parts) && joined(kept+1) <= maxChars {
+		kept++
+	}
+	if kept == 0 && len(parts) > 0 {
+		// Not even the first part fits: keep it whole rather than cut it.
+		kept = 1
+	}
+	if kept >= len(parts) {
 		// Nothing was droppable, so no marker.
 		return kept, 0, true
 	}

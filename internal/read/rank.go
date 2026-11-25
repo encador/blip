@@ -33,12 +33,15 @@ type passage struct {
 }
 
 // passageChunks splits the extraction artifact into rankable passages in
-// document order: the preamble first as one heading-less chunk, then each
-// section's chunk split at paragraph boundaries after its heading line.
+// document order: the preamble first as heading-less chunks packed at its
+// paragraph boundaries, then each section's chunk split at paragraph
+// boundaries after its heading line.
 func passageChunks(ex *extraction) []passage {
 	var out []passage
 	if strings.TrimSpace(ex.preamble) != "" {
-		out = append(out, passage{text: ex.preamble})
+		for _, text := range packParagraphs("", ex.preamble) {
+			out = append(out, passage{text: text})
+		}
 	}
 	for i, s := range ex.sections {
 		for _, text := range sectionPassages(s.chunk) {
@@ -52,36 +55,54 @@ func passageChunks(ex *extraction) []passage {
 // line is carried by every passage it starts, and paragraphs are packed
 // greedily while the heading plus the packed paragraphs stays within
 // passageRunes. A single paragraph over the cap is one whole passage,
-// never split; the first paragraph always joins the heading line.
+// never split; the first paragraph always joins the heading line. A
+// chunk with no body at all - a heading-only section - is one passage
+// carrying its heading line, so a query naming it still finds it.
 func sectionPassages(chunk string) []string {
 	heading, body := firstLine(chunk)
-	if heading == "" {
-		// No heading line to carry: the whole block is one passage.
-		if text := strings.TrimSpace(body); text != "" {
-			return []string{text}
+	return packParagraphs(heading, body)
+}
+
+// packParagraphs packs paragraphs at blank lines greedily under
+// passageRunes, each passage starting with heading (empty for a
+// heading-less preamble). The first paragraph always joins the heading
+// line even when that alone exceeds the cap; a single paragraph over the
+// cap is one whole passage. Fences are atomic: splitParagraphs never cuts
+// one, so an oversize fenced block stays whole here too. With no
+// paragraphs at all, a heading alone is still a passage.
+func packParagraphs(heading, body string) []string {
+	start := func(p string) string {
+		if heading == "" {
+			return p
 		}
-		return nil
+		return heading + "\n\n" + p
 	}
 
 	var out []string
-	cur := heading
+	cur := ""
+	first := true
 	for _, p := range splitParagraphs(body) {
 		switch {
-		case cur == heading:
+		case first:
 			// The first paragraph always joins the heading line, even
 			// when that alone exceeds the cap.
-			cur = heading + "\n\n" + p
+			first = false
+			cur = start(p)
 		case runeCount(cur+"\n\n"+p) <= passageRunes:
 			cur += "\n\n" + p
 		default:
 			out = append(out, cur)
-			cur = heading + "\n\n" + p
+			cur = start(p)
 		}
 	}
-	if cur != heading {
-		out = append(out, cur)
+	if first {
+		// No paragraphs: a heading-only block is its own passage.
+		if heading != "" {
+			out = append(out, heading)
+		}
+		return out
 	}
-	return out
+	return append(out, cur)
 }
 
 // firstLine splits s at its first newline, trimming the heading line and
@@ -95,10 +116,14 @@ func firstLine(s string) (string, string) {
 }
 
 // splitParagraphs splits markdown body text at blank lines (whitespace-
-// only line runs), returning the trimmed blocks in order.
+// only line runs), returning the trimmed blocks in order. A fenced code
+// block is one atomic unit: fences are tracked the way splitSections
+// tracks them, so a blank line inside a fence is content, never a
+// paragraph boundary.
 func splitParagraphs(body string) []string {
 	var out []string
 	var cur []string
+	inFence := false
 	flush := func() {
 		if len(cur) == 0 {
 			return
@@ -109,7 +134,13 @@ func splitParagraphs(body string) []string {
 		cur = cur[:0]
 	}
 	for _, line := range strings.Split(body, "\n") {
-		if strings.TrimSpace(line) == "" {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			inFence = !inFence
+			cur = append(cur, line)
+			continue
+		}
+		if trimmed == "" && !inFence {
 			flush()
 			continue
 		}
@@ -138,7 +169,10 @@ func rankPassages(ps []passage, query string) []passage {
 	df := make(map[string]int, len(qterms))
 	for i, p := range ps {
 		docs[i] = map[string]int{}
-		for _, t := range tokenize(p.text) {
+		// Ranking text is the passage's plain text: a link label scores,
+		// its destination never (M3's stripLinkTargets precedent). The
+		// emitted passage content stays markdown.
+		for _, t := range tokenize(stripLinkTargets(p.text)) {
 			docs[i][t]++
 		}
 		lens[i] = runeCount(p.text)
