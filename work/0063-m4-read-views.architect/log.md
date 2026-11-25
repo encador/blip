@@ -4,8 +4,8 @@ status: working
 ## State
 Base: 3e44df24f9368016dfdf29cc9453355b1bace46f
 Milestones: M1 done, M2 done, M3 done; M4 in flight (this job); M5-M6 remaining
-Done: phase 0 contract edits; task 1 (0064 via probe 0065; fixes 0067, 0069, 0071; reviews 0066, 0068, 0070, 0072)
-Remaining: task 2 (section + for ranking); task 3 (CLI dispatch); closing run + live smoke
+Done: phase 0 contract edits; task 1 (0064 via probe 0065; fixes 0067, 0069, 0071; reviews 0066, 0068, 0070, 0072); task 2 (0073 via probe 0074 with the positive-only correction; fixes 0076, 0078, re-split 0080 + 0081, close-out 0083; reviews 0075, 0077, 0079, 0082, 0084)
+Remaining: task 3 (CLI dispatch); closing run + live smoke
 Tree: clean
 Blocked: -
 ## Work
@@ -40,7 +40,34 @@ Blocked: -
 - commit: daf4648 comment fix (worker 0071 + log); 275bab1 review job 0072
 - dispatch: 0072 review-t0071 from 275bab1 - the tree was clean; findings: none; four rule-composition uncovered cases in scope - frozen all green against 0071
 - commit: fe0f9a1 pins + 0072 log - task 1 triage clean, task 1 ACCEPTED (23 view pins green: 8 frozen + 5 review + 1 malformed + 5 classification + 4 composition)
+- commit: fe0f9a1 review 0072 pins + 0072 log - task 1 triage clean, task 1 ACCEPTED (23 view pins green: 8 frozen + 5 review + 1 malformed + 5 classification + 4 composition)
+- commit: 329d389 task 1 accepted (log)
+- changed: internal/read/model.go (CodeNoSection, CodeNoMatch) + internal/read/extract_test.go (17 cases) - task 2 test freeze; all 17 fail on not_implemented, everything else green
+- commit: de01726 task 2 tests frozen; 44bcf38 worker job 0073 + probe job 0074
+- dispatch: 0074 verify-views2-probe from 44bcf38 - read-only; two blocking contradictions measured: (1) no zero-score fill policy satisfies the frozen cases - and any fill is the mislead no_match exists to prevent (no score field in the model), (2) term-count BM25 lengths break the frozen exact tie, rune lengths tie exactly (0.464248483 both)
+- changed: pins corrected in place before the writer ran - ForRanking 1 passage, ForTies 2, ForSmallCap reworked onto the ties fixture; job 0073 rules rewritten (positive-only, rune-count length); DESIGN §7 + DECISIONS carry the two decisions; commit 3240a54
+- dispatch: 0073 section-for from 3240a54 - checks clean on return (views.go, rank.go new, log; rev-count 0); 17/17 verified on my own run
+- commit: 5eef62f task 2 (worker 0073 + log); diff at /tmp/0073/diff.patch (399 lines)
+- dispatch: 0075 review-t0073 from b339ce5 - five findings (fences split mid-block, preamble unchunked, cap weighs parts not joins, heading-only sections unrankable, link destinations scoring) + five uncovered; all accepted; the weak fence pin caught on my own run (greedy packing papered over the split) and strengthened before the freeze - 5 red / 5 green frozen (f366b6b)
+- dispatch: 0076 fix-review-0075 from dd17345 - checks clean; acceptance green; commit 2c1759d; diff at /tmp/0076/diff.patch (227 lines)
+- dispatch: 0077 review-t0076 from aec34d1 - three follow-ons of the targets-never-score fix (BM25 length over markdown, the first-) destination rule leaking tails, the strip inside fences) + five uncovered; all accepted; the tilde case discarded unconstructible (measured: html2md answers embedded fences with longer backtick runs, never tildes); pins frozen 398edd8
+- dispatch: 0078 fix-review-0077 from ea983e3 - BLOCKED, correctly, on my fixtures: both new pins carried title-duplicate headings (readability's rule, M3 D15) and my code-text fixture used the wrong call shape (no ](- pair); the worker implemented rankingText (fence-aware, balanced, plain-length) anyway and measured everything
+- changed: new test commit 26c27ea (fixtures corrected per the block) - the third self-inflicted title collision of the run; the worker's rank.go kept (c75e0f4 with its block log)
+- dispatch: 0079 review-t0078 over the combined range - two findings (inline code spans stripped; splitParagraphs length-naive) + four uncovered; one case discarded unconstructible (raw parens in destinations - html2md percent-encodes every paren)
+- ran: my own constructibility probes (/tmp/0063/fixtures) before freezing - the multiline-label pin exposed a fourth title collision (readability's rule is title-similarity at 0.75, containment not exact match) and html2md collapses label breaks
+- re-split: the ranking-text tail (three review rounds on one property, the M3 D11/D12 pattern) - 5 pins frozen (inline spans red; fence-with-blank, linked images, heading labels, collapsed labels green), ee1cc8e
+- dispatch: 0080 ranking-grammar from b69082d - checks clean; the span exemption in, gate green on my own run; commit 8dcbe3b; the worker also reported (not changed) the escaped-backtick pairing corner
+- changed: TestExtractForEscapedBackticksNotSpans frozen red (4b70588) - the worker-reported corner, pinned before the follow-on
+- dispatch: 0081 escaped-backticks from 2d64757 - checks clean; acceptance green; commit a9a3de3; one combined review for both re-split commits
+- dispatch: 0082 review-t0080 over the combined span diff - two findings (escape-skip inside span bodies, fenceStart's prefix rule) + five uncovered; my own run showed the escape-skip finding traced wrong (the pin passes) and four of my five new fixtures had IDENTICAL title/h2 pairs - the fifth through eighth collisions of the run, all mine
+- ran: the line-start-span pin confirmed red (the one real finding); six of seven final grammar pins green after fixing my four fixture titles
+- dispatch: 0083 line-start-span from fd3ed3b - BLOCKED, correctly, on my fixture again: title Markup Tutorial is 0.75-similar to h2 Markup (parser.go:2419); the worker implemented the fenceStart fix anyway and measured the corrected title
+- changed: new test commit 0bc1e9b (title Syntax Notes per the worker's measurement); kept work committed c3f1307 - the ninth and tenth title collisions of the run, all mine
+- dispatch: 0084 review-t0083 over the close-out - findings: the paragraph splitter's pre-existing prefix-toggle shape (cosmetic at the cap, contrived), the tilde rule (unreachable), five uncovered
+- triage 0084: findings 1-2 recorded as the grammar boundary (M3 D12 precedent - stripping and ranking stay correct; the corner needs an oversize four-tick block with an inner fence and a blank line at the cap); finding 3 discarded unreachable (measured twice); four constructible uncovered shapes frozen green (stripping across paragraphs after a span line, language fences, escaped tick lines, encoded-paren destinations - the form html2md actually emits) - two more of my title collisions caught before the freeze; DECISIONS carries the closure
+- commit: f11497d grammar boundary pins + boundary recorded - task 2 triage clean, task 2 ACCEPTED (44 pins green across the two views: 17 frozen + 10 review + 5 grammar + 12 final)
 ## Decisions
+
 - T1-D1: pin corrections before dispatch were mine and free (fixture title-duplicates, comment arithmetic 306/41); the probe (0065) proved every other case satisfiable before the writer ran, so no worker cycle was spent on an unsatisfiable pin this task - the M3 lesson applied
 - T1-D2: review 0066-1 (parse-failure link drop) changed the contract, not just the code: an unparseable href is data, not a drop - DESIGN §7 links bullet + DECISIONS entry; the alternative (widen the skip list to "unparseable") would have lost the `/deal%2` class of real marketing URLs. Review 0068-1 then showed the verbatim rule needs its own guard: classification strips tab/LF/CR (WHATWG) and skips non-http schemes and control bytes before the terminator - the skip list stays closed by reading the scheme the way a consumer's URL parser does
 - T1-D3: findings that were comments overclaiming (0066-2, 0068-2, 0070-1) were fixed as comment-only jobs with their own reviews - cheap, but each carried a pin so the claimed behaviour is now frozen in all three cases
