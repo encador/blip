@@ -236,9 +236,11 @@ func Probe(ctx context.Context, base, name string) (res ProbeResult) {
 // parameter. A 403 is KindFormatRefused; any other non-2xx (3xx included,
 // never followed) is KindHTTPError; a transport error, a bad base URL or a
 // 2xx body unusable as a search response is KindUnreachable. Usability
-// reuses search.Do's raw results-key probe, so a body without the upstream
-// results spelling, or a null one, is a failure. The preflight never checks
-// unresponsive_engines and never caps or decodes the result list.
+// reuses search.Do's two results steps: the raw results-key probe, so a body
+// without the upstream results spelling, or a null one, is a failure, and
+// then the unmarshal of that raw value into a result list, so a wrongly
+// shaped value ({"results":5}) is a failure too. The preflight never checks
+// unresponsive_engines, never caps and never inspects the decoded entries.
 func Preflight(ctx context.Context, base string) error {
 	values := url.Values{}
 	values.Set("q", "blip-doctor")
@@ -266,7 +268,14 @@ func Preflight(ctx context.Context, base string) error {
 	if err != nil {
 		return &Error{Kind: KindUnreachable}
 	}
-	if _, ok := resultsValue(body); !ok {
+	resultsRaw, ok := resultsValue(body)
+	if !ok {
+		return &Error{Kind: KindUnreachable}
+	}
+	// The M2 step the probe stops short of: a non-list results value cannot
+	// unmarshal into a list, so the shape is checked here, not later.
+	var results []json.RawMessage
+	if err := json.Unmarshal(resultsRaw, &results); err != nil {
 		return &Error{Kind: KindUnreachable}
 	}
 	return nil
