@@ -969,6 +969,33 @@ func TestConfigUsabilityErrors(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"engines": null}`)
 		}},
+		// Review 0098's uncovered cases, pinned by job 0099: the literal
+		// lowercase key, the null that present scalars must not rescue,
+		// whitespace around null, and the whole body being null.
+		{`config 200 {"Engines": [{"name":"brave","enabled":true}]}`, func(w http.ResponseWriter, r *http.Request) {
+			// encoding/json matches struct fields case-insensitively, so the
+			// case-variant spelling decodes cleanly; usability requires the
+			// upstream key, which only the raw-object probe enforces.
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"Engines":[{"name":"brave","enabled":true}]}`)
+		}},
+		{`config 200 scalars present, {"engines": null}`, func(w http.ResponseWriter, r *http.Request) {
+			// Present scalars must not rescue a null engines key.
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"version":"2024.11.1+5f1c2d9","limiter":{"enabled":true},"public_instance":true,"engines":null}`)
+		}},
+		{`config 200 {"engines": whitespace-padded null}`, func(w http.ResponseWriter, r *http.Request) {
+			// usableEngines trims before comparing with null, mirroring
+			// TestWhitespaceAroundNullResultsIsUnreachable for Do's results.
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, "{\"engines\":\n null }")
+		}},
+		{`config 200 top-level null`, func(w http.ResponseWriter, r *http.Request) {
+			// Unmarshalling null into the raw-object map leaves it nil with no
+			// error, so the engines key is absent: not a zero-value success.
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `null`)
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s := testutil.Start(t)
