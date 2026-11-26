@@ -275,6 +275,36 @@ definition); Windows; podman socket-activation behaviour beyond the
 dialable check; installing any runtime on this machine; nothing
 beyond the role file.
 
+**Task 5 — the closing smoke's idempotence defect: short listed ids
+vs the recorded full id** (writer files:
+`internal/instance/instance.go` (the labelled-id comparison),
+`internal/runtime/fake.go` (a short-id mode so the wire is modelled);
+drafter files: `internal/instance/instance_test.go`):
+
+The 2026-11-26 closing smoke measured it live: the second `up` on a
+healthy recorded container exited 5 `state_mismatch` — nerdctl's
+`ps -a --filter label=… -q` lists **short ids** (12 hex chars) while
+the state record carries the full 64-char id, and the comparison in
+`decide`'s labelled loop is exact. Docker's Engine API lists full ids
+and the Fake modelled docker, so no unit pin could see the wire
+difference. Two ids are the same container when either is a prefix of
+the other (docker CLI short-id semantics); the comparison must be
+prefix-equal, and a genuinely different container — short or long —
+still mismatches.
+
+Cases (`internal/instance/instance_test.go`, the Fake in short-id
+mode): healthy recorded container, list answers the 12-char prefix
+of the recorded id → exit 0, URL on stdout, zero mutation calls; the
+list answers a short id that is not a prefix of the recorded one →
+5 `state_mismatch` stands; the recorded id is itself the short form
+and the list answers the full one → still the same container → 0;
+every existing pin stays green with the Fake's default full-id mode
+(no existing case's fixture changes).
+
+Acceptance: the project gate, plus my re-run of the closing smoke
+against the live fixture the failed run left behind (state + healthy
+labelled container): `up` must exit 0 without recreating.
+
 ## Read
 
 - DESIGN §9–§10 (as edited in phase 0), §3–§5 (output, flags, exits),

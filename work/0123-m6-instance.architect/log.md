@@ -3,9 +3,10 @@ status: working
 ---
 ## State
 Base: d0ea92943a5472b18ef8a6e39ee0b18d75e42a37
-Done: phase 0 (3052158); task 1 runtime (973f97a); task 2 nerdctl (fcb02f9); task 3 instance up delivered and squashed (9e9db9c); task-3 adjudications folded (9451d3b)
-Remaining: task 4 down + CLI wiring; closing run + live smoke
-Tree: clean on dev at 9451d3b
+Done: phase 0 (3052158); task 1 runtime (973f97a); task 2 nerdctl (fcb02f9); task 3 instance up (9e9db9c); adjudications folded (9451d3b); task 4 down + CLI (e6cbe63); down best-effort folded (0470fac); closing gate green; live smoke ran — search/doctor/down/up2 all green, the idempotent `up` failed: defect found
+Remaining: task 5 (the short-id comparison defect); closing smoke re-run; the close
+Tree: clean on dev at 0470fac; live fixture kept (state + healthy labelled container + running blip container, 127.0.0.1:33047)
+Blocked: M6 close fails on the idempotent-up defect — nerdctl lists short ids, state records the full id, decide's comparison is exact; task 5 dispatched to fix it
 Blocked: -
 ## Work
 - opened: job and log at status: working, Base d0ea929 (user approval)
@@ -21,6 +22,13 @@ Blocked: -
 - audit: task 3 accepted — commits read against the log; the Fake.Publish scope extension is the contract's own wiring mechanism, case 9's in-place correction preserved the single-run intent; three adjudications change the contract's letter and are folded before task 4
 - commit: 9e9db9c task 3 squashed onto dev — internal/instance up + state.Save; branch deleted
 - commit: 9451d3b task-3 adjudications folded — settings_write covers instance.json, port comparison running-only, best-effort cleanup names its leftover
+- dispatch: task 4 runner from 9451d3b on task/0150-m6-down-cli — drafter 0151 (5043861, the stub-era case in search_test.go joined the scope), writer 0152 (a532e6b), review 0153 + pins 0154 + fix 0155 (be5dedd/1ac34ea: down best-effort), fix-review 0156 clean + pins 0157 (94b4774); log done 03ba3d1
+- audit: task 4 accepted — commits read against the log; the cli.InstanceBackend seam and the search_test.go scope extension are the contract's own wiring; finding 0153-1 (sweep aborting on first failure) folded into DESIGN §9 as the best-effort clause
+- commit: e6cbe63 task 4 squashed onto dev — instance down + the real CLI branch; branch deleted
+- commit: 0470fac down best-effort clause folded — DESIGN §9 + DECISIONS entry
+- ran: closing gate — build/vet/gofmt/test all green (instance 14.1 s, the flock/readiness pins)
+- ran: live smoke (nerdctl, real XDG): up → exit 0 in 9.3 s, pull of the pinned dated tag on stderr, URL line only on stdout; search → exit 0 with real results (the github nerdctl repo first, duckduckgo CAPTCHA warning on stderr); doctor via flag and via state → exit 0, five-key record echoed verbatim; down → exit 0 in 0.26 s, container removed, state deleted, labelled sweep clean, settings.yml left (blip's own file); second up → cold start as it must be after down (new port, 2 s, no pull)
+- found: the idempotent `up` (third run, state + healthy container) → exit 5 state_mismatch — the recorded container listed under its 12-char ps short id vs the state's full 64-char id, comparison exact in decide's labelled loop; docker lists full ids and the Fake modelled docker, so the pins could not see it; defect, task 5 pinned
 ## Decisions
 - T1: the nerdctlBackend stub seam — task 2's writer scope widened to runtime.go before dispatch (the stub lived there, not in nerdctl.go)
 - T3-D1: state.Save failure → settings_write accepted — one exit-5 class (state-home write refusal), the message names instance.json; no new code, folded into DESIGN §9 so the registry's letter matches its use
