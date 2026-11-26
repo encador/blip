@@ -224,9 +224,9 @@ type Engine struct {
 // upstream limiter object (whose enabled field is the payload bool),
 // public_instance, and the engine list, each entry {name, enabled} in the
 // given order. It also carries what the client must drop by not decoding
-// it: top-level extras (brand, default_locale, search) and per-engine
-// extras (categories, tokens, paging, safe_search, and limiter's
-// botdetection).
+// it: top-level extras (brand, default_locale, search), botdetection on the
+// limiter object, and per-engine extras (categories, tokens, paging,
+// safe_search).
 func ConfigBody(version string, limiter, publicInstance bool, engines []Engine) string {
 	var b strings.Builder
 	b.WriteString(`{"version":`)
