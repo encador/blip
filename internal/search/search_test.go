@@ -950,6 +950,98 @@ func TestConfigAsleep(t *testing.T) {
 	onlyRequest(t, s, "/config")
 }
 
+// Cases pinned by job 0096 from review 0094: a usable /config carries the
+// engines key as a non-null array (DESIGN §8, DECISIONS 2026-11-25);
+// version, limiter and public_instance decode as found. The bodies are
+// hand-written, never testutil.ConfigBody: the point is the absence or the
+// nullness of the engines key, which ConfigBody always renders.
+
+func TestConfigUsabilityErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{"config 200 body {}", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{}`)
+		}},
+		{`config 200 {"engines": null}`, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"engines": null}`)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := testutil.Start(t)
+			s.Respond(tt.handler)
+
+			if _, err := search.Config(context.Background(), s.URL); err == nil {
+				t.Fatalf("%s: no error, want error (/config without engines as a non-null array is not usable)", tt.name)
+			}
+			onlyRequest(t, s, "/config")
+		})
+	}
+}
+
+func TestConfigUsabilityDecode(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		handler http.HandlerFunc
+		engines []search.InstanceEngine
+	}{
+		{
+			name: "config 200 engines present, scalars absent",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"engines":[{"name":"brave","enabled":true},{"name":"duckduckgo","enabled":false},{"name":"wikipedia","enabled":true}]}`)
+			},
+			engines: []search.InstanceEngine{
+				{Name: "brave", Enabled: true},
+				{Name: "duckduckgo", Enabled: false},
+				{Name: "wikipedia", Enabled: true},
+			},
+		},
+		{
+			name: `config 200 {"engines": []}`,
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"engines": []}`)
+			},
+			engines: []search.InstanceEngine{},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := testutil.Start(t)
+			s.Respond(tt.handler)
+
+			cfg, err := search.Config(context.Background(), s.URL)
+			if err != nil {
+				t.Fatalf("%s: unexpected error: %v (engines as a non-null array is usable; absent scalars decode as zero)", tt.name, err)
+			}
+			if cfg == nil {
+				t.Fatalf("%s: search.Config returned no config, want the decoded payload", tt.name)
+			}
+			if cfg.Version != "" {
+				t.Fatalf("%s: version %q, want \"\" (the body carries no version key)", tt.name, cfg.Version)
+			}
+			if cfg.Limiter {
+				t.Fatalf("%s: limiter = true, want false (the body carries no limiter key)", tt.name)
+			}
+			if cfg.PublicInstance {
+				t.Fatalf("%s: public_instance = true, want false (the body carries no public_instance key)", tt.name)
+			}
+			if len(cfg.Engines) != len(tt.engines) {
+				t.Fatalf("%s: %d engines, want %d", tt.name, len(cfg.Engines), len(tt.engines))
+			}
+			for i, want := range tt.engines {
+				if cfg.Engines[i].Name != want.Name || cfg.Engines[i].Enabled != want.Enabled {
+					t.Fatalf("%s: engine %d = {%q, %v}, want {%q, %v} in the body's order", tt.name, i,
+						cfg.Engines[i].Name, cfg.Engines[i].Enabled, want.Name, want.Enabled)
+				}
+			}
+		})
+	}
+}
+
 func TestProbeRequestShape(t *testing.T) {
 	s := testutil.Start(t)
 	s.RespondSearch("blip-doctor", testutil.Fill(1), nil)
