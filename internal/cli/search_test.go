@@ -544,10 +544,27 @@ func TestGlobalsAfterCommandWord(t *testing.T) {
 	})
 
 	t.Run("doctor honours a post-word --url", func(t *testing.T) {
+		// Post-M5 task 2: doctor dials the URL the flag names. env
+		// points at a healthy fake; the post-word --url names a closed
+		// port and must win over it — exit 4 (unreachable, the closed
+		// port) with the fake never asked proves the flag was honoured.
+		s := testutil.Start(t)
+		s.RespondHealthz(200)
+		t.Setenv("BLIP_SEARXNG_URL", s.URL)
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		addr := l.Addr().String()
+		l.Close()
+
 		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "doctor", "--url", "http://x.example")
-		if code != 2 {
-			t.Fatalf("doctor --url http://x.example: exit code %d, want 2 (flag honoured, command still a stub)", code)
+		code := runCLI(t, &out, &errb, "doctor", "--url", "http://"+addr)
+		if code != 4 {
+			t.Fatalf("doctor --url <closed port> with env set: exit code %d, want 4 (the flag URL was dialled and is unreachable)", code)
+		}
+		if requests := s.Requests(); len(requests) != 0 {
+			t.Fatalf("the env fake was asked %d times, want zero (the post-word --url outranks env)", len(requests))
 		}
 	})
 
