@@ -659,3 +659,45 @@ func TestDoctorUnusableEnvURL(t *testing.T) {
 		t.Fatalf("doctor wrote to stderr: %q (the findings are the payload)", errb.String())
 	}
 }
+
+// Pin 6 (review 0107's uncovered case, DESIGN §8's exit order) — a state url
+// of "not a url" plus --url <closed port>: unreachable wins over problems.
+// Exit 4 (not 5), one state.invalid problem riding an ok:false,
+// reachable:false payload, url the flag value, source "flag", instance null,
+// stderr empty (the findings are the payload).
+func TestDoctorUnreachableWinsOverStateProblem(t *testing.T) {
+	dir := isolateConfigEnv(t)
+	writeDoctorState(t, dir, doctorRecord(t, "not a url"))
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	flagURL := "http://" + addr
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "doctor", "--url", flagURL)
+	if code != 4 {
+		t.Fatalf(`doctor --url <closed port> with state url "not a url": exit code %d, want 4 (unreachable wins over problems)`, code)
+	}
+	raw := decodeDoctorRaw(t, out.String())
+	payload := decodeDoctorPayload(t, out.String())
+	if payload.OK {
+		t.Fatalf("ok = true, want false")
+	}
+	if payload.Reachable {
+		t.Fatalf("reachable = true, want false (the closed port is never reachable)")
+	}
+	if payload.URL == nil || *payload.URL != flagURL {
+		t.Fatalf("url = %v, want the flag value %q", payload.URL, flagURL)
+	}
+	if payload.Source == nil || *payload.Source != "flag" {
+		t.Fatalf("source = %v, want \"flag\"", payload.Source)
+	}
+	wantOneProblem(t, payload, "state.invalid")
+	wantNullKey(t, raw, "instance")
+	if errb.Len() != 0 {
+		t.Fatalf("doctor wrote to stderr: %q (the findings are the payload)", errb.String())
+	}
+}
