@@ -10,7 +10,7 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 | M2 | `search` | full search command per DESIGN §6 | done |
 | M3 | `read` core | fetch, redirect policy, extraction, truncation, multi-URL per DESIGN §7 | done |
 | M4 | `read` views | `--outline`, `--section`, `--for`, `--links` per DESIGN §7 | done |
-| M5 | `doctor` | offline diagnosis + `--probe` per DESIGN §8 | open |
+| M5 | `doctor` | offline diagnosis + `--probe` per DESIGN §8 | done |
 | M6 | `instance up\|down` | runtime backends, settings provisioning, state, lock per DESIGN §9–10 | open |
 
 ## M1 — Skeleton & configuration
