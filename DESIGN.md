@@ -435,7 +435,9 @@ blip instance down
      sweeps the label, then `up`);
    - state and container disagree (recorded backend cannot inspect the
      recorded id; id resolves to a container without our label; recorded port
-     differs from the published port; a labelled container that is not the
+     differs from the published port — the comparison applies to a
+     **running** recorded container (a stopped one reports no port; it is
+     the recreate case, never exit 5); a labelled container that is not the
      recorded id) → exit `5`;
    - state present, container gone, no labelled container → cold start;
    - labels `com.blip.settings-sha256` or `com.blip.image` differ from the
@@ -467,7 +469,9 @@ inspect, stop, remove), `adopt_refused` (5), `state_mismatch` (5: every
 state/container disagreement, plus an unreadable, malformed or incomplete
 state file on `up` — blip never silently overwrites a state file it
 cannot read; `down` ignores state readability, deletes the file and
-sweeps by label regardless), `settings_write` (5). Exit map per §5:
+sweeps by label regardless), `settings_write` (5) — covering any state-home write failure, the
+settings file **or** `instance.json` itself; the message names the
+path. Exit map per §5:
 `up` 0/2/4/5, `down` 0/2/4. stdout on success: `up` prints **only the
 URL line**, `down` prints nothing; stderr: pull progress forwarded
 verbatim, one plain-text line per mutation action, errors the
@@ -491,7 +495,10 @@ at runtime); the `com.blip.image` label and the state record's
 the egress client with the rule `{127.0.0.1}` (§11.3 — it is a blip
 call), dial 1 s per attempt, 200 ms interval, 30 s ceiling, the caller's
 context always honoured, 2xx = ready — and on readiness failure the
-container is stopped and removed: a failed `up` leaves no container.
+container is stopped and removed: a failed `up` leaves no container —
+best-effort: the reported failure still wins, the stop/remove is
+attempted even on a wedged path, and a cleanup that itself fails names
+the leftover on stderr after the error object.
 Doctor is unchanged: container-vs-state checks are `up`'s decision
 table (DECISIONS 2026-11-25 stands).
 
