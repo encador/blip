@@ -1,12 +1,11 @@
 ---
-status: working
+status: done
 ---
 ## State
 Base: d0ea92943a5472b18ef8a6e39ee0b18d75e42a37
-Done: phase 0 (3052158); task 1 runtime (973f97a); task 2 nerdctl (fcb02f9); task 3 instance up (9e9db9c); adjudications folded (9451d3b); task 4 down + CLI (e6cbe63); down best-effort folded (0470fac); closing gate green; live smoke ran — search/doctor/down/up2 all green, the idempotent `up` failed: defect found
-Remaining: task 5 (the short-id comparison defect); closing smoke re-run; the close
-Tree: clean on dev at 0470fac; live fixture kept (state + healthy labelled container + running blip container, 127.0.0.1:33047)
-Blocked: M6 close fails on the idempotent-up defect — nerdctl lists short ids, state records the full id, decide's comparison is exact; task 5 dispatched to fix it
+Done: all of it — phase 0 (3052158); task 1 runtime (973f97a); task 2 nerdctl (fcb02f9); task 3 instance up (9e9db9c) + adjudications folded (9451d3b); task 4 down + CLI (e6cbe63) + best-effort folded (0470fac); smoke defect pinned as task 5 and fixed (458237b); closing gate green; live smoke fully green — up, search with real results, doctor's five-key record, down clean, idempotent up re-proved against the defect's own live fixture
+Remaining: -
+Tree: clean
 Blocked: -
 ## Work
 - opened: job and log at status: working, Base d0ea929 (user approval)
@@ -29,8 +28,17 @@ Blocked: -
 - ran: closing gate — build/vet/gofmt/test all green (instance 14.1 s, the flock/readiness pins)
 - ran: live smoke (nerdctl, real XDG): up → exit 0 in 9.3 s, pull of the pinned dated tag on stderr, URL line only on stdout; search → exit 0 with real results (the github nerdctl repo first, duckduckgo CAPTCHA warning on stderr); doctor via flag and via state → exit 0, five-key record echoed verbatim; down → exit 0 in 0.26 s, container removed, state deleted, labelled sweep clean, settings.yml left (blip's own file); second up → cold start as it must be after down (new port, 2 s, no pull)
 - found: the idempotent `up` (third run, state + healthy container) → exit 5 state_mismatch — the recorded container listed under its 12-char ps short id vs the state's full 64-char id, comparison exact in decide's labelled loop; docker lists full ids and the Fake modelled docker, so the pins could not see it; defect, task 5 pinned
+- dispatch: task 5 runner from 0470fac on task/0158-m6-short-id-fix — drafter 0159 (6eb9fd6, short-id cases + the Fake's default-neutral ShortIDs mode), writer 0160 (3db947a, sameContainer prefix-equal), review 0161 no findings (9c32978 + the stopped-under-short-listing coverage pin 0162); log done 72526bd
+- audit: task 5 accepted — the fix is the pinned shape alone; the drafter's fake.go extension was required to freeze red for the intended reason; the empty-id and blank-line discards are sound (nerdctl.go:49, daemon-guaranteed unique prefixes)
+- commit: 458237b task 5 squashed onto dev; branch deleted
+- ran: live re-smoke against the defect's own untouched fixture (state + healthy labelled container) — `up` → exit 0 in 50 ms, same port 33047, no mutation calls, stderr empty; the defect is closed live
+- ran: final down → exit 0, stop/remove progress on stderr, zero blip containers left, state gone, settings.yml remains (blip's own file), sq untouched — machine as found
+- ran: closing gate go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1 → fully green, tree clean
+- commit: closing — PLAN M6 row done, log status: done, scratch removed
 ## Decisions
 - T1: the nerdctlBackend stub seam — task 2's writer scope widened to runtime.go before dispatch (the stub lived there, not in nerdctl.go)
 - T3-D1: state.Save failure → settings_write accepted — one exit-5 class (state-home write refusal), the message names instance.json; no new code, folded into DESIGN §9 so the registry's letter matches its use
 - T3-D2: port comparison running-only accepted and folded — measured against the real daemons' inspect shape; the pre-Running reading made §9's own recreate case unsatisfiable
 - T3-D3: best-effort cleanup naming a leftover accepted and folded — the reported failure wins, the sweep is still attempted, a wedged cleanup must not mask the real error
+- T4-D1: down best-effort accepted and folded (0470fac) — one backend hiccup never strands the record or a leftover behind it; no_runtime leaving the record stands per §9's own exit mapping
+- T5-D1: the smoke's idempotence failure was a defect, not a gap — §9 answers the case (labels match + healthy → 0); the wire fact (nerdctl ps -q short ids) joined the Fake's modes so the pin class is reachable, prefix-equality is the docker CLI's own id semantics, and the kept live fixture closed the loop: fixed `up` → 0 in 50 ms
