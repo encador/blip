@@ -4,9 +4,8 @@ status: working
 ## State
 Base: fc83c3f1fd29c89e637c5f5709b97557fe92182a
 Milestones: M1–M4 done; M5 in flight (this job); M6 remaining
-Done: phase 0 contract edits (42105ff); task 1 accepted — drafter 0092 (fixtures measured through the real pipeline, freeze-honesty lint), writer 0093, review 0094 (4 findings, 5 uncovered), pins 0095; escalations resolved (ddd9c68)
-Remaining: task 2 (doctor offline); task 3 (--probe, incl. the preflight-usability case); closing run + live smoke
-task 1b delivered — config usability pins frozen (0096) + fix (0097) + review (0098) + triage pins (0099); comment-only ConfigBody doc defect recorded, rides the next fix job or the report
+Done: phase 0 contract edits (42105ff); task 1 accepted (0092–0095, escalations resolved ddd9c68); task 1b accepted — config usability fix (0096–0099), audit green, the engines-key probe read against the resultsValue precedent, 21 pins green
+Remaining: comment-only fix (ConfigBody doc names botdetection among per-engine extras — recorded by review 0098, rides nothing); task 2 (doctor offline); task 3 (--probe, incl. the preflight-usability case); closing run + live smoke
 Tree: clean
 Blocked: -
 ## Work
@@ -22,3 +21,6 @@ Blocked: -
 - T1-D2: review 0094's config finding accepted — a 2xx `{}` decoded as a clean bill; /config now requires `engines` as a non-null array (the probe candidates, M2 results-key precedent), scalars decode as found; fix job before task 3 (escalation 2; ddd9c68)
 - T1-D3: the runner's two discards endorsed — finding 4 (Respond shadowing) matches the frozen last-writer-wins wording with no frozen case ordering them, and the reviewer's shapeless-probe-uncovered case is the T1-D1 pin restated, not a gap
 - T1-D4: review 0098 triaged — the four engines-rule corners pinned green (case-variant spelling, scalars-don't-rescue-null, whitespace null, top-level null); the 302-to-same-server composition discarded, 302-to-error is already pinned for Config (TestInstanceSurface302) and the status gate fires before body handling; the ConfigBody doc defect (botdetection listed among per-engine extras) is comment-only with the behaviour pinned — no dispatch of its own, rides the next fix job or the report
+- audit: task 1b accepted — gate green, scope exact (instance.go, search_test.go, testutil.go comment-only), the engines raw-key probe verified against the resultsValue precedent
+- decision: the ConfigBody doc defect gets its own comment-only job — no later task's writer scope touches testutil.go, and a future drafter trusting that extras list would mis-build fixtures
+- T1b-D1: review 0098's discarded 302-composition case endorsed (the status gate fires before body handling, already pinned for Config); comment defect accepted as real
