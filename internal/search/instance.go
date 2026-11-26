@@ -2,14 +2,35 @@ package search
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/encador/blip/internal/egress"
 )
 
-// The M5 doctor instance surface (DESIGN §8): compile stubs only, no
-// behaviour. They exist so the frozen cases in search_test.go build
-// and fail for one intended reason — the surface is not implemented
-// (the cases' recording assertions fail against a stub that never
-// dials). The task 1 writer replaces this file with the real client.
+// The M5 doctor instance surface (DESIGN §8): one GET /healthz, one GET
+// /config and one per-engine probe search. All three share the search
+// client's shape — the base URL's host is the egress rule's only allowed
+// host, a 3xx is an answer and never a followed redirect, and the caller's
+// ctx is honoured because it rides on the request while the client's own
+// total only applies when nothing earlier ends the call.
+
+// The doctor budgets (DESIGN §8), the client's own bounds; the constants
+// live here because the surface does.
+const (
+	healthzDialTimeout  = 1 * time.Second
+	healthzTotalTimeout = 5 * time.Second
+	configDialTimeout   = 1 * time.Second
+	configTotalTimeout  = 20 * time.Second
+	probeDialTimeout    = 1 * time.Second
+	probeTotalTimeout   = 20 * time.Second
+)
 
 // InstanceEngine is one /config engine entry: name and enabled only;
 // every other upstream key is dropped by not being decoded.
@@ -40,19 +61,204 @@ type ProbeResult struct {
 	LatencyMS int
 }
 
+// rawInstanceConfig is the subset of the upstream /config response the
+// client reads; every other key is dropped by not being decoded (the
+// same envelope pattern as rawEnvelope). Limiter is an object upstream,
+// whose enabled field is the payload bool.
+type rawInstanceConfig struct {
+	Version string `json:"version"`
+	Limiter struct {
+		Enabled bool `json:"enabled"`
+	} `json:"limiter"`
+	PublicInstance bool `json:"public_instance"`
+	Engines        []struct {
+		Name    string `json:"name"`
+		Enabled bool   `json:"enabled"`
+	} `json:"engines"`
+}
+
 // Healthz reports whether the instance answered /healthz with a usable
-// status. Every failure folds into false. Stub: not implemented.
+// status. Every failure folds into false.
 func Healthz(ctx context.Context, base string) bool {
-	return false
+	endpoint, host, err := instanceURL(base, "/healthz", nil)
+	if err != nil {
+		return false
+	}
+
+	resp, err := instanceGet(ctx, endpoint, host, healthzDialTimeout, healthzTotalTimeout)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+
+	return resp.StatusCode >= 200 && resp.StatusCode <= 299
 }
 
-// Config fetches and decodes the instance's /config. Stub: not
-// implemented.
+// Config fetches and decodes the instance's /config. A non-2xx (3xx
+// included, never followed), an unusable body, a transport error or a bad
+// base URL is an error.
 func Config(ctx context.Context, base string) (*InstanceConfig, error) {
-	return nil, errors.New("search: not implemented")
+	endpoint, host, err := instanceURL(base, "/config", nil)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := instanceGet(ctx, endpoint, host, configDialTimeout, configTotalTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, fmt.Errorf("search: /config answered http %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("search: reading /config: %w", err)
+	}
+
+	var raw rawInstanceConfig
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("search: /config is not usable JSON: %w", err)
+	}
+
+	cfg := &InstanceConfig{
+		Version:        raw.Version,
+		Limiter:        raw.Limiter.Enabled,
+		PublicInstance: raw.PublicInstance,
+		Engines:        make([]InstanceEngine, 0, len(raw.Engines)),
+	}
+	for _, e := range raw.Engines {
+		cfg.Engines = append(cfg.Engines, InstanceEngine{Name: e.Name, Enabled: e.Enabled})
+	}
+	return cfg, nil
 }
 
-// Probe runs one per-engine probe search. Stub: not implemented.
-func Probe(ctx context.Context, base, name string) ProbeResult {
-	return ProbeResult{}
+// Probe runs one per-engine probe search: GET /search with q=blip-doctor,
+// format=json and engines=<name>, and no time_range ever. OK is
+// request-level; Results is the raw upstream count, never search.Do's cap.
+func Probe(ctx context.Context, base, name string) (res ProbeResult) {
+	start := time.Now()
+	defer func() {
+		ms := int(time.Since(start).Milliseconds())
+		if ms < 0 {
+			ms = 0
+		}
+		res.LatencyMS = ms
+	}()
+
+	values := url.Values{}
+	values.Set("q", "blip-doctor")
+	values.Set("format", "json")
+	values.Set("engines", name)
+
+	endpoint, host, err := instanceURL(base, "/search", values)
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+
+	resp, err := instanceGet(ctx, endpoint, host, probeDialTimeout, probeTotalTimeout)
+	if err != nil {
+		res.Error = transportMessage(err)
+		return res
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		res.Error = fmt.Sprintf("http %d", resp.StatusCode)
+		return res
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		res.Error = transportMessage(err)
+		return res
+	}
+
+	// The raw body, decoded for the two fields the probe needs: the raw
+	// result list (counted, never capped or sanitised) and the instance's
+	// own unresponsive list. search.Do would cap at 10 and is not reused.
+	var raw struct {
+		UnresponsiveEngines [][]string        `json:"unresponsive_engines"`
+		Results             []json.RawMessage `json:"results"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		res.Error = fmt.Sprintf("search: unusable /search response: %v", err)
+		return res
+	}
+
+	res.Results = len(raw.Results)
+	for _, entry := range raw.UnresponsiveEngines {
+		if len(entry) == 0 || entry[0] != name {
+			continue
+		}
+		// The reason is passed through verbatim; an entry without one is
+		// an unreported failure, not an ok probe.
+		if len(entry) > 1 {
+			res.Error = entry[1]
+		}
+		return res
+	}
+	res.OK = true
+	return res
+}
+
+// instanceURL builds <base><path> with values as the query and returns the
+// instance host the egress rule is built from. The base rules are
+// searchURL's: http or https only, a host is required, and a trailing
+// slash on the base does not double up.
+func instanceURL(base, path string, values url.Values) (endpoint, host string, err error) {
+	u, err := url.Parse(base)
+	if err != nil {
+		return "", "", err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", "", errBadScheme
+	}
+	if u.Hostname() == "" {
+		return "", "", errNoHost
+	}
+
+	u.Path = strings.TrimSuffix(u.Path, "/") + path
+	if values == nil {
+		u.RawQuery = ""
+	} else {
+		u.RawQuery = values.Encode()
+	}
+	u.Fragment = ""
+
+	return u.String(), u.Hostname(), nil
+}
+
+// instanceGet performs one GET with the instance client: the base URL's
+// host is the only allowed host, the request carries the caller's ctx and
+// blip's User-Agent, and a 3xx is returned as a response, never followed.
+func instanceGet(ctx context.Context, endpoint, host string, dial, total time.Duration) (*http.Response, error) {
+	req, err := egress.NewRequest(ctx, http.MethodGet, endpoint)
+	if err != nil {
+		return nil, err
+	}
+
+	client := egress.NewWithTimeout(dial, total, host)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	return client.Do(req)
+}
+
+// transportMessage renders a request failure for the probe. A *url.Error
+// wraps the ctx error as `Get "http://…": context deadline exceeded`, so
+// the caller's deadline surfaces as exactly its own text; every other
+// transport error keeps the message it was given.
+func transportMessage(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded.Error()
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled.Error()
+	}
+	return err.Error()
 }

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -43,6 +44,7 @@ type SearXNG struct {
 
 	mu      sync.Mutex
 	handler http.HandlerFunc
+	paths   map[string]http.HandlerFunc
 	seen    []Request
 	srv     *httptest.Server
 }
@@ -62,6 +64,9 @@ func Start(t *testing.T) *SearXNG {
 			Header:    r.Header.Clone(),
 		})
 		handler := s.handler
+		if handler == nil {
+			handler = s.pathHandler(r.URL.Path)
+		}
 		s.mu.Unlock()
 		if handler == nil {
 			http.NotFound(w, r)
@@ -75,18 +80,45 @@ func Start(t *testing.T) *SearXNG {
 }
 
 // Respond installs the behaviour for every subsequent request, replacing
-// any earlier one.
+// any earlier one, including the per-path answers RespondSearch,
+// RespondHealthz and RespondConfig install.
 func (s *SearXNG) Respond(h http.HandlerFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.handler = h
 }
 
+// respondPath installs the answer for the requests whose path ends in
+// suffix, leaving the other endpoints and any Respond override alone: the
+// per-path answers compose with each other.
+func (s *SearXNG) respondPath(suffix string, h http.HandlerFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.paths == nil {
+		s.paths = make(map[string]http.HandlerFunc)
+	}
+	s.paths[suffix] = h
+}
+
+// pathHandler returns the per-path answer for path, or nil. The caller
+// holds s.mu. Dispatch keys on the endpoint suffix, not the exact path: a
+// base with a path prefix sends /searx/search, and every per-path
+// installer answers the endpoint, wherever the base puts it.
+func (s *SearXNG) pathHandler(path string) http.HandlerFunc {
+	for suffix, h := range s.paths {
+		if strings.HasSuffix(path, suffix) {
+			return h
+		}
+	}
+	return nil
+}
+
 // RespondSearch installs a canned format=json /search response: the echoed
 // query (bangs consumed by the instance), raw unsanitised results, and
-// unresponsive engines passed through in order.
+// unresponsive engines passed through in order. A canned /healthz or
+// /config stays installed.
 func (s *SearXNG) RespondSearch(echoedQuery string, results []Result, unresponsive [][]string) {
-	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+	s.respondPath("/search", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, SearchBody(echoedQuery, results, unresponsive))
 	})
@@ -178,11 +210,9 @@ func Fill(n int) []Result {
 	return rs
 }
 
-// The M5 canned /healthz and /config support: compile stubs only, no
-// behaviour, so the frozen cases in internal/search/search_test.go
-// build and fail for one intended reason — no canned /healthz or
-// /config answer is installed and the default 404 handler answers. The
-// task 1 writer implements them.
+// The M5 canned /healthz and /config support, next to /search: each path's
+// answer is installed on its own, so doctor's three requests all answer at
+// once.
 
 // Engine is one canned /config engine entry.
 type Engine struct {
@@ -192,15 +222,44 @@ type Engine struct {
 
 // ConfigBody renders a SearXNG /config response. Stub: not implemented.
 func ConfigBody(version string, limiter, publicInstance bool, engines []Engine) string {
-	return ""
+	var b strings.Builder
+	b.WriteString(`{"version":`)
+	b.WriteString(jsonstr(version))
+	b.WriteString(`,"limiter":{"enabled":`)
+	b.WriteString(strconv.FormatBool(limiter))
+	b.WriteString(`,"botdetection":true}`)
+	b.WriteString(`,"public_instance":`)
+	b.WriteString(strconv.FormatBool(publicInstance))
+	b.WriteString(`,"brand":{"docs_url":"https://docs.searxng.org"},"default_locale":"en","search":{"safe_search":0}`)
+	b.WriteString(`,"engines":[`)
+	for i, e := range engines {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(`{"name":`)
+		b.WriteString(jsonstr(e.Name))
+		b.WriteString(`,"enabled":`)
+		b.WriteString(strconv.FormatBool(e.Enabled))
+		b.WriteString(`,"categories":["general"],"tokens":[],"paging":true,"safe_search":0`)
+		b.WriteString("}")
+	}
+	b.WriteString(`]}`)
+	return b.String()
 }
 
-// RespondHealthz installs a canned /healthz answer with status. Stub:
-// not implemented (installs nothing).
+// RespondHealthz installs a canned /healthz answer with status, leaving a
+// canned /search or /config in place.
 func (s *SearXNG) RespondHealthz(status int) {
+	s.respondPath("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+	})
 }
 
-// RespondConfig installs a canned /config response rendering ConfigBody.
-// Stub: not implemented (installs nothing).
+// RespondConfig installs a canned /config response rendering ConfigBody,
+// leaving a canned /search or /healthz in place.
 func (s *SearXNG) RespondConfig(version string, limiter, publicInstance bool, engines []Engine) {
+	s.respondPath("/config", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, ConfigBody(version, limiter, publicInstance, engines))
+	})
 }
