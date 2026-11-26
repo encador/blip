@@ -128,9 +128,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		// --url (M1's order).
 		return runSearch(ctx, positional[1:], *url, fs.Changed("url"), stdout, stderr)
 	case "doctor":
-		// Commands that talk to an instance resolve the URL first; read is
-		// direct egress and instance is a later milestone, so neither does.
-		return runStubCommand(positional[0], positional[1:], *url, fs.Changed("url"), true, stdout, stderr)
+		// Doctor parses its own flagset (--probe, --engines, --all-engines)
+		// before resolving, so --help in either position wins over a bad
+		// --url (M1's order), as search does.
+		return runDoctor(ctx, positional[1:], *url, fs.Changed("url"), stdout, stderr)
 	case "read":
 		// Direct egress: read never resolves an instance URL, but the
 		// global --url is validated like every command's.
@@ -218,7 +219,7 @@ func runUnknownCommand(command []string, args []string, globalURL string, global
 	return fail(stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", name))
 }
 
-// runStubCommand runs a command with no flags of its own (read, doctor,
+// runStubCommand runs a command with no flags of its own (read,
 // instance up|down) with M1's handling of the global flags: the arguments
 // after the command word are parsed by a globals-only flagset, interspersed
 // as the top-level one was in M1, so --help, --version, --url and an unknown
