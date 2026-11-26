@@ -327,26 +327,79 @@ blip doctor [--probe] [--engines a,b] [--all-engines]
 ```
 
 **Default (offline, fast):** the resolved URL **and its source**
-(`flag|env|state`), the `instance.json` contents (backend, container id,
-port, started_at) and `/healthz` reachability. No engine traffic. An
-unreachable instance exits `4` — doctor is a diagnosis command, not a passive
-report; a state inconsistency exits `5`.
+(`flag|env|state`), the `instance.json` contents (the state record's five
+keys: url, container_id, backend, version, started_at — pinned 2026-11-25;
+there is no port in the record) and `/healthz` reachability. No engine
+traffic. An unreachable instance exits `4` — doctor is a diagnosis command,
+not a passive report; a state inconsistency exits `5`.
+
+**The findings are the payload** (pinned 2026-11-25, DECISIONS): doctor
+writes its single-line JSON to stdout on every diagnosis it can make,
+including the failing ones — unreachable, problems, failed engines — and
+never renders those as the stderr error object; the exit code carries the
+severity, and stderr carries nothing in v1 doctor. The one exception is the
+shared instance-command flow: nothing configured and no state file at all →
+exit `4` with the `no_url` hint on stderr, no payload.
+
+`ok` is `reachable ∧ problems empty ∧ (with --probe) every probed engine
+ok`. Exit: `0` healthy; `4` unreachable — it wins over problems, and the
+payload carries both; `5` problems found or a probed engine failed; `2`
+argument errors, which win over resolution as ever. `--probe` over ~9
+engines costs 10–25 s.
+
+**Problems carry call-level findings, from a closed registry** (pinned
+2026-11-25, DECISIONS): `state.invalid` — offline, the state file exists but
+is unusable (unreadable, malformed, no url, or a url that is not a usable
+http(s) URL — v1's whole definition; container-vs-state checks are M6's);
+`config.unreadable` — with `--probe`, `/config` is not a usable response,
+and then `version`/`limiter`/`public_instance`/`engines` are omitted;
+`settings.formats` — the preflight answered 403; `search.unavailable` — the
+preflight failed otherwise. Unreachable is not a problem entry (`reachable:
+false` carries it) and a failed engine is not a problem entry (`engines[].ok`
+carries it) — but both flip `ok` and the exit. `problems` and `engines` are
+never null: empty arrays.
 
 **`--probe` (online, slower):** `/config` (version, limiter, public_instance,
 engine list) → a `format=json` preflight (`GET /search?q=blip-doctor&format=json`;
 a 403 becomes `problems:[{code:"settings.formats"}]` — it checks the
-*effective* configuration, not the mounted file) → per-engine probe with
-result counts and error reasons, 20 s per engine; `--engines` narrows the set,
-`--all-engines` includes disabled ones.
+*effective* configuration, not the mounted file) → per-engine probes. A
+preflight failure aborts before any engine probe (`engines: []`). Order:
+`/healthz` → `/config` → `--engines` name validation → preflight → probes,
+sequential in `/config` order. Budgets: `/healthz` dial 1 s / total 5 s;
+`/config`, the preflight and each engine probe dial 1 s / total 20 s (the
+constants live in `internal/search`; the caller's context is always
+honoured).
+
+**The per-engine probe** is one
+`GET /search?q=blip-doctor&format=json&engines=<name>` — SearXNG's `engines`
+request parameter selects exactly those engines (verified in source,
+`searx/webadapter.py:181-199`; upstream drops unknown names silently, so
+blip validates names against `/config` itself). ok is request-level: a 2xx
+with the engine absent from `unresponsive_engines`. `results` is the raw
+result count, no cap, and **0 results with no unresponsive entry is data,
+not a failure** — the probe query is no ground truth. `error` is the
+unresponsive reason verbatim, else `http <status>` or the transport error;
+`latency_ms` the whole request's wall time.
+
+**Probe-set selection** (pinned 2026-11-25, DECISIONS): candidates are the
+`/config` engine list in order; the default probe set is the enabled ones;
+`--all-engines` probes all; `--engines` selects from the **full** list
+regardless of enabled — the user naming an engine outranks its default. A
+name unknown to `/config` → exit `2` `invalid_flag` naming it, checked
+after `/config` and before any probe request. `--engines`/`--all-engines`
+without `--probe` → exit `2`; both together allowed, the named set wins;
+`--engines` values are trimmed and a blank-after-trim value is
+`invalid_flag`.
 
 Output JSON:
 `{ok, url, source, reachable, instance, version, limiter, public_instance,
 problems:[{code, message}], engines:[{name, enabled, ok, results, error,
 latency_ms}]}`. `version`, `limiter`, `public_instance` and `engines` come
-from `/config` and are present only with `--probe`.
-
-Exit: `0` healthy; `5` problems found; `4` unreachable. `--probe` over ~9
-engines costs 10–25 s.
+from `/config` and are present only with `--probe`; the payload's `limiter`
+is `/config`'s `limiter.enabled` bool (upstream it is an object). `instance`
+is the state record as read, or null, reported whenever the file is usable,
+whatever resolved the URL; `url` and `source` are null when nothing
+resolved. `version` comes from `/config` verbatim.
 
 **Engine failures are handled statically, not with client-side bookkeeping.**
 SearXNG already suspends engines it can classify; its gaps (engines retried
