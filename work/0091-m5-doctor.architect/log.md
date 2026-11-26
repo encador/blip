@@ -5,7 +5,7 @@ status: working
 Base: fc83c3f1fd29c89e637c5f5709b97557fe92182a
 Milestones: M1–M4 done; M5 in flight (this job); M6 remaining
 Done: phase 0 contract edits (42105ff); task 1 accepted (0092–0095, escalations resolved ddd9c68); task 1b accepted — config usability fix (0096–0099), audit green, the engines-key probe read against the resultsValue precedent, 21 pins green
-Remaining: comment-only fix (ConfigBody doc names botdetection among per-engine extras — recorded by review 0098, rides nothing); task 2 (doctor offline); task 3 (--probe, incl. the preflight-usability case); closing run + live smoke
+Remaining: task 2 (doctor offline); task 3 (--probe, incl. the preflight-usability case); closing run + live smoke
 Tree: clean
 Blocked: -
 ## Work
@@ -24,3 +24,4 @@ Blocked: -
 - audit: task 1b accepted — gate green, scope exact (instance.go, search_test.go, testutil.go comment-only), the engines raw-key probe verified against the resultsValue precedent
 - decision: the ConfigBody doc defect gets its own comment-only job — no later task's writer scope touches testutil.go, and a future drafter trusting that extras list would mis-build fixtures
 - T1b-D1: review 0098's discarded 302-composition case endorsed (the status gate fires before body handling, already pinned for Config); comment defect accepted as real
+- dispatch: comment-only fix from 8167e70 — writer 0100 (2b4156f), review 0101 (3c972f7, comment-only verified, no findings); audit: diff read, three-line comment change, gate green; reviewer's three uncovered behavioural-pin suggestions discarded — decode shapes already pinned (extras dropped, engines-key usability), no case list named them
