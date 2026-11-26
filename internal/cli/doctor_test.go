@@ -1493,3 +1493,49 @@ func TestDoctorProbeEnginesPaddedNameTrimmed(t *testing.T) {
 		t.Fatalf("probe requests = %+v (engines %v), want exactly one with the trimmed value engines=%q", probes, engineNames, doctorProbeEngineB)
 	}
 }
+
+// Job 0115 — one pin, the follow-on of architect job 0091 task 3. DESIGN §8's
+// contract line: the preflight owns body usability under M2's results-key
+// rules, which are two steps — the resultsValue probe (present, non-null,
+// exact lowercase spelling) and the unmarshal of the raw value into the
+// results list (search.Do's step). search.Preflight today does only the
+// probe, so a 2xx body whose results value is present and non-null but
+// wrongly shaped passes it. Measured in the job's scratch module
+// (/tmp/0115): against a fake serving 200 {"results":5} today's preflight
+// returns nil, the doctor run that follows records one per-engine probe per
+// enabled engine, and each of those entries carries its own unmarshal
+// failure (`search: unusable /search response: json: cannot unmarshal number
+// into Go struct field .results of type []jsontext.Value`) with problems [].
+// With the unmarshal step appended to the scratch copy of Preflight the same
+// run exits 5 with problems exactly [{code:"search.unavailable"}], engines
+// [], the three /config scalars present and no probe request recorded, so
+// every assertion below is satisfiable.
+
+// Case 1 — preflight 200 with a wrongly-shaped results value: the results key
+// present, non-null, but not a list → exit 5, problems exactly
+// [{code:"search.unavailable"}], engines [] present, version/limiter/
+// public_instance present (the /config read succeeded), stderr empty, and the
+// fake recorded zero per-engine probe requests (a preflight failure aborts
+// before probes). Expected to fail against the current code, whose preflight
+// stops at the results-key probe and lets the body through.
+func TestDoctorProbePreflightWrongShapeResults(t *testing.T) {
+	isolateConfigEnv(t)
+	s := testutil.Start(t)
+	respondDoctorPaths(s, 200, 200, doctorProbeConfigBody(), respondDoctorSearch(200, `{"results":5}`))
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "doctor", "--probe", "--url", s.URL)
+	if code != 5 {
+		t.Fatalf("doctor --probe with a wrongly-shaped preflight results value: exit code %d, want 5", code)
+	}
+	payload, raw := decodeDoctorProbePayload(t, out.String())
+	wantOneDoctorProbeProblem(t, payload, "search.unavailable")
+	wantDoctorProbeEnginesEmpty(t, raw)
+	wantDoctorProbeScalarKeys(t, raw)
+	if errb.Len() != 0 {
+		t.Fatalf("doctor wrote to stderr: %q (the findings are the payload)", errb.String())
+	}
+	if probes, engineNames := doctorProbeRecorded(t, s); len(probes) != 0 {
+		t.Fatalf("a wrongly-shaped preflight body recorded %d probe requests (engines %v), want none: %+v", len(probes), engineNames, probes)
+	}
+}
