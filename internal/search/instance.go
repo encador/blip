@@ -1,6 +1,7 @@
 package search
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -94,9 +95,11 @@ func Healthz(ctx context.Context, base string) bool {
 	return resp.StatusCode >= 200 && resp.StatusCode <= 299
 }
 
-// Config fetches and decodes the instance's /config. A non-2xx (3xx
-// included, never followed), an unusable body, a transport error or a bad
-// base URL is an error.
+// Config fetches and decodes the instance's /config. A usable answer is
+// 2xx, decodable JSON and `engines` present as a non-null array; a non-2xx
+// (3xx included, never followed), a body missing any of those, a transport
+// error or a bad base URL is an error. The three scalars decode as found:
+// absent means their zero value, never an error.
 func Config(ctx context.Context, base string) (*InstanceConfig, error) {
 	endpoint, host, err := instanceURL(base, "/config", nil)
 	if err != nil {
@@ -118,6 +121,20 @@ func Config(ctx context.Context, base string) (*InstanceConfig, error) {
 		return nil, fmt.Errorf("search: reading /config: %w", err)
 	}
 
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return nil, fmt.Errorf("search: /config is not usable JSON: %w", err)
+	}
+
+	// The engines key is probed on the raw object, the resultsValue
+	// precedent: encoding/json matches struct fields case-insensitively, so
+	// {"Engines": []} would decode cleanly. Usability requires the upstream
+	// spelling, and the key present as a non-null array.
+	enginesRaw, present := fields["engines"]
+	if !present || !usableEngines(enginesRaw) {
+		return nil, fmt.Errorf("search: /config carries no engines key as a non-null array")
+	}
+
 	var raw rawInstanceConfig
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("search: /config is not usable JSON: %w", err)
@@ -133,6 +150,15 @@ func Config(ctx context.Context, base string) (*InstanceConfig, error) {
 		cfg.Engines = append(cfg.Engines, InstanceEngine{Name: e.Name, Enabled: e.Enabled})
 	}
 	return cfg, nil
+}
+
+// usableEngines reports whether the /config engines value can hold an
+// engine list: the key must be present (not a nil RawMessage) and must not
+// be JSON null, which unmarshals cleanly but carries no list. A wrongly
+// shaped value is rejected by the caller's unmarshal.
+func usableEngines(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 // Probe runs one per-engine probe search: GET /search with q=blip-doctor,
@@ -251,8 +277,11 @@ func instanceGet(ctx context.Context, endpoint, host string, dial, total time.Du
 
 // transportMessage renders a request failure for the probe. A *url.Error
 // wraps the ctx error as `Get "http://…": context deadline exceeded`, so
-// the caller's deadline surfaces as exactly its own text; every other
-// transport error keeps the message it was given.
+// the caller's deadline surfaces as exactly its own text. The egress
+// client's own total budget expiry satisfies errors.Is(err,
+// context.DeadlineExceeded) too (net/http transport.go, client.go), so it
+// renders the same way: the budget is a deadline. Every other transport
+// error keeps the message it was given.
 func transportMessage(err error) string {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return context.DeadlineExceeded.Error()

@@ -220,7 +220,13 @@ type Engine struct {
 	Enabled bool
 }
 
-// ConfigBody renders a SearXNG /config response. Stub: not implemented.
+// ConfigBody renders a SearXNG /config response: the version verbatim, the
+// upstream limiter object (whose enabled field is the payload bool),
+// public_instance, and the engine list, each entry {name, enabled} in the
+// given order. It also carries what the client must drop by not decoding
+// it: top-level extras (brand, default_locale, search) and per-engine
+// extras (categories, tokens, paging, safe_search, and limiter's
+// botdetection).
 func ConfigBody(version string, limiter, publicInstance bool, engines []Engine) string {
 	var b strings.Builder
 	b.WriteString(`{"version":`)
