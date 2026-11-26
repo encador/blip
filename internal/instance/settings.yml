@@ -1,0 +1,20 @@
+use_default_settings: true
+
+general:
+  instance_name: "blip"
+  # wikipedia, wikidata, openstreetmap refuse to register without this
+  contact_url: "https://example.invalid/contact"
+
+search:
+  formats: [html, json]   # stock is [html] → 403 on format=json
+  autocomplete: ""
+
+server:
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  base_url: false
+
+outgoing:
+  request_timeout: 3.0
+  max_request_timeout: 10.0

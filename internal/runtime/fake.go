@@ -42,6 +42,7 @@ type Fake struct {
 	nextErr    error
 	nextID     int
 	nextPort   int
+	published  int // the port the next zero-HostPort Create publishes
 }
 
 // Name reports "fake", which no real backend uses.
@@ -57,6 +58,17 @@ func (f *Fake) Seed(container Container) {
 		f.order = append(f.order, container.ID)
 	}
 	f.containers[container.ID] = copyContainer(container)
+}
+
+// Publish wires the next Create's daemon-picked port to port: a Create with
+// a zero Spec.HostPort publishes port on Start instead of the Fake's own
+// sequence. It is one-shot — the next zero-HostPort Create resumes the
+// sequence. The instance tests use it to hand the flow the loopback port
+// their healthz server listens on.
+func (f *Fake) Publish(port int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.published = port
 }
 
 // Fail makes every subsequent op fail with err; Fail(op, nil) clears the
@@ -197,8 +209,13 @@ func (f *Fake) Create(_ context.Context, spec Spec) (string, error) {
 		HostPort: spec.HostPort,
 	}
 	if spec.HostPort == 0 {
-		f.nextPort++
-		f.pending[id] = 32768 + f.nextPort - 1
+		if f.published != 0 {
+			f.pending[id] = f.published
+			f.published = 0
+		} else {
+			f.nextPort++
+			f.pending[id] = 32768 + f.nextPort - 1
+		}
 	}
 	f.containers[id] = copyContainer(container)
 	f.order = append(f.order, id)

@@ -1,0 +1,1859 @@
+package instance
+
+// `instance up` (DESIGN §9–§10), frozen by job 0137 from architect job 0123
+// task 3. The implementation does not exist yet: this file is red until the
+// writer lands `Up`, the embedded settings file and the Fake's Publish hook.
+//
+// Every case rides runtime.Fake plus testutil's healthz server — no live
+// container, no daemon, no network. The frozen Backend surface is the only
+// seam: the Fake's call log is the evidence for "did this" and, far more
+// often, "never did that".
+//
+// Measured before freezing (job 0137's scratch probe, never committed): the
+// Fake numbers its created containers fake-1, fake-2…; a zero HostPort is
+// held pending until Start; Create on a name another container still holds
+// answers the 409 shape ("engine status 409: container name … is already in
+// use"), which is case 15; Fake.Remove drops the container's recorded env;
+// the testutil server records path and User-Agent of every request; and a
+// cold start's own Start of the fresh container is unavoidable (Create leaves
+// it stopped and only Start publishes the port), which is why case 9's pin
+// reads "never starts the recorded container" — see the note there.
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/encador/blip/internal/build"
+	"github.com/encador/blip/internal/runtime"
+	"github.com/encador/blip/internal/state"
+	"github.com/encador/blip/internal/testutil"
+)
+
+// The label and name shapes DESIGN §3.1 pins. They are spelled here rather
+// than imported so the test states the contract itself.
+const (
+	testLabelOwner    = "com.blip.searxng"
+	testLabelImage    = "com.blip.image"
+	testLabelSettings = "com.blip.settings-sha256"
+)
+
+// The pinned image refs: §9's default, and case 8's `--image`.
+const (
+	testDefaultImage = "docker.io/searxng/searxng:2026.11.23-a7163d091"
+	testOtherImage   = "docker.io/searxng/searxng:9.9.9"
+)
+
+// testEmbeddedSettings is the bytes `internal/instance/settings.yml` holds
+// (DESIGN §10 verbatim, one trailing newline, no leading blank line). The
+// settings file on disk, the settings-sha256 label and the "hand edits are
+// overwritten" cases all compare against it.
+var testEmbeddedSettings = []byte(`use_default_settings: true
+
+general:
+  instance_name: "blip"
+  # wikipedia, wikidata, openstreetmap refuse to register without this
+  contact_url: "https://example.invalid/contact"
+
+search:
+  formats: [html, json]   # stock is [html] → 403 on format=json
+  autocomplete: ""
+
+server:
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  base_url: false
+
+outgoing:
+  request_timeout: 3.0
+  max_request_timeout: 10.0
+`)
+
+// testInstanceEnv is the isolated environment one Up case runs in: the three XDG
+// paths blip resolves (state dir, runtime dir, TMPDIR) all point inside one
+// temp dir, so two cases and two Ups never share a file.
+type testInstanceEnv struct {
+	stateHome  string // XDG_STATE_HOME
+	runtimeDir string // XDG_RUNTIME_DIR
+}
+
+// testNewInstanceEnv points XDG_STATE_HOME, XDG_RUNTIME_DIR and TMPDIR at fresh
+// subdirectories of one temp dir and restores all three at cleanup.
+func testNewInstanceEnv(t *testing.T) testInstanceEnv {
+	t.Helper()
+	base := t.TempDir()
+	env := testInstanceEnv{
+		stateHome:  filepath.Join(base, "state"),
+		runtimeDir: filepath.Join(base, "run"),
+	}
+	for _, dir := range []string{env.stateHome, env.runtimeDir, filepath.Join(base, "tmp")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("create %s: %v", dir, err)
+		}
+	}
+	t.Setenv("XDG_STATE_HOME", env.stateHome)
+	t.Setenv("XDG_RUNTIME_DIR", env.runtimeDir)
+	t.Setenv("TMPDIR", filepath.Join(base, "tmp"))
+	return env
+}
+
+// stateDir is `$XDG_STATE_HOME/blip`, the only directory up may write to.
+func (e testInstanceEnv) stateDir() string { return filepath.Join(e.stateHome, "blip") }
+
+// statePath is `$XDG_STATE_HOME/blip/instance.json`.
+func (e testInstanceEnv) statePath() string { return filepath.Join(e.stateDir(), "instance.json") }
+
+// settingsPath is `$XDG_STATE_HOME/blip/settings.yml`.
+func (e testInstanceEnv) settingsPath() string { return filepath.Join(e.stateDir(), "settings.yml") }
+
+// testUidLabel is the value of the owner label and the container name suffix:
+// `os.Getuid()` in decimal.
+func testUidLabel() string { return strconv.Itoa(os.Getuid()) }
+
+// testContainerName is DESIGN §3.1's container name for this user.
+func testContainerName() string { return "blip-searxng-" + testUidLabel() }
+
+// testUrlFor is the URL line `up` prints for a published loopback port.
+func testUrlFor(port int) string { return fmt.Sprintf("http://127.0.0.1:%d", port) }
+
+// testSettingsSHA256 is the hex digest the `com.blip.settings-sha256` label
+// carries: the embedded settings bytes, never the file's.
+func testSettingsSHA256() string {
+	sum := sha256.Sum256(testEmbeddedSettings)
+	return hex.EncodeToString(sum[:])
+}
+
+// testStartHealthz starts the fake SearXNG that answers `/healthz` 200 and
+// returns it; `testPortOf` reads the port the Fake must publish.
+func testStartHealthz(t *testing.T) *testutil.SearXNG {
+	t.Helper()
+	s := testutil.Start(t)
+	s.RespondHealthz(200)
+	return s
+}
+
+// testPortOf is the loopback port the testutil server listens on.
+func testPortOf(t *testing.T, s *testutil.SearXNG) int {
+	t.Helper()
+	u := strings.TrimPrefix(s.URL, "http://127.0.0.1:")
+	port, err := strconv.Atoi(u)
+	if err != nil {
+		t.Fatalf("testutil URL %q carries no loopback port: %v", s.URL, err)
+	}
+	return port
+}
+
+// testSeedBlip seeds a container carrying the label set a healthy blip container
+// has, with the given liveness and published port.
+func testSeedBlip(t *testing.T, f *runtime.Fake, id string, running bool, port int, image, settings string) {
+	t.Helper()
+	f.Seed(runtime.Container{
+		ID:       id,
+		Name:     testContainerName(),
+		Image:    image,
+		Labels:   testBlipLabels(image, settings),
+		Running:  running,
+		HostPort: port,
+	})
+}
+
+// testBlipLabels is the label set `up` verifies: the owner, the image ref it
+// created from and the embedded settings' digest.
+func testBlipLabels(image, settings string) map[string]string {
+	return map[string]string{
+		testLabelOwner:    testUidLabel(),
+		testLabelImage:    image,
+		testLabelSettings: settings,
+	}
+}
+
+// testWriteFile writes data to path as mode, creating parent directories.
+func testWriteFile(t *testing.T, path string, data []byte, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("create %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, data, mode); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+// testWriteState writes a state record the way a previous `up` would have.
+func testWriteState(t *testing.T, path string, inst state.Instance) {
+	t.Helper()
+	data, err := json.Marshal(inst)
+	if err != nil {
+		t.Fatalf("encode state: %v", err)
+	}
+	testWriteFile(t, path, data, 0o600)
+}
+
+// testAgeFile pins path's testMtime an hour into the past, so "not rewritten" and
+// "rewritten" are distinguishable without depending on clock resolution.
+func testAgeFile(t *testing.T, path string) time.Time {
+	t.Helper()
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatalf("age %s: %v", path, err)
+	}
+	return old
+}
+
+// testMtime is path's modification time.
+func testMtime(t *testing.T, path string) time.Time {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	return info.ModTime()
+}
+
+// testPerm is path's permission bits.
+func testPerm(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	return info.Mode().Perm()
+}
+
+// testRunUp runs Up with a background context and returns its exit code and both
+// streams.
+func testRunUp(t *testing.T, opts UpOptions) (code int, stdout, stderr string) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	code = Up(context.Background(), opts, &out, &errb)
+	return code, out.String(), errb.String()
+}
+
+// testWantFailure asserts a failed `up`: the exit code, nothing on stdout, and
+// exactly one stderr error object carrying code. It returns the message, for
+// cases that pin its wording.
+func testWantFailure(t *testing.T, got int, stdout, stderr string, exit int, code string) string {
+	t.Helper()
+	if got != exit {
+		t.Fatalf("exit %d, want %d; stdout %q; stderr %q", got, exit, stdout, stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("a failed up printed to stdout: %q", stdout)
+	}
+	gotCode, message := testStderrError(t, stderr)
+	if gotCode != code {
+		t.Fatalf("error code %q, want %q; stderr %q", gotCode, code, stderr)
+	}
+	return message
+}
+
+// testStderrLines splits stderr into its lines, dropping the final newline only.
+func testStderrLines(stderr string) []string {
+	return strings.Split(strings.TrimSuffix(stderr, "\n"), "\n")
+}
+
+// testStderrError decodes stderr's error objects: every line starting with "{" is
+// the single-line JSON object of DESIGN §3, and exactly one of them must be
+// present. It returns that object's code and message.
+func testStderrError(t *testing.T, stderr string) (code, message string) {
+	t.Helper()
+	found := 0
+	for _, line := range testStderrLines(stderr) {
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var payload struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(line), &payload); err != nil {
+			t.Fatalf("stderr error line is not single-line JSON: %q: %v", line, err)
+		}
+		if payload.Error.Code == "" {
+			t.Fatalf("stderr error object carries no code: %q", line)
+		}
+		code, message = payload.Error.Code, payload.Error.Message
+		found++
+	}
+	if found != 1 {
+		t.Fatalf("stderr carries %d JSON error objects, want exactly one: %q", found, stderr)
+	}
+	return code, message
+}
+
+// testHasLine reports whether stderr carries want as a whole line, verbatim.
+func testHasLine(stderr, want string) bool {
+	for _, line := range testStderrLines(stderr) {
+		if line == want {
+			return true
+		}
+	}
+	return false
+}
+
+// testOnlyLabelled asserts exactly one container carries the owner label and
+// returns its id.
+func testOnlyLabelled(t *testing.T, f *runtime.Fake) string {
+	t.Helper()
+	ids, err := f.ListByLabel(context.Background(), testLabelOwner, testUidLabel())
+	if err != nil {
+		t.Fatalf("list labelled containers: %v", err)
+	}
+	if len(ids) != 1 {
+		t.Fatalf("labelled containers %v, want exactly one", ids)
+	}
+	return ids[0]
+}
+
+// testNoLabelled asserts no container carries the owner label.
+func testNoLabelled(t *testing.T, f *runtime.Fake) {
+	t.Helper()
+	ids, err := f.ListByLabel(context.Background(), testLabelOwner, testUidLabel())
+	if err != nil {
+		t.Fatalf("list labelled containers: %v", err)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("labelled containers %v, want none", ids)
+	}
+}
+
+// testCallLog renders the Fake's calls as "op", "op:id", "pull:<ref>" or
+// "create:<name>", so an order assertion reads like the case line.
+func testCallLog(calls []runtime.Call) []string {
+	log := make([]string, len(calls))
+	for i, call := range calls {
+		entry := call.Op
+		switch {
+		case call.Op == "pull":
+			entry += ":" + call.Image
+		case call.Op == "create":
+			entry += ":" + call.Spec.Name
+		case call.ID != "":
+			entry += ":" + call.ID
+		}
+		log[i] = entry
+	}
+	return log
+}
+
+// testIndexOf is the position of want in log, or -1.
+func testIndexOf(log []string, want string) int {
+	for i, entry := range log {
+		if entry == want {
+			return i
+		}
+	}
+	return -1
+}
+
+// testCountOp counts the calls with op.
+func testCountOp(calls []runtime.Call, op string) int {
+	n := 0
+	for _, call := range calls {
+		if call.Op == op {
+			n++
+		}
+	}
+	return n
+}
+
+// testMutations returns the mutation operations (create, start, stop, remove) the
+// Fake recorded, in order.
+func testMutations(calls []runtime.Call) []string {
+	var out []string
+	for _, call := range calls {
+		switch call.Op {
+		case "create", "start", "stop", "remove":
+			out = append(out, call.Op)
+		}
+	}
+	return out
+}
+
+// testWantNoMutations asserts the flow mutated nothing: no create, start, stop or
+// remove.
+func testWantNoMutations(t *testing.T, f *runtime.Fake) {
+	t.Helper()
+	if got := testMutations(f.Calls()); len(got) != 0 {
+		t.Fatalf("mutation calls %v, want none", got)
+	}
+}
+
+// testWantRecreate asserts the recorded order stop(seeded), remove(seeded), then
+// create — the recreate order DESIGN §9–§10 pins, with the settings write
+// between the remove and the create.
+func testWantRecreate(t *testing.T, f *runtime.Fake, seeded string) []string {
+	t.Helper()
+	log := testCallLog(f.Calls())
+	stop := testIndexOf(log, "stop:"+seeded)
+	remove := testIndexOf(log, "remove:"+seeded)
+	create := testIndexOf(log, "create:"+testContainerName())
+	if stop < 0 || remove < 0 || create < 0 {
+		t.Fatalf("call log %v lacks stop(%s), remove(%s) or create", log, seeded, seeded)
+	}
+	if !(stop < remove && remove < create) {
+		t.Fatalf("call log %v, want stop(%s) before remove(%s) before create", log, seeded, seeded)
+	}
+	return log
+}
+
+// testWaitFor polls cond until it holds or within elapses.
+func testWaitFor(t *testing.T, what string, within time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %v waiting for %s", within, what)
+}
+
+// testAwaitCode waits for one Up result.
+func testAwaitCode(t *testing.T, what string, done <-chan int, within time.Duration) int {
+	t.Helper()
+	select {
+	case code := <-done:
+		return code
+	case <-time.After(within):
+		t.Fatalf("timed out after %v waiting for %s", within, what)
+		return -1
+	}
+}
+
+// Case 1: cold start end-to-end.
+func TestUpColdStart(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+
+	// stdout is exactly the URL line.
+	want := testUrlFor(port)
+	if stdout != want+"\n" {
+		t.Fatalf("stdout %q, want %q", stdout, want+"\n")
+	}
+
+	// The created container: exactly one, running, published on the healthz
+	// port, carrying the three labels and a fresh secret.
+	created := testOnlyLabelled(t, fake)
+	container, err := fake.Inspect(context.Background(), created)
+	if err != nil {
+		t.Fatalf("inspect created container: %v", err)
+	}
+	if !container.Running {
+		t.Fatalf("created container %s is not running", created)
+	}
+	if container.HostPort != port {
+		t.Fatalf("created container publishes port %d, want the healthz port %d", container.HostPort, port)
+	}
+	if container.Name != testContainerName() {
+		t.Fatalf("created container name %q, want %q", container.Name, testContainerName())
+	}
+	if got := container.Labels[testLabelImage]; got != testDefaultImage {
+		t.Fatalf("image label %q, want the pinned default %q", got, testDefaultImage)
+	}
+	if got := container.Labels[testLabelSettings]; got != testSettingsSHA256() {
+		t.Fatalf("settings label %q, want the embedded bytes' sha256 %q", got, testSettingsSHA256())
+	}
+	if got := container.Labels[testLabelOwner]; got != testUidLabel() {
+		t.Fatalf("owner label %q, want %q", got, testUidLabel())
+	}
+	secret := fake.Env(created)["SEARXNG_SECRET"]
+	if secret == "" {
+		t.Fatalf("created env carries no SEARXNG_SECRET: %v", fake.Env(created))
+	}
+
+	// The state record: five keys, url == the printed line, version == the
+	// image ref, backend == the Fake's name.
+	inst, err := state.Load(env.statePath())
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if inst.URL != want {
+		t.Fatalf("state url %q, want the printed %q", inst.URL, want)
+	}
+	if inst.ContainerID != created {
+		t.Fatalf("state container_id %q, want the created %q", inst.ContainerID, created)
+	}
+	if inst.Backend != "fake" {
+		t.Fatalf("state backend %q, want %q", inst.Backend, "fake")
+	}
+	if inst.Version != testDefaultImage {
+		t.Fatalf("state version %q, want the image ref %q", inst.Version, testDefaultImage)
+	}
+	if got := testPerm(t, env.statePath()); got != 0o600 {
+		t.Fatalf("state file mode %o, want 0600", got)
+	}
+
+	// The state dir holds the record and the settings file, nothing else (no
+	// temp residue from an atomic write).
+	entries, err := os.ReadDir(env.stateDir())
+	if err != nil {
+		t.Fatalf("read %s: %v", env.stateDir(), err)
+	}
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	if strings.Join(names, ",") != "instance.json,settings.yml" {
+		t.Fatalf("state dir entries %v, want [instance.json settings.yml]", names)
+	}
+
+	// The settings file: the embedded bytes, 0644.
+	settings, err := os.ReadFile(env.settingsPath())
+	if err != nil {
+		t.Fatalf("read settings: %v", err)
+	}
+	if !bytes.Equal(settings, testEmbeddedSettings) {
+		t.Fatalf("settings file %q, want the embedded bytes %q", settings, testEmbeddedSettings)
+	}
+	if got := testPerm(t, env.settingsPath()); got != 0o644 {
+		t.Fatalf("settings file mode %o, want 0644", got)
+	}
+
+	// The secret is env-only: never in the state file, never in the settings.
+	stateBytes, err := os.ReadFile(env.statePath())
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	if bytes.Contains(stateBytes, []byte(secret)) {
+		t.Fatalf("state file carries the SEARXNG_SECRET value")
+	}
+	if bytes.Contains(settings, []byte(secret)) {
+		t.Fatalf("settings file carries the SEARXNG_SECRET value")
+	}
+
+	// Pull progress is forwarded verbatim: the Fake writes "Pulling <ref>".
+	if !testHasLine(stderr, "Pulling "+testDefaultImage) {
+		t.Fatalf("stderr lacks the pull progress line; got %q", stderr)
+	}
+	if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != testDefaultImage {
+		t.Fatalf("pulled %v, want [%s]", pulled, testDefaultImage)
+	}
+
+	// The readiness poll recorded a blip request, and it is the only kind of
+	// dial this flow makes: the testutil server on 127.0.0.1 answered it.
+	requests := s.Requests()
+	if len(requests) == 0 {
+		t.Fatal("the healthz server recorded no request")
+	}
+	healthz := 0
+	for _, request := range requests {
+		if !strings.HasSuffix(request.Path, "/healthz") {
+			t.Fatalf("recorded a non-healthz request %q", request.Path)
+		}
+		if request.UserAgent != "blip/"+build.Version {
+			t.Fatalf("healthz User-Agent %q, want %q", request.UserAgent, "blip/"+build.Version)
+		}
+		healthz++
+	}
+	if healthz == 0 {
+		t.Fatal("the poll recorded no /healthz request")
+	}
+}
+
+// Case 2: the secret is fresh at every create.
+func TestUpFreshSecrets(t *testing.T) {
+	testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+
+	if code, _, stderr := testRunUp(t, UpOptions{Backend: fake}); code != 0 {
+		t.Fatalf("first up: exit %d, want 0; stderr %q", code, stderr)
+	}
+	first := testOnlyLabelled(t, fake)
+	firstSecret := fake.Env(first)["SEARXNG_SECRET"]
+	if firstSecret == "" {
+		t.Fatalf("first container carries no SEARXNG_SECRET")
+	}
+
+	// A new Fake with the first container removed: state present, container
+	// gone, no labelled container -> cold start again.
+	if err := fake.Remove(context.Background(), first); err != nil {
+		t.Fatalf("remove first container: %v", err)
+	}
+	fake.Publish(port)
+
+	if code, _, stderr := testRunUp(t, UpOptions{Backend: fake}); code != 0 {
+		t.Fatalf("second up: exit %d, want 0; stderr %q", code, stderr)
+	}
+	second := testOnlyLabelled(t, fake)
+	if second == first {
+		t.Fatalf("the second cold start reused container %s", first)
+	}
+	secondSecret := fake.Env(second)["SEARXNG_SECRET"]
+	if secondSecret == "" {
+		t.Fatalf("second container carries no SEARXNG_SECRET")
+	}
+	if firstSecret == secondSecret {
+		t.Fatalf("both cold starts used the same SEARXNG_SECRET %q", firstSecret)
+	}
+}
+
+// Case 3: a healthy, agreeing container is left alone.
+func TestUpIdempotent(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: "seeded-1",
+		Backend:     "fake",
+		Version:     testDefaultImage,
+		StartedAt:   time.Now().UTC(),
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	old := testAgeFile(t, env.settingsPath())
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+
+	// Zero mutation calls: list and inspect only.
+	testWantNoMutations(t, fake)
+	for _, call := range fake.Calls() {
+		if call.Op != "list" && call.Op != "inspect" {
+			t.Fatalf("call log %v carries a non-read operation", testCallLog(fake.Calls()))
+		}
+	}
+
+	// And the settings file was not touched.
+	if got := testMtime(t, env.settingsPath()); !got.Equal(old) {
+		t.Fatalf("settings testMtime moved to %v, want the untouched %v", got, old)
+	}
+}
+
+// Case 4: a labelled container without state is never adopted.
+func TestUpAdoptRefused(t *testing.T) {
+	testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, "orphan-1", true, 41000, testDefaultImage, testSettingsSHA256())
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	message := testWantFailure(t, code, stdout, stderr, 5, "adopt_refused")
+	if !strings.Contains(message, "blip instance down") {
+		t.Fatalf("adopt_refused message %q does not name `blip instance down`", message)
+	}
+	testWantNoMutations(t, fake)
+}
+
+// Case 5: every state/container disagreement is exit 5 state_mismatch with no
+// mutation.
+func TestUpStateMismatch(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, env testInstanceEnv, fake *runtime.Fake, port int)
+	}{
+		{
+			// The recorded id resolves to a container without our label.
+			name: "unlabelled recorded id",
+			setup: func(t *testing.T, env testInstanceEnv, fake *runtime.Fake, port int) {
+				fake.Seed(runtime.Container{ID: "unlabelled-1", Name: "someone-elses", Running: true, HostPort: port})
+				testWriteState(t, env.statePath(), state.Instance{
+					URL:         testUrlFor(port),
+					ContainerID: "unlabelled-1",
+					Backend:     "fake",
+					Version:     testDefaultImage,
+				})
+			},
+		},
+		{
+			// Labels agree, container runs, but the state url's port is not
+			// the published one.
+			name: "state url port differs",
+			setup: func(t *testing.T, env testInstanceEnv, fake *runtime.Fake, port int) {
+				testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+				testWriteState(t, env.statePath(), state.Instance{
+					URL:         testUrlFor(port + 1),
+					ContainerID: "seeded-1",
+					Backend:     "fake",
+					Version:     testDefaultImage,
+				})
+			},
+		},
+		{
+			// The recorded container is there, plus a labelled leftover that
+			// is not it.
+			name: "leftover labelled container",
+			setup: func(t *testing.T, env testInstanceEnv, fake *runtime.Fake, port int) {
+				testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+				testSeedBlip(t, fake, "leftover-2", true, port+1, testDefaultImage, testSettingsSHA256())
+				testWriteState(t, env.statePath(), state.Instance{
+					URL:         testUrlFor(port),
+					ContainerID: "seeded-1",
+					Backend:     "fake",
+					Version:     testDefaultImage,
+				})
+			},
+		},
+		{
+			// A malformed state file is refused, never overwritten.
+			name: "malformed state file",
+			setup: func(t *testing.T, env testInstanceEnv, fake *runtime.Fake, port int) {
+				testWriteFile(t, env.statePath(), []byte("{"), 0o600)
+			},
+		},
+		{
+			// A readable record without container_id/backend cannot be
+			// verified.
+			name: "incomplete state record",
+			setup: func(t *testing.T, env testInstanceEnv, fake *runtime.Fake, port int) {
+				testWriteFile(t, env.statePath(), []byte(`{"url":"`+testUrlFor(port)+`"}`), 0o600)
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testStartHealthz(t)
+			port := testPortOf(t, s)
+			fake := &runtime.Fake{}
+			tc.setup(t, env, fake, port)
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+			testWantFailure(t, code, stdout, stderr, 5, "state_mismatch")
+			testWantNoMutations(t, fake)
+		})
+	}
+}
+
+// Case 6: state present, container gone, no labelled container -> cold start.
+func TestUpStaleStateColdStarts(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port + 1),
+		ContainerID: "gone",
+		Backend:     "fake",
+		Version:     testDefaultImage,
+	})
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+	if creates := testCountOp(fake.Calls(), "create"); creates != 1 {
+		t.Fatalf("%d creates, want one: %v", creates, testCallLog(fake.Calls()))
+	}
+
+	// The stale record is overwritten with the new id.
+	inst, err := state.Load(env.statePath())
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	created := testOnlyLabelled(t, fake)
+	if inst.ContainerID != created {
+		t.Fatalf("state container_id %q, want the recreated %q", inst.ContainerID, created)
+	}
+	if inst.ContainerID == "gone" {
+		t.Fatal("the stale container_id survived the cold start")
+	}
+}
+
+// Case 7: a settings-sha256 label mismatch recreates, writing the settings
+// file after the remove.
+func TestUpSettingsLabelMismatchRecreates(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, strings.Repeat("0", 64))
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: "seeded-1",
+		Backend:     "fake",
+		Version:     testDefaultImage,
+	})
+	// Hand-edited settings: differing bytes, so a rewrite is observable.
+	testWriteFile(t, env.settingsPath(), []byte("use_default_settings: false\n"), 0o644)
+	testAgeFile(t, env.settingsPath())
+	fake.Publish(port)
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+	testWantRecreate(t, fake, "seeded-1")
+
+	// The settings file now carries the embedded bytes, 0644.
+	settings, err := os.ReadFile(env.settingsPath())
+	if err != nil {
+		t.Fatalf("read settings: %v", err)
+	}
+	if !bytes.Equal(settings, testEmbeddedSettings) {
+		t.Fatalf("settings file %q, want the embedded bytes", settings)
+	}
+	if got := testPerm(t, env.settingsPath()); got != 0o644 {
+		t.Fatalf("settings file mode %o, want 0644", got)
+	}
+
+	// The recreated container carries the correct sha label.
+	recreated := testOnlyLabelled(t, fake)
+	if recreated == "seeded-1" {
+		t.Fatalf("the seeded container survived, want a recreate")
+	}
+	container, err := fake.Inspect(context.Background(), recreated)
+	if err != nil {
+		t.Fatalf("inspect recreated container: %v", err)
+	}
+	if got := container.Labels[testLabelSettings]; got != testSettingsSHA256() {
+		t.Fatalf("recreated settings label %q, want %q", got, testSettingsSHA256())
+	}
+}
+
+// Case 8: an image label mismatch with a different --image recreates from the
+// passed ref (the container carries the pinned default, `--image` names
+// docker.io/searxng/searxng:9.9.9).
+func TestUpImageMismatchRecreates(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: "seeded-1",
+		Backend:     "fake",
+		Version:     testDefaultImage,
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	fake.Publish(port)
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake, Image: testOtherImage})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+	testWantRecreate(t, fake, "seeded-1")
+
+	recreated := testOnlyLabelled(t, fake)
+	container, err := fake.Inspect(context.Background(), recreated)
+	if err != nil {
+		t.Fatalf("inspect recreated container: %v", err)
+	}
+	if got := container.Labels[testLabelImage]; got != testOtherImage {
+		t.Fatalf("recreated image label %q, want the passed ref %q", got, testOtherImage)
+	}
+	inst, err := state.Load(env.statePath())
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if inst.Version != testOtherImage {
+		t.Fatalf("state version %q, want the passed ref %q", inst.Version, testOtherImage)
+	}
+}
+
+// Case 9: labels match but the container is stopped -> stop, remove, cold
+// start, and the recorded container is never started.
+//
+// The case line's parenthetical ("the calls contain no start op at all")
+// cannot hold against the Fake: Create adds a stopped container and only
+// Start publishes its port, so a cold start must start the *fresh* container
+// (measured, job 0137's scratch probe). What is pinned here is the pin's
+// subject: a single-run container is never restarted, so the recorded one is
+// stopped and removed, never started.
+func TestUpStoppedContainerRecreates(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, "seeded-1", false, port, testDefaultImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: "seeded-1",
+		Backend:     "fake",
+		Version:     testDefaultImage,
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	fake.Publish(port)
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+	testWantRecreate(t, fake, "seeded-1")
+	for _, call := range fake.Calls() {
+		if call.Op == "start" && call.ID == "seeded-1" {
+			t.Fatalf("the flow started the recorded stopped container: %v", testCallLog(fake.Calls()))
+		}
+	}
+	// The cold start's own container is the one that was started.
+	recreated := testOnlyLabelled(t, fake)
+	if recreated == "seeded-1" {
+		t.Fatalf("the stopped container survived, want a recreate")
+	}
+	if testCountOp(fake.Calls(), "start") != 1 {
+		t.Fatalf("start calls %v, want exactly one (the fresh container)", testCallLog(fake.Calls()))
+	}
+}
+
+// Case 10: the settings file is written only when its bytes differ.
+func TestUpSettingsCompare(t *testing.T) {
+	cases := []struct {
+		name      string
+		disk      []byte
+		wantWrite bool
+	}{
+		{name: "equal bytes are left alone", disk: testEmbeddedSettings, wantWrite: false},
+		{name: "differing bytes are overwritten", disk: []byte("use_default_settings: false\n"), wantWrite: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testStartHealthz(t)
+			port := testPortOf(t, s)
+			fake := &runtime.Fake{}
+			fake.Publish(port)
+			testWriteFile(t, env.settingsPath(), tc.disk, 0o644)
+			old := testAgeFile(t, env.settingsPath())
+
+			code, _, stderr := testRunUp(t, UpOptions{Backend: fake})
+			if code != 0 {
+				t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+			}
+			settings, err := os.ReadFile(env.settingsPath())
+			if err != nil {
+				t.Fatalf("read settings: %v", err)
+			}
+			if !bytes.Equal(settings, testEmbeddedSettings) {
+				t.Fatalf("settings file %q, want the embedded bytes", settings)
+			}
+			if got := testPerm(t, env.settingsPath()); got != 0o644 {
+				t.Fatalf("settings file mode %o, want 0644", got)
+			}
+			moved := !testMtime(t, env.settingsPath()).Equal(old)
+			if moved != tc.wantWrite {
+				t.Fatalf("settings rewritten = %v, want %v (testMtime %v, was %v)", moved, tc.wantWrite, testMtime(t, env.settingsPath()), old)
+			}
+		})
+	}
+}
+
+// Case 11: two 500s then a 200 still exit 0.
+func TestUpHealthzFlakyThenReady(t *testing.T) {
+	testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	port := testPortOf(t, s)
+	var attempts int32
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&attempts, 1) <= 2 {
+			w.WriteHeader(500)
+			return
+		}
+		w.WriteHeader(200)
+	})
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+	if got := atomic.LoadInt32(&attempts); got < 3 {
+		t.Fatalf("healthz saw %d requests, want at least the two failures and the success", got)
+	}
+}
+
+// Case 12: the readiness ceiling is the caller's context too.
+func TestUpReadinessTimeout(t *testing.T) {
+	testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	s.RespondHealthz(500)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var out, errb bytes.Buffer
+	code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+	testWantFailure(t, code, out.String(), errb.String(), 4, "start_failed")
+
+	// A failed up leaves no container.
+	testNoLabelled(t, fake)
+}
+
+// Case 13: a pull failure is exit 4 pull_failed with nothing created.
+func TestUpPullFailure(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+	fake.Fail("pull", errors.New("registry unreachable"))
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	testWantFailure(t, code, stdout, stderr, 4, "pull_failed")
+	if creates := testCountOp(fake.Calls(), "create"); creates != 0 {
+		t.Fatalf("%d creates after a failed pull, want none: %v", creates, testCallLog(fake.Calls()))
+	}
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s exists after a failed pull (stat err %v)", env.statePath(), err)
+	}
+}
+
+// Case 14: a create failure is exit 4 start_failed with no state.
+func TestUpCreateFailure(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+	fake.Fail("create", errors.New("engine said no"))
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	testWantFailure(t, code, stdout, stderr, 4, "start_failed")
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s exists after a failed create (stat err %v)", env.statePath(), err)
+	}
+}
+
+// Case 15: the Fake's 409-shaped name conflict is the cold start's create
+// failure (task 1 pinned Create's conflict; this is the flow's answer).
+func TestUpNameConflict(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+	// An unlabelled container already holds the flow's name.
+	fake.Seed(runtime.Container{ID: "squatter", Name: testContainerName(), Running: true, HostPort: 0})
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	testWantFailure(t, code, stdout, stderr, 4, "start_failed")
+	if creates := testCountOp(fake.Calls(), "create"); creates != 1 {
+		t.Fatalf("%d create attempts, want exactly the one that hit the conflict: %v", creates, testCallLog(fake.Calls()))
+	}
+	// Nothing the flow created survives.
+	testNoLabelled(t, fake)
+	if _, err := fake.Inspect(context.Background(), "squatter"); err != nil {
+		t.Fatalf("the squatter container is gone: %v", err)
+	}
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s exists after a name conflict (stat err %v)", env.statePath(), err)
+	}
+}
+
+// Case 16: the lock is blocking — a second up serialises after the first and
+// then finds the container healthy, creating nothing.
+func TestUpLockSerialises(t *testing.T) {
+	testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	port := testPortOf(t, s)
+	gate := make(chan struct{})
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		<-gate
+		w.WriteHeader(200)
+	})
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+
+	var firstOut, firstErr bytes.Buffer
+	firstDone := make(chan int, 1)
+	go func() {
+		firstDone <- Up(context.Background(), UpOptions{Backend: fake}, &firstOut, &firstErr)
+	}()
+
+	// Wait until the first up is inside its poll, holding the lock.
+	testWaitFor(t, "the first up's healthz request", 10*time.Second, func() bool {
+		return len(s.Requests()) >= 1
+	})
+
+	var secondOut, secondErr bytes.Buffer
+	secondDone := make(chan int, 1)
+	go func() {
+		secondDone <- Up(context.Background(), UpOptions{Backend: fake}, &secondOut, &secondErr)
+	}()
+
+	// The second up cannot finish while the first holds the lock.
+	select {
+	case code := <-secondDone:
+		t.Fatalf("the second up returned %d while the first held the lock; stderr %q", code, secondErr.String())
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	close(gate)
+	if code := testAwaitCode(t, "the first up", firstDone, 30*time.Second); code != 0 {
+		t.Fatalf("first up exit %d, want 0; stderr %q", code, firstErr.String())
+	}
+	if code := testAwaitCode(t, "the second up", secondDone, 30*time.Second); code != 0 {
+		t.Fatalf("second up exit %d, want 0; stderr %q", code, secondErr.String())
+	}
+	if firstOut.String() != testUrlFor(port)+"\n" {
+		t.Fatalf("first up stdout %q, want the URL line", firstOut.String())
+	}
+	if secondOut.String() != testUrlFor(port)+"\n" {
+		t.Fatalf("second up stdout %q, want the URL line", secondOut.String())
+	}
+
+	// One container for both: the second run only inspected.
+	calls := fake.Calls()
+	if creates := testCountOp(calls, "create"); creates != 1 {
+		t.Fatalf("%d creates across both runs, want one: %v", creates, testCallLog(calls))
+	}
+	for _, call := range calls {
+		if call.Op == "stop" || call.Op == "remove" {
+			t.Fatalf("a mutation the second run should not need: %v", testCallLog(calls))
+		}
+	}
+}
+
+// Case 17: a running but unhealthy container is recreated, and when the fresh
+// one also fails the poll the flow ends 4 start_failed with no container left.
+func TestUpUnhealthyRecreates(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	s.RespondHealthz(500)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: "seeded-1",
+		Backend:     "fake",
+		Version:     testDefaultImage,
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	fake.Publish(port)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var out, errb bytes.Buffer
+	code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+	testWantFailure(t, code, out.String(), errb.String(), 4, "start_failed")
+
+	// The unhealthy container went first, then the fresh one was created and
+	// also removed: nothing is left under the label.
+	log := testCallLog(fake.Calls())
+	stop := testIndexOf(log, "stop:seeded-1")
+	remove := testIndexOf(log, "remove:seeded-1")
+	create := testIndexOf(log, "create:"+testContainerName())
+	if stop < 0 || remove < 0 || create < 0 || !(stop < remove && remove < create) {
+		t.Fatalf("call log %v, want stop/remove of the seeded container before the create", log)
+	}
+	testNoLabelled(t, fake)
+}
+
+// The stderr shape pin: whatever fails, the error is the single-line JSON
+// object of DESIGN §3, and the text around it (pull progress) stays text.
+func TestUpErrorsAreJSONObjects(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(t *testing.T) (code int, stdout, stderr string)
+		code string
+	}{
+		{
+			name: "pull progress then a create failure",
+			run: func(t *testing.T) (int, string, string) {
+				testNewInstanceEnv(t)
+				s := testStartHealthz(t)
+				port := testPortOf(t, s)
+				fake := &runtime.Fake{}
+				fake.Publish(port)
+				fake.Fail("create", errors.New("engine said no"))
+				return testRunUp(t, UpOptions{Backend: fake})
+			},
+			code: "start_failed",
+		},
+		{
+			name: "adoption refused",
+			run: func(t *testing.T) (int, string, string) {
+				testNewInstanceEnv(t)
+				fake := &runtime.Fake{}
+				testSeedBlip(t, fake, "orphan-1", true, 41000, testDefaultImage, testSettingsSHA256())
+				return testRunUp(t, UpOptions{Backend: fake})
+			},
+			code: "adopt_refused",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, _, stderr := tc.run(t)
+			if code == 0 {
+				t.Fatalf("exit 0, want a failure carrying %q", tc.code)
+			}
+			gotCode, message := testStderrError(t, stderr)
+			if gotCode != tc.code {
+				t.Fatalf("error code %q, want %q; stderr %q", gotCode, tc.code, stderr)
+			}
+			if message == "" {
+				t.Fatalf("error object %q carries no message", stderr)
+			}
+			// Nothing but the error object's line may look like JSON, and the
+			// object is the last line.
+			lines := testStderrLines(stderr)
+			for _, line := range lines[:len(lines)-1] {
+				if strings.HasPrefix(line, "{") {
+					t.Fatalf("a non-final stderr line is JSON: %q", line)
+				}
+			}
+			if !strings.HasPrefix(lines[len(lines)-1], "{") {
+				t.Fatalf("the error object is not stderr's last line: %q", stderr)
+			}
+		})
+	}
+}
+
+// Pin 1 (job 0140): cleanup is best-effort. The readiness-failure cleanup's
+// stop failing must not skip the remove: a stop that returns before the
+// remove leaves a labelled container with no state record, and the next up
+// refuses it as adopt_refused.
+func TestUpCleanupBestEffort(t *testing.T) {
+	testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	s.RespondHealthz(500)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+	fake.Fail("stop", errors.New("engine said no"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var out, errb bytes.Buffer
+	code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+	testWantFailure(t, code, out.String(), errb.String(), 4, "start_failed")
+
+	// The stop was attempted and is the one the injection failed; the remove
+	// must happen anyway.
+	calls := fake.Calls()
+	if stops := testCountOp(calls, "stop"); stops != 1 {
+		t.Fatalf("%d stop calls, want the cleanup's single one: %v", stops, testCallLog(calls))
+	}
+	// A failed up leaves no container.
+	testNoLabelled(t, fake)
+}
+
+// testCtxGuardBackend is a runtime.Backend that answers an already-cancelled
+// or expired context before the call for the two cleanup ops, the way a real
+// engine client does, and forwards every other op to the Fake untouched. The
+// Fake ignores ctx, so the guard is the only way the suite can express a
+// backend that honours it.
+type testCtxGuardBackend struct {
+	backend runtime.Backend
+}
+
+func (b testCtxGuardBackend) Name() string { return b.backend.Name() }
+
+func (b testCtxGuardBackend) ListByLabel(ctx context.Context, key, value string) ([]string, error) {
+	return b.backend.ListByLabel(ctx, key, value)
+}
+
+func (b testCtxGuardBackend) Inspect(ctx context.Context, id string) (runtime.Container, error) {
+	return b.backend.Inspect(ctx, id)
+}
+
+func (b testCtxGuardBackend) Pull(ctx context.Context, image string, progress io.Writer) error {
+	return b.backend.Pull(ctx, image, progress)
+}
+
+func (b testCtxGuardBackend) Create(ctx context.Context, spec runtime.Spec) (string, error) {
+	return b.backend.Create(ctx, spec)
+}
+
+func (b testCtxGuardBackend) Start(ctx context.Context, id string) error {
+	return b.backend.Start(ctx, id)
+}
+
+// Stop and Remove are the cleanup ops the guard covers: a dead caller context
+// fails them before the Fake ever sees them.
+func (b testCtxGuardBackend) Stop(ctx context.Context, id string, seconds int) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("fake: stop %s: %w", id, err)
+	}
+	return b.backend.Stop(ctx, id, seconds)
+}
+
+func (b testCtxGuardBackend) Remove(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("fake: remove %s: %w", id, err)
+	}
+	return b.backend.Remove(ctx, id)
+}
+
+// Pin 2 (job 0140): the readiness-failure cleanup survives a cancelled caller
+// context. The cleanup runs on the caller's ctx, which is dead by the time the
+// poll gives up, so a backend that honours ctx fails both the stop and the
+// remove and the started container is left labelled. The flow must clean up on
+// a context the cancellation does not reach (context.WithoutCancel-shaped).
+func TestUpCleanupSurvivesCancelledContext(t *testing.T) {
+	testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	s.RespondHealthz(500)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var out, errb bytes.Buffer
+	code := Up(ctx, UpOptions{Backend: testCtxGuardBackend{backend: fake}}, &out, &errb)
+	testWantFailure(t, code, out.String(), errb.String(), 4, "start_failed")
+
+	// The caller's context is dead, so the Fake saw neither stop nor remove:
+	// nothing but a cancellation-free cleanup context can reach them.
+	if err := ctx.Err(); err == nil {
+		t.Fatal("the failed up returned with the caller's context still live")
+	}
+	// A failed up leaves no container, even for a backend that honours ctx.
+	testNoLabelled(t, fake)
+}
+
+// Pin 3 (job 0140): the settings file's 0644 is enforced on rewrite, not only
+// at create. os.WriteFile's mode applies only when the file is created, so a
+// pre-existing 0600 file rewritten on a byte difference would stay 0600.
+func TestUpSettingsModeOnRewrite(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+	// Differing bytes at 0600: the cold start rewrites the file.
+	testWriteFile(t, env.settingsPath(), []byte("use_default_settings: false\n"), 0o600)
+	if got := testPerm(t, env.settingsPath()); got != 0o600 {
+		t.Fatalf("seeded settings mode %o, want 0600", got)
+	}
+
+	code, _, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	settings, err := os.ReadFile(env.settingsPath())
+	if err != nil {
+		t.Fatalf("read settings: %v", err)
+	}
+	if !bytes.Equal(settings, testEmbeddedSettings) {
+		t.Fatalf("settings file %q, want the embedded bytes", settings)
+	}
+	// The mode the rewrite owes the file, not the mode create-time handed out.
+	if got := testPerm(t, env.settingsPath()); got != 0o644 {
+		t.Fatalf("settings file mode %o, want 0644", got)
+	}
+}
+
+// Pin 4 (job 0140): a stopped container's vanished port is a recreate, not a
+// state mismatch. A real daemon reports no HostPort for a stopped container,
+// so comparing the state url port before the Running check would answer exit 5
+// where §9 pins stop/remove/cold start.
+func TestUpStoppedVanishedPortRecreates(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	// A stopped container whose port reads 0, labels matching, and a state
+	// record that still names the port it published while it ran.
+	testSeedBlip(t, fake, "seeded-1", false, 0, testDefaultImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: "seeded-1",
+		Backend:     "fake",
+		Version:     testDefaultImage,
+	})
+	fake.Publish(port)
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+	testWantRecreate(t, fake, "seeded-1")
+	recreated := testOnlyLabelled(t, fake)
+	if recreated == "seeded-1" {
+		t.Fatal("the stopped container survived, want a recreate")
+	}
+}
+
+// Pin 5 (job 0140): the registered settings_write code, at a cold start whose
+// settings path cannot be written. A directory where settings.yml belongs
+// makes the read fail with something other than ErrNotExist, so the write is
+// refused before the pull and the create.
+func TestUpSettingsWriteFails(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+	if err := os.MkdirAll(env.settingsPath(), 0o755); err != nil {
+		t.Fatalf("create %s as a directory: %v", env.settingsPath(), err)
+	}
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	testWantFailure(t, code, stdout, stderr, 5, "settings_write")
+	if pulls := testCountOp(fake.Calls(), "pull"); pulls != 0 {
+		t.Fatalf("%d pulls, want none: the settings write precedes them: %v", pulls, testCallLog(fake.Calls()))
+	}
+	if creates := testCountOp(fake.Calls(), "create"); creates != 0 {
+		t.Fatalf("%d creates, want none: the settings write precedes them: %v", creates, testCallLog(fake.Calls()))
+	}
+}
+
+// Pin 1 (job 0144): a post-start inspect failure cleans up the container it
+// already started. Start succeeds and the read-back Inspect fails; the
+// started container must be stopped before it is removed, because a real
+// daemon answers the remove of a running container with a 409 and the
+// container would then leak to the next up as adopt_refused.
+func TestUpPostStartInspectFailureCleansUp(t *testing.T) {
+	testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+	fake.Fail("inspect", errors.New("engine said no"))
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	testWantFailure(t, code, stdout, stderr, 4, "runtime_error")
+
+	// The container the flow created and started, from the Fake's own log:
+	// Start is the only call that carries its generated id.
+	calls := fake.Calls()
+	log := testCallLog(calls)
+	started := ""
+	starts := 0
+	for _, call := range calls {
+		if call.Op == "start" {
+			started, starts = call.ID, starts+1
+		}
+	}
+	if starts != 1 {
+		t.Fatalf("%d start calls, want the cold start's single one: %v", starts, log)
+	}
+
+	// The started container was stopped and then removed, in that order.
+	stop := testIndexOf(log, "stop:"+started)
+	remove := testIndexOf(log, "remove:"+started)
+	if stop < 0 || remove < 0 {
+		t.Fatalf("call log %v, want a stop and a remove of the started container %s", log, started)
+	}
+	if stop > remove {
+		t.Fatalf("call log %v, want the stop of %s before its remove", log, started)
+	}
+
+	// A failed up leaves no container.
+	testNoLabelled(t, fake)
+}
+
+// Pin 2 (job 0144): an unparseable state url behind the Running gate. A
+// running container whose labels agree and whose state url names no port is
+// exit 5 state_mismatch with no mutation; the same container stopped with the
+// port a real daemon reports (0) is a recreate, not a mismatch.
+func TestUpUnparseableStateURL(t *testing.T) {
+	cases := []struct {
+		name     string
+		running  bool
+		hostPort int
+	}{
+		{name: "running container", running: true, hostPort: 41000},
+		{name: "stopped container with no published port", running: false, hostPort: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testStartHealthz(t)
+			port := testPortOf(t, s)
+			fake := &runtime.Fake{}
+			testSeedBlip(t, fake, "seeded-1", tc.running, tc.hostPort, testDefaultImage, testSettingsSHA256())
+			testWriteState(t, env.statePath(), state.Instance{
+				URL:         "not-a-url",
+				ContainerID: "seeded-1",
+				Backend:     "fake",
+				Version:     testDefaultImage,
+			})
+			fake.Publish(port)
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+			if tc.running {
+				// No port can be read from the state url, so a running
+				// container cannot be verified.
+				testWantFailure(t, code, stdout, stderr, 5, "state_mismatch")
+				testWantNoMutations(t, fake)
+				return
+			}
+
+			// Stopped: the state url's port is not compared, so the flow
+			// recreates instead of refusing the record.
+			if code != 0 {
+				t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+			}
+			if stdout != testUrlFor(port)+"\n" {
+				t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+			}
+			testWantRecreate(t, fake, "seeded-1")
+		})
+	}
+}
+
+// Pin 3 (job 0144): a cleanup whose stop and remove both fail is not silent.
+// The only JSON object on stderr is the start_failed error, every other line
+// is plain text, and a plain-text line after that object names the labelled
+// container the failed up left behind. That line must come from the failed
+// cleanup itself, not from the earlier "starting container" notice, so a line
+// before the error object does not satisfy the pin — against the current tree
+// (silent cleanup) this case is red.
+func TestUpCleanupFailureNamesLeftover(t *testing.T) {
+	testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	s.RespondHealthz(500)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+	fake.Fail("stop", errors.New("engine said no"))
+	fake.Fail("remove", errors.New("engine said no"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var out, errb bytes.Buffer
+	code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+	stderr := errb.String()
+	testWantFailure(t, code, out.String(), stderr, 4, "start_failed")
+
+	// Decode every stderr line: exactly one is a JSON object, the rest are
+	// plain text. Remember where the object sits: cleanup's own line comes
+	// after it, and the earlier pull/starting notices do not count.
+	lines := testStderrLines(stderr)
+	objects := 0
+	objectAt := -1
+	for i, line := range lines {
+		var object map[string]any
+		if err := json.Unmarshal([]byte(line), &object); err == nil {
+			objects++
+			objectAt = i
+		}
+	}
+	if objects != 1 {
+		t.Fatalf("stderr carries %d JSON objects, want exactly one: %q", objects, stderr)
+	}
+
+	// Both cleanup ops failed, so the created container is still there, and
+	// a plain-text line after the error object must name it.
+	leftover := testOnlyLabelled(t, fake)
+	named := false
+	for _, line := range lines[objectAt+1:] {
+		if strings.Contains(line, leftover) {
+			named = true
+		}
+	}
+	if !named {
+		t.Fatalf("no plain-text stderr line after the error object names the leftover container %s; stderr %q", leftover, stderr)
+	}
+}
+
+// testAfterObjectLines splits stderr into its lines and returns those after
+// the single-line JSON error object, which must be present exactly once. It is
+// the "after the object" shape pins 1–3 of job 0147 assert on: a plain-text
+// line there comes from the failed cleanup, not from the flow's earlier pull,
+// create and start notices.
+func testAfterObjectLines(t *testing.T, stderr string) []string {
+	t.Helper()
+	lines := testStderrLines(stderr)
+	objects := 0
+	objectAt := -1
+	for i, line := range lines {
+		var object map[string]any
+		if err := json.Unmarshal([]byte(line), &object); err == nil {
+			objects++
+			objectAt = i
+		}
+	}
+	if objects != 1 {
+		t.Fatalf("stderr carries %d JSON objects, want exactly one: %q", objects, stderr)
+	}
+	return lines[objectAt+1:]
+}
+
+// testCreatedID returns the id of the container the flow created and started,
+// from the Fake's own log: Start is the only call the flow makes that carries
+// the generated id.
+func testCreatedID(t *testing.T, f *runtime.Fake) string {
+	t.Helper()
+	calls := f.Calls()
+	created := ""
+	for _, call := range calls {
+		if call.Op == "start" {
+			created = call.ID
+		}
+	}
+	if created == "" {
+		t.Fatalf("call log %v carries no start of the created container", testCallLog(calls))
+	}
+	return created
+}
+
+// Pin 1 (job 0147): a cold start whose Start fails names the container its
+// refused removal left behind. Start answers an error, so that path removes
+// the created container quietly, with no stop; when the removal is refused
+// too, a labelled container survives with no state record and the next up
+// answers adopt_refused with no hint of it. The failure is the single
+// start_failed object, and a plain-text line after it names the leftover —
+// the same after-the-object shape pin 3 of job 0144 pins for the cleanup
+// path. Against the current tree (removeQuietly, silent) this case is red.
+func TestUpStartFailureNamesLeftover(t *testing.T) {
+	testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+	fake.Fail("start", errors.New("engine said no"))
+	fake.Fail("remove", errors.New("engine said no"))
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	testWantFailure(t, code, stdout, stderr, 4, "start_failed")
+
+	// The created container is still there under the label: the refused
+	// remove left it, and it is the container the flow started.
+	created := testCreatedID(t, fake)
+	if leftover := testOnlyLabelled(t, fake); leftover != created {
+		t.Fatalf("labelled container %s, want the created %s", leftover, created)
+	}
+
+	// A plain-text line after the error object names it, so the next up's
+	// adopt_refused is traceable to this failure.
+	named := false
+	for _, line := range testAfterObjectLines(t, stderr) {
+		if strings.Contains(line, created) {
+			named = true
+		}
+	}
+	if !named {
+		t.Fatalf("no plain-text stderr line after the error object names the leftover container %s; stderr %q", created, stderr)
+	}
+}
+
+// Pin 2 (job 0147): the leftover line is truthful. The flow records a
+// leftover on any non-NotFound cleanup error and never clears it, so a
+// cleanup whose remove did remove the container still claims it "may have
+// been left behind". Rows 2a and 2b pin one cleanup composition's stderr
+// shape each: exit 4 with the row's code, nothing left under the label, and no
+// line after the error object naming the created container — a container the
+// remove did remove is not a leftover.
+//
+// Row 2c is already-gone tolerance: the stop and the remove both answer
+// NotFound, so neither reports a notice and nothing is named as a leftover.
+// The injected errors fire before the Fake mutates its state, so the created
+// container stays labelled as a fixture artefact; the row asserts the stderr
+// silence, not the label.
+func TestUpCleanupLeftoverIsTruthful(t *testing.T) {
+	cases := []struct {
+		name       string
+		healthz    int
+		fail       map[string]error
+		code       string
+		wantNotice []string // cleanup notices, %s the created id
+		// skipLabel drops the labelled-container assertion for a row whose
+		// fixture cannot produce the case's container state through the Fake.
+		skipLabel bool
+		// forbidAfter, when set, replaces the created-id check: no line after
+		// the error object may carry any of these cleanup words.
+		forbidAfter []string
+	}{
+		{
+			// The poll gives up, the stop fails and the remove succeeds:
+			// the container is gone, so no leftover line may follow.
+			name:    "stop fails, remove succeeds",
+			healthz: 500,
+			fail:    map[string]error{"stop": errors.New("engine said no")},
+			code:    "start_failed",
+		},
+		{
+			// Post-start inspect fails and both cleanup ops succeed: the
+			// stopped and removed notices are the whole cleanup report.
+			name:       "post-start inspect fails, stop and remove succeed",
+			healthz:    200,
+			fail:       map[string]error{"inspect": errors.New("engine said no")},
+			code:       "runtime_error",
+			wantNotice: []string{"blip: stopped container %s", "blip: removed container %s"},
+		},
+		{
+			// The poll gives up and both cleanup ops answer NotFound: the
+			// container is already gone, so no stopped, removed or leftover
+			// line may follow the error object.
+			name:    "stop and remove answer NotFound",
+			healthz: 500,
+			fail: map[string]error{
+				"stop":   fmt.Errorf("fake: stop: %w", runtime.NotFound),
+				"remove": fmt.Errorf("fake: remove: %w", runtime.NotFound),
+			},
+			code:        "start_failed",
+			skipLabel:   true,
+			forbidAfter: []string{"stopped", "removed", "left behind"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testNewInstanceEnv(t)
+			s := testutil.Start(t)
+			s.RespondHealthz(tc.healthz)
+			port := testPortOf(t, s)
+			fake := &runtime.Fake{}
+			fake.Publish(port)
+			for op, err := range tc.fail {
+				fake.Fail(op, err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			var out, errb bytes.Buffer
+			code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+			stderr := errb.String()
+			testWantFailure(t, code, out.String(), stderr, 4, tc.code)
+
+			created := testCreatedID(t, fake)
+			for _, format := range tc.wantNotice {
+				if want := fmt.Sprintf(format, created); !testHasLine(stderr, want) {
+					t.Fatalf("stderr %q lacks the notice %q", stderr, want)
+				}
+			}
+
+			// No plain-text line after the error object names the container:
+			// whatever the cleanup did, it did not leave one behind. A row
+			// with forbidAfter asserts the words directly instead, since its
+			// fixture never removes the container.
+			for _, line := range testAfterObjectLines(t, stderr) {
+				if len(tc.forbidAfter) > 0 {
+					for _, word := range tc.forbidAfter {
+						if strings.Contains(line, word) {
+							t.Fatalf("a plain-text line after the error object reports %q: %q; stderr %q", word, line, stderr)
+						}
+					}
+					continue
+				}
+				if strings.Contains(line, created) {
+					t.Fatalf("a plain-text line after the error object names container %s: %q; stderr %q", created, line, stderr)
+				}
+			}
+
+			// And nothing carries the label afterwards.
+			if !tc.skipLabel {
+				testNoLabelled(t, fake)
+			}
+		})
+	}
+}
+
+// Pin (follow-up to review 0149): the post-start inspect-failure site names
+// the container its refused removal left behind, the way the readiness-poll
+// and Start-failure sites do. Start succeeds, the read-back Inspect fails, the
+// stop succeeds and the remove is refused: the failure is the single
+// runtime_error object, the created container survives under the label, and a
+// plain-text line after the error object names it.
+func TestUpInspectFailureNamesLeftover(t *testing.T) {
+	testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+	fake.Fail("inspect", errors.New("engine said no"))
+	fake.Fail("remove", errors.New("engine said no"))
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	testWantFailure(t, code, stdout, stderr, 4, "runtime_error")
+
+	// The refused remove left the created container behind under the label.
+	created := testCreatedID(t, fake)
+	if leftover := testOnlyLabelled(t, fake); leftover != created {
+		t.Fatalf("labelled container %s, want the created %s", leftover, created)
+	}
+
+	// A plain-text line after the error object names it, so the next up's
+	// adopt_refused is traceable to this failure.
+	named := false
+	for _, line := range testAfterObjectLines(t, stderr) {
+		if strings.Contains(line, created) {
+			named = true
+		}
+	}
+	if !named {
+		t.Fatalf("no plain-text stderr line after the error object names the leftover container %s; stderr %q", created, stderr)
+	}
+}
+
+// Pin 3 (job 0147): a healthz that accepts the connection and never answers
+// is bounded by the caller's deadline, not by the 2 s attempt budget. The
+// attempt clamp takes the earlier of its own budget and the remaining
+// ceiling, and the caller's context is the attempt's parent, so a ~1 s
+// deadline ends the poll at ~1 s; the cleanup then stops and removes the
+// container it already started.
+func TestUpHangingHealthzHonoursCallerDeadline(t *testing.T) {
+	testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	// The handler parks and never answers. It is released at cleanup, before
+	// the server's own Close, which waits for every handler to return.
+	gate := make(chan struct{})
+	t.Cleanup(func() { close(gate) })
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		<-gate
+	})
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var out, errb bytes.Buffer
+	began := time.Now()
+	code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+	elapsed := time.Since(began)
+	testWantFailure(t, code, out.String(), errb.String(), 4, "start_failed")
+
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("up took %v with a 1s caller deadline, want under 1.5s: the hanging attempt is not bounded by the caller", elapsed)
+	}
+
+	// The started container was stopped and then removed afterwards.
+	created := testCreatedID(t, fake)
+	log := testCallLog(fake.Calls())
+	stop := testIndexOf(log, "stop:"+created)
+	remove := testIndexOf(log, "remove:"+created)
+	if stop < 0 || remove < 0 || stop > remove {
+		t.Fatalf("call log %v, want a stop of %s before its remove", log, created)
+	}
+	testNoLabelled(t, fake)
+}
