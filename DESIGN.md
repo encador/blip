@@ -351,10 +351,15 @@ engines costs 10–25 s.
 2026-11-25, DECISIONS): `state.invalid` — offline, the state file exists but
 is unusable (unreadable, malformed, no url, or a url that is not a usable
 http(s) URL — v1's whole definition; container-vs-state checks are M6's);
-`config.unreadable` — with `--probe`, `/config` is not a usable response,
-and then `version`/`limiter`/`public_instance`/`engines` are omitted;
-`settings.formats` — the preflight answered 403; `search.unavailable` — the
-preflight failed otherwise. Unreachable is not a problem entry (`reachable:
+`config.unreadable` — with `--probe`, `/config` is not a usable
+response: non-2xx, undecodable, or without `engines` as a non-null
+array (the probe candidates — the M2 `results`-key precedent, pinned
+2026-11-25 DECISIONS; `version`/`limiter`/`public_instance` decode as
+found), and then `version`/`limiter`/`public_instance`/`engines` are
+omitted; `settings.formats` — the preflight answered 403;
+`search.unavailable` — the preflight failed otherwise: non-2xx, or a
+body unusable as a search response under M2's `results`-key rules —
+the preflight, never the per-engine probe, owns body usability. Unreachable is not a problem entry (`reachable:
 false` carries it) and a failed engine is not a problem entry (`engines[].ok`
 carries it) — but both flip `ok` and the exit. `problems` and `engines` are
 never null: empty arrays.
