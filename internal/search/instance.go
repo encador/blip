@@ -235,14 +235,18 @@ func Probe(ctx context.Context, base, name string) (res ProbeResult) {
 // (DESIGN §8): one GET /search?q=blip-doctor&format=json with no engines
 // parameter. A 403 is KindFormatRefused; any other non-2xx (3xx included,
 // never followed) is KindHTTPError; a transport error, a bad base URL or a
-// 2xx body unusable as a search response is KindUnreachable. Usability
-// reuses search.Do's results steps verbatim: the raw results-key probe, so a
-// body without the upstream results spelling, or a null one, is a failure,
-// and then the unmarshal of that raw value into []rawResult — search.Do's own
-// results decode — so a wrongly shaped value ({"results":5}) and an entry no
-// search result can be ({"results":[1,"x"]}) are failures too. The preflight
-// never checks unresponsive_engines, and never caps or sanitises: the decoded
-// list is discarded, only its decodability matters.
+// 2xx body that fails the results-key checks below is KindUnreachable.
+// Usability reuses search.Do's results steps verbatim, and nothing else: the
+// raw results-key probe, so a body without the upstream results spelling, or
+// a null one, is a failure, and then the unmarshal of that raw value into
+// []rawResult — search.Do's own results decode — so a wrongly shaped value
+// ({"results":5}) and an entry no search result can be ({"results":[1,"x"]})
+// are failures too. That narrower scope is deliberate: search.Do's
+// rawEnvelope decode, which additionally rejects a 2xx whose
+// unresponsive_engines or query is wrongly shaped, is not mirrored here, so
+// such a body passes the preflight. The preflight never checks
+// unresponsive_engines, and never caps or sanitises: the decoded list is
+// discarded, only its decodability matters.
 func Preflight(ctx context.Context, base string) error {
 	values := url.Values{}
 	values.Set("q", "blip-doctor")
