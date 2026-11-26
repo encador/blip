@@ -231,6 +231,47 @@ func Probe(ctx context.Context, base, name string) (res ProbeResult) {
 	return res
 }
 
+// Preflight checks that the instance answers a format=json search at all
+// (DESIGN §8): one GET /search?q=blip-doctor&format=json with no engines
+// parameter. A 403 is KindFormatRefused; any other non-2xx (3xx included,
+// never followed) is KindHTTPError; a transport error, a bad base URL or a
+// 2xx body unusable as a search response is KindUnreachable. Usability
+// reuses search.Do's raw results-key probe, so a body without the upstream
+// results spelling, or a null one, is a failure. The preflight never checks
+// unresponsive_engines and never caps or decodes the result list.
+func Preflight(ctx context.Context, base string) error {
+	values := url.Values{}
+	values.Set("q", "blip-doctor")
+	values.Set("format", "json")
+
+	endpoint, host, err := instanceURL(base, "/search", values)
+	if err != nil {
+		return &Error{Kind: KindUnreachable}
+	}
+
+	resp, err := instanceGet(ctx, endpoint, host, probeDialTimeout, probeTotalTimeout)
+	if err != nil {
+		return &Error{Kind: KindUnreachable}
+	}
+	defer resp.Body.Close()
+
+	switch {
+	case resp.StatusCode == http.StatusForbidden:
+		return &Error{Kind: KindFormatRefused}
+	case resp.StatusCode < 200 || resp.StatusCode > 299:
+		return &Error{Kind: KindHTTPError, Status: resp.StatusCode}
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return &Error{Kind: KindUnreachable}
+	}
+	if _, ok := resultsValue(body); !ok {
+		return &Error{Kind: KindUnreachable}
+	}
+	return nil
+}
+
 // instanceURL builds <base><path> with values as the query and returns the
 // instance host the egress rule is built from. The base rules are
 // searchURL's: http or https only, a host is required, and a trailing

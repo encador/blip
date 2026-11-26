@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,9 +16,13 @@ import (
 	"github.com/encador/blip/internal/state"
 )
 
-// codeStateInvalid is doctor's offline state problem (DESIGN §8's closed
-// problem registry).
-const codeStateInvalid = "state.invalid"
+// doctor's problem codes, from DESIGN §8's closed registry.
+const (
+	codeStateInvalid      = "state.invalid"
+	codeConfigUnreadable  = "config.unreadable"
+	codeSettingsFormats   = "settings.formats"
+	codeSearchUnavailable = "search.unavailable"
+)
 
 // doctorUsage is the doctor-specific help text (always text, exit 0). It
 // names the probe flags, and keeps a Commands section because the shared
@@ -55,18 +60,35 @@ type doctorProblem struct {
 	Message string `json:"message"`
 }
 
+// doctorEngine is one engines[] entry: the /config candidate's name and
+// enabled value, the probe's outcome and raw result count, its error (null
+// when ok, never omitted) and the whole request's wall time.
+type doctorEngine struct {
+	Name      string  `json:"name"`
+	Enabled   bool    `json:"enabled"`
+	OK        bool    `json:"ok"`
+	Results   int     `json:"results"`
+	Error     *string `json:"error"`
+	LatencyMS int     `json:"latency_ms"`
+}
+
 // doctorPayload is doctor's output object, in the frozen field order
-// (DESIGN §8). The probe-only keys version, limiter, public_instance and
-// engines come after instance and before problems when --probe fills them;
-// offline they are absent from the struct entirely, so they cannot leak into
-// the offline bytes.
+// (DESIGN §8). The probe-only keys version, limiter and public_instance sit
+// between instance and problems, engines after problems. Each is a pointer
+// with omitempty: nil is omitted, a non-nil pointer always emits — so an
+// empty version, a false limiter and an empty engines list still appear
+// whenever /config was read, and the offline bytes are unchanged.
 type doctorPayload struct {
-	OK        bool            `json:"ok"`
-	URL       *string         `json:"url"`
-	Source    *string         `json:"source"`
-	Reachable bool            `json:"reachable"`
-	Instance  *state.Instance `json:"instance"`
-	Problems  []doctorProblem `json:"problems"`
+	OK             bool            `json:"ok"`
+	URL            *string         `json:"url"`
+	Source         *string         `json:"source"`
+	Reachable      bool            `json:"reachable"`
+	Instance       *state.Instance `json:"instance"`
+	Version        *string         `json:"version,omitempty"`
+	Limiter        *bool           `json:"limiter,omitempty"`
+	PublicInstance *bool           `json:"public_instance,omitempty"`
+	Problems       []doctorProblem `json:"problems"`
+	Engines        *[]doctorEngine `json:"engines,omitempty"`
 }
 
 // runDoctor implements `blip doctor`'s offline flow (DESIGN §8). globalURL is
@@ -128,13 +150,6 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 		return fail(stderr, codeInvalidFlag, fmt.Sprintf("doctor takes no positional arguments: %q", fs.Args()[0]))
 	}
 
-	// The probe flow (search.Config, the preflight and per-engine probes) is
-	// task 3's; until then --probe is the M1 not-implemented stub, placed
-	// after the argument rules and before any state read or dial.
-	if *probe {
-		return notImplemented(stderr, "doctor --probe")
-	}
-
 	// The state read precedes the unconfigured decision: an unusable file is
 	// a finding even when nothing else is configured. Its own url's usability
 	// is reported but no longer gates the dial: the dial is the resolved
@@ -164,13 +179,65 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 		urlOut, sourceOut = &base, &source
 	}
 	payload := doctorPayload{
-		OK:        reachable && len(problems) == 0,
 		URL:       urlOut,
 		Source:    sourceOut,
 		Reachable: reachable,
 		Instance:  instance,
-		Problems:  problems,
 	}
+
+	// The probe path runs after the shared state read, the resolution and the
+	// /healthz dial, so the offline problems ride the probe payload. An
+	// unreachable instance (or nothing usable dialled) ends the diagnosis
+	// before /config: the payload stays offline-shaped and the exit is 4.
+	probing := *probe && dialled && reachable
+	enginesOK := true
+	if probing {
+		cfg, cfgErr := search.Config(ctx, base)
+		if cfgErr != nil {
+			problems = append(problems, doctorProblem{Code: codeConfigUnreadable, Message: cfgErr.Error()})
+		} else {
+			payload.Version = &cfg.Version
+			payload.Limiter = &cfg.Limiter
+			payload.PublicInstance = &cfg.PublicInstance
+
+			selected, unknown := doctorProbeSet(cfg, *engines, enginesChanged, *allEngines)
+			if unknown != "" {
+				return fail(stderr, codeInvalidFlag, fmt.Sprintf("invalid --engines: unknown engine %q", unknown))
+			}
+
+			entries := []doctorEngine{}
+			if preflightErr := search.Preflight(ctx, base); preflightErr != nil {
+				problemCode := codeSearchUnavailable
+				var searchErr *search.Error
+				if errors.As(preflightErr, &searchErr) && searchErr.Kind == search.KindFormatRefused {
+					problemCode = codeSettingsFormats
+				}
+				problems = append(problems, doctorProblem{Code: problemCode, Message: preflightErr.Error()})
+			} else {
+				for _, candidate := range selected {
+					res := search.Probe(ctx, base, candidate.Name)
+					entry := doctorEngine{
+						Name:      candidate.Name,
+						Enabled:   candidate.Enabled,
+						OK:        res.OK,
+						Results:   res.Results,
+						LatencyMS: res.LatencyMS,
+					}
+					if !res.OK {
+						reason := res.Error
+						entry.Error = &reason
+						enginesOK = false
+					}
+					entries = append(entries, entry)
+				}
+			}
+			payload.Engines = &entries
+		}
+	}
+
+	payload.OK = reachable && len(problems) == 0 && enginesOK
+	payload.Problems = problems
+
 	rendered, err := json.Marshal(payload)
 	if err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
@@ -178,9 +245,20 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 	fmt.Fprintf(stdout, "%s\n", rendered)
 
 	// The findings are the payload; the exit code carries the severity.
-	// Unreachable (4) wins over problems (5) when there was a base to dial;
-	// with no dial, a state finding is exit 5.
+	// Under --probe an unreachable instance is exit 4 and wins over the
+	// problems the payload carries; otherwise a problem or a failed engine is
+	// exit 5. Offline, unreachable (4) wins over problems (5) when there was
+	// a base to dial; with no dial, a state finding is exit 5.
 	switch {
+	case *probe:
+		switch {
+		case !probing:
+			return exitNoConfig
+		case payload.OK:
+			return exitOK
+		default:
+			return exitUpstream
+		}
 	case payload.OK:
 		return exitOK
 	case dialled && !reachable:
@@ -190,6 +268,46 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 	default:
 		return exitNoConfig
 	}
+}
+
+// doctorProbeSet selects the engines to probe from the full /config candidate
+// list, in /config order (DESIGN §8). A named set (`--engines`, trimmed) wins
+// over `--all-engines`, and selects names from the full list regardless of
+// enabled; `--all-engines` takes every candidate; the default takes the
+// enabled ones. An unknown name is returned so the caller can report it as
+// an argument error before any probe request.
+func doctorProbeSet(cfg *search.InstanceConfig, named []string, namedSet, all bool) ([]search.InstanceEngine, string) {
+	selected := make([]search.InstanceEngine, 0, len(cfg.Engines))
+
+	if namedSet {
+		wanted := make(map[string]bool, len(named))
+		for _, name := range named {
+			wanted[strings.TrimSpace(name)] = true
+		}
+		known := make(map[string]bool, len(cfg.Engines))
+		for _, engine := range cfg.Engines {
+			known[engine.Name] = true
+		}
+		for _, name := range named {
+			trimmed := strings.TrimSpace(name)
+			if !known[trimmed] {
+				return nil, trimmed
+			}
+		}
+		for _, engine := range cfg.Engines {
+			if wanted[engine.Name] {
+				selected = append(selected, engine)
+			}
+		}
+		return selected, ""
+	}
+
+	for _, engine := range cfg.Engines {
+		if all || engine.Enabled {
+			selected = append(selected, engine)
+		}
+	}
+	return selected, ""
 }
 
 // readDoctorState loads the instance record, distinguishing absence from
