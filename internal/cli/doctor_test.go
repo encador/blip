@@ -486,3 +486,176 @@ func TestDoctorHelp(t *testing.T) {
 		t.Fatalf("doctor --help wrote to stderr: %q", errb.String())
 	}
 }
+
+// Job 0105 — pins adjudicated by the runner from review 0104. In the review's
+// numbering these are cases 1–4; review case 5 (a state url of "http://") was
+// discarded as a pure composition of case 8's usable-http(s) rule.
+
+// Pin 1 (review case 1, expected values corrected) — a malformed state file
+// plus a healthy --url: a non-url state problem does not suppress the
+// diagnoses. Exit 5, exactly one state.invalid problem, url the flag value,
+// source "flag", reachable true (the flag base is dialled), instance null,
+// stderr empty, and the fake recorded exactly one request, to /healthz.
+func TestDoctorMalformedStateWithHealthyFlagURL(t *testing.T) {
+	dir := isolateConfigEnv(t)
+	s := testutil.Start(t)
+	s.RespondHealthz(200)
+	writeDoctorState(t, dir, "garbage")
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "doctor", "--url", s.URL)
+	if code != 5 {
+		t.Fatalf("doctor --url <fake> with a malformed state file: exit code %d, want 5", code)
+	}
+	raw := decodeDoctorRaw(t, out.String())
+	payload := decodeDoctorPayload(t, out.String())
+	wantOneProblem(t, payload, "state.invalid")
+	if payload.URL == nil || *payload.URL != s.URL {
+		t.Fatalf("url = %v, want the flag value %q", payload.URL, s.URL)
+	}
+	if payload.Source == nil || *payload.Source != "flag" {
+		t.Fatalf("source = %v, want \"flag\"", payload.Source)
+	}
+	if !payload.Reachable {
+		t.Fatalf("reachable = false, want true (the usable flag base is dialled; the state problem rides the payload)")
+	}
+	wantNullKey(t, raw, "instance")
+	if errb.Len() != 0 {
+		t.Fatalf("doctor wrote to stderr: %q (the findings are the payload)", errb.String())
+	}
+	requests := s.Requests()
+	if len(requests) != 1 {
+		t.Fatalf("the fake recorded %d requests, want exactly one (/healthz)", len(requests))
+	}
+	if requests[0].Path != "/healthz" {
+		t.Fatalf("the one request was to %q, want /healthz", requests[0].Path)
+	}
+}
+
+// Pin 2 (review finding 2) — a state url of "not a url" plus a healthy --url:
+// the usable flag base is dialled and the state problem rides the payload.
+// Exit 5, exactly one state.invalid problem, instance null, reachable true,
+// and the fake recorded exactly one request, to /healthz. Expected to fail
+// against the current code, which reports reachable:false and never dials.
+func TestDoctorStateNotAURLWithHealthyFlagURL(t *testing.T) {
+	dir := isolateConfigEnv(t)
+	s := testutil.Start(t)
+	s.RespondHealthz(200)
+	writeDoctorState(t, dir, doctorRecord(t, "not a url"))
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "doctor", "--url", s.URL)
+	if code != 5 {
+		t.Fatalf(`doctor --url <fake> with state url "not a url": exit code %d, want 5`, code)
+	}
+	raw := decodeDoctorRaw(t, out.String())
+	payload := decodeDoctorPayload(t, out.String())
+	wantOneProblem(t, payload, "state.invalid")
+	wantNullKey(t, raw, "instance")
+	if !payload.Reachable {
+		t.Fatalf("reachable = false, want true (the usable flag base is dialled; the state problem rides the payload)")
+	}
+	requests := s.Requests()
+	if len(requests) != 1 {
+		t.Fatalf("the fake recorded %d requests, want exactly one (/healthz)", len(requests))
+	}
+	if requests[0].Path != "/healthz" {
+		t.Fatalf("the one request was to %q, want /healthz", requests[0].Path)
+	}
+}
+
+// Pin 3 (review case 2) — a passed empty --url is a bad value and must not
+// fall through to the env: BLIP_SEARXNG_URL names a healthy fake, no state
+// file, `doctor --url ""` → exit 2, invalid_flag, stdout empty, and the fake
+// recorded zero requests.
+func TestDoctorEmptyFlagURLDoesNotFallThroughToEnv(t *testing.T) {
+	isolateConfigEnv(t)
+	s := testutil.Start(t)
+	s.RespondHealthz(200)
+	t.Setenv("BLIP_SEARXNG_URL", s.URL)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "doctor", "--url", "")
+	if code != 2 {
+		t.Fatalf("doctor --url \"\" with BLIP_SEARXNG_URL set: exit code %d, want 2", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("doctor wrote a payload for a bad --url: %q", out.String())
+	}
+	line := strings.TrimSpace(errb.String())
+	if strings.Count(line, "\n") != 0 {
+		t.Fatalf("JSON-mode stderr must be single-line: %q", errb.String())
+	}
+	errCode, _ := decodeErr(t, line)
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
+	}
+	if requests := s.Requests(); len(requests) != 0 {
+		t.Fatalf("the fake recorded %d requests, want zero (a bad --url must not resolve to the env): %+v", len(requests), requests)
+	}
+}
+
+// Pin 4 (review case 3's pinnable half) — `doctor --probe --engines ""` with
+// nothing else configured: exit 2, invalid_flag, stdout empty, zero requests
+// (argument validation runs before the probe stub). Bare --probe's stub body
+// is transitional and deliberately not pinned here.
+func TestDoctorProbeEnginesEmpty(t *testing.T) {
+	isolateConfigEnv(t)
+	s := testutil.Start(t)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "doctor", "--probe", "--engines", "")
+	if code != 2 {
+		t.Fatalf("doctor --probe --engines \"\": exit code %d, want 2", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("doctor wrote a payload for a bad --engines: %q", out.String())
+	}
+	line := strings.TrimSpace(errb.String())
+	if strings.Count(line, "\n") != 0 {
+		t.Fatalf("JSON-mode stderr must be single-line: %q", errb.String())
+	}
+	errCode, _ := decodeErr(t, line)
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
+	}
+	if requests := s.Requests(); len(requests) != 0 {
+		t.Fatalf("the fake recorded %d requests, want zero (argument validation runs before the probe stub): %+v", len(requests), requests)
+	}
+}
+
+// Pin 5 (review case 4) — BLIP_SEARXNG_URL=garbage with no state file: a
+// resolved but unusable base is unreachable-class. `doctor` → exit 4, a
+// single-line payload on stdout with ok:false, url "garbage", source "env",
+// reachable:false, problems [], instance null, stderr empty.
+func TestDoctorUnusableEnvURL(t *testing.T) {
+	isolateConfigEnv(t)
+	t.Setenv("BLIP_SEARXNG_URL", "garbage")
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "doctor")
+	if code != 4 {
+		t.Fatalf("doctor with BLIP_SEARXNG_URL=garbage: exit code %d, want 4", code)
+	}
+	raw := decodeDoctorRaw(t, out.String())
+	payload := decodeDoctorPayload(t, out.String())
+	if payload.OK {
+		t.Fatalf("ok = true, want false on an unusable base")
+	}
+	if payload.URL == nil || *payload.URL != "garbage" {
+		t.Fatalf("url = %v, want %q", payload.URL, "garbage")
+	}
+	if payload.Source == nil || *payload.Source != "env" {
+		t.Fatalf("source = %v, want \"env\"", payload.Source)
+	}
+	if payload.Reachable {
+		t.Fatalf("reachable = true, want false (an unusable base is never dialled)")
+	}
+	if got := string(bytes.TrimSpace(raw["problems"])); got != "[]" {
+		t.Fatalf("problems = %s, want []", got)
+	}
+	wantNullKey(t, raw, "instance")
+	if errb.Len() != 0 {
+		t.Fatalf("doctor wrote to stderr: %q (the findings are the payload)", errb.String())
+	}
+}
