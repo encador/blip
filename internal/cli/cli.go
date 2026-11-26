@@ -16,8 +16,7 @@ import (
 // exitOK is a successful run.
 const exitOK = 0
 
-// exitError is the exit code for usage errors, unknown commands and the
-// not-implemented stubs.
+// exitError is the exit code for usage errors and unknown commands.
 const exitError = 2
 
 // exitNoConfig is the exit code for a command that needs an instance when
@@ -29,7 +28,6 @@ const (
 	codeUnknownCommand = "unknown_command"
 	codeInvalidFlag    = "invalid_flag"
 	codeUsage          = "usage"
-	codeNotImplemented = "not_implemented"
 	codeNoURL          = "no_url"
 )
 
@@ -137,16 +135,58 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		// global --url is validated like every command's.
 		return runRead(ctx, positional[1:], *url, fs.Changed("url"), stdout, stderr)
 	case "instance":
+		// A direct subcommand word owns the arguments after it: up and down
+		// parse their own flagsets, so their own flags (--runtime, --image)
+		// are not mistaken for globals here.
+		rest := positional[1:]
+		if len(rest) > 0 && (rest[0] == "up" || rest[0] == "down") {
+			return runInstance(ctx, rest[0], rest[1:], *url, fs.Changed("url"), stdout, stderr)
+		}
+
 		// A global flag may sit between "instance" and its subcommand: parse
-		// the rest with the globals-only interspersed flagset first (as M1's
-		// top-level parse did), then dispatch on the first remaining word.
+		// up to the command word, stopping at the first positional as M1's
+		// top-level parse did, then dispatch on that word.
+		pre := pflag.NewFlagSet("blip", pflag.ContinueOnError)
+		pre.SetOutput(io.Discard)
+		pre.SortFlags = false
+		pre.SetInterspersed(false)
+		preURL := pre.String("url", "", "instance URL")
+		preHelp := pre.Bool("help", false, "show help")
+		preVersion := pre.Bool("version", false, "print build information")
+		if err := pre.Parse(rest); err != nil {
+			return fail(stderr, codeInvalidFlag, err.Error())
+		}
+		if words := pre.Args(); len(words) > 0 && (words[0] == "up" || words[0] == "down") {
+			// --help and --version are always text, and win over any --url.
+			if *preHelp {
+				fmt.Fprint(stdout, usageText)
+				return exitOK
+			}
+			if *preVersion {
+				return writeVersion(stdout)
+			}
+			// A --url passed after the word takes the same precedence as
+			// search's: it replaces the one parsed before the command word.
+			flagURL, flagURLSet := *url, fs.Changed("url")
+			if pre.Changed("url") {
+				flagURL, flagURLSet = *preURL, true
+			}
+			if !checkURLFlag(stderr, flagURL, flagURLSet) {
+				return exitError
+			}
+			return runInstance(ctx, words[0], words[1:], flagURL, flagURLSet, stdout, stderr)
+		}
+
+		// Anything else keeps M1's unknown-command path: a globals-only
+		// interspersed parse, so --help, --version and --url behave the same
+		// in either position, and the error names the words, never the flags.
 		ifs := pflag.NewFlagSet("blip", pflag.ContinueOnError)
 		ifs.SetOutput(io.Discard)
 		ifs.SortFlags = false
 		iflags := ifs.String("url", "", "instance URL")
 		ihelp := ifs.Bool("help", false, "show help")
 		iversion := ifs.Bool("version", false, "print build information")
-		if err := ifs.Parse(positional[1:]); err != nil {
+		if err := ifs.Parse(rest); err != nil {
 			return fail(stderr, codeInvalidFlag, err.Error())
 		}
 
@@ -169,11 +209,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return exitError
 		}
 
-		words := ifs.Args()
-		if len(words) > 0 && (words[0] == "up" || words[0] == "down") {
-			return runStubCommand("instance "+words[0], words[1:], flagURL, flagURLSet, false, stdout, stderr)
-		}
-		name := joinCommand(append([]string{"instance"}, words...))
+		name := joinCommand(append([]string{"instance"}, ifs.Args()...))
 		return fail(stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", name))
 	default:
 		return runUnknownCommand(positional[:1], positional[1:], *url, fs.Changed("url"), stdout, stderr)
@@ -219,47 +255,6 @@ func runUnknownCommand(command []string, args []string, globalURL string, global
 	return fail(stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", name))
 }
 
-// runStubCommand runs a command with no flags of its own (read,
-// instance up|down) with M1's handling of the global flags: the arguments
-// after the command word are parsed by a globals-only flagset, interspersed
-// as the top-level one was in M1, so --help, --version, --url and an unknown
-// flag behave the same in either position. needsInstance selects the M1 flow
-// for commands that talk to an instance: resolve first, then the stub.
-func runStubCommand(name string, args []string, globalURL string, globalURLSet, needsInstance bool, stdout, stderr io.Writer) int {
-	fs := pflag.NewFlagSet("blip", pflag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	fs.SortFlags = false
-	url := fs.String("url", "", "instance URL")
-	help := fs.Bool("help", false, "show help")
-	version := fs.Bool("version", false, "print build information")
-	if err := fs.Parse(args); err != nil {
-		return fail(stderr, codeInvalidFlag, err.Error())
-	}
-
-	// --help and --version are always text, and win over any --url.
-	if *help {
-		fmt.Fprint(stdout, usageText)
-		return exitOK
-	}
-	if *version {
-		return writeVersion(stdout)
-	}
-
-	// A post-word --url takes the same precedence as search's: it replaces
-	// the one parsed before the command word.
-	flagURL, flagURLSet := globalURL, globalURLSet
-	if fs.Changed("url") {
-		flagURL, flagURLSet = *url, true
-	}
-	if !checkURLFlag(stderr, flagURL, flagURLSet) {
-		return exitError
-	}
-	if needsInstance && !requireInstance(stderr, flagURL) {
-		return exitNoConfig
-	}
-	return notImplemented(stderr, name)
-}
-
 // writeVersion prints the --version payload, which is always text.
 func writeVersion(stdout io.Writer) int {
 	fmt.Fprintf(stdout, "blip %s\ncommit %s\ndate %s\n", build.Version, build.Commit, build.Date)
@@ -299,11 +294,6 @@ func usableHTTPURL(raw string) bool {
 		return false
 	}
 	return u.Hostname() != ""
-}
-
-// notImplemented is the transitional body of every command in this task.
-func notImplemented(stderr io.Writer, command string) int {
-	return fail(stderr, codeNotImplemented, command+" is not implemented yet")
 }
 
 // joinCommand renders the leading positional arguments as one command name.

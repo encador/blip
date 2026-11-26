@@ -1,0 +1,696 @@
+package cli_test
+
+// `blip instance up|down`'s CLI surface (DESIGN §3–§5, §9), frozen by job
+// 0151 from architect job 0123 task 4. The instance branch still exits
+// through the M1 stub: these cases are red until the writer lands
+// `internal/cli/instance.go`, the `InstanceBackend` injection seam and the
+// real branch in `cli.Run`.
+//
+// Every flow case injects `cli.InstanceBackend` with a runtime.Fake; the one
+// `no_runtime` case deliberately leaves it nil and names `--runtime podman`,
+// whose socket this machine does not have. No case may reach the machine's
+// own runtimes.
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/encador/blip/internal/cli"
+	"github.com/encador/blip/internal/runtime"
+	"github.com/encador/blip/internal/state"
+	"github.com/encador/blip/internal/testutil"
+)
+
+// The instance contract's label, image and name shapes, spelled here so the
+// CLI test states the fixture itself.
+const (
+	cliLabelOwner    = "com.blip.searxng"
+	cliLabelImage    = "com.blip.image"
+	cliLabelSettings = "com.blip.settings-sha256"
+
+	cliDefaultImage = "docker.io/searxng/searxng:2026.11.23-a7163d091"
+)
+
+// testCLIUID is the owner label value and the container-name suffix.
+func testCLIUID() string { return strconv.Itoa(os.Getuid()) }
+
+// testCLIContainerName is DESIGN §3.1's container name for this user.
+func testCLIContainerName() string { return "blip-searxng-" + testCLIUID() }
+
+// testCLIURL is the URL line `up` prints for a published loopback port.
+func testCLIURL(port int) string { return fmt.Sprintf("http://127.0.0.1:%d", port) }
+
+// testCLIStatePath is the isolated instance record path.
+func testCLIStatePath(t *testing.T) string {
+	t.Helper()
+	home := os.Getenv("XDG_STATE_HOME")
+	if home == "" {
+		t.Fatal("XDG_STATE_HOME is not isolated")
+	}
+	return filepath.Join(home, "blip", "instance.json")
+}
+
+// testCLISettingsPath is the isolated settings file path.
+func testCLISettingsPath(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(filepath.Dir(testCLIStatePath(t)), "settings.yml")
+}
+
+// testCLISettingsDigest is the digest the embedded settings file's bytes
+// carry. Reading the real embedded file keeps the fixture in step with the
+// build without importing an unexported constant.
+func testCLISettingsDigest(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "instance", "settings.yml"))
+	if err != nil {
+		t.Fatalf("read the embedded settings file: %v", err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// testCLIIsolate points every path the instance flow resolves at a fresh temp
+// tree and removes every configuration source. It extends search_test's
+// isolate with the runtime and temp directories the instance lock uses.
+func testCLIIsolate(t *testing.T) {
+	t.Helper()
+	isolate(t)
+	base := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(base, "run"))
+	t.Setenv("TMPDIR", filepath.Join(base, "tmp"))
+}
+
+// testCLIWithBackend injects backend through the CLI seam and restores the
+// previous value at cleanup.
+func testCLIWithBackend(t *testing.T, backend runtime.Backend) {
+	t.Helper()
+	old := cli.InstanceBackend
+	cli.InstanceBackend = backend
+	t.Cleanup(func() { cli.InstanceBackend = old })
+}
+
+// testCLIStartHealthz starts a healthz-200 fake instance and returns it and
+// its loopback port.
+func testCLIStartHealthz(t *testing.T) (*testutil.SearXNG, int) {
+	t.Helper()
+	s := testutil.Start(t)
+	s.RespondHealthz(200)
+	u := strings.TrimPrefix(s.URL, "http://127.0.0.1:")
+	port, err := strconv.Atoi(u)
+	if err != nil {
+		t.Fatalf("testutil URL %q carries no loopback port: %v", s.URL, err)
+	}
+	return s, port
+}
+
+// testCLISeedBlip seeds a container with the label set a healthy blip
+// container carries.
+func testCLISeedBlip(t *testing.T, f *runtime.Fake, id string, port int) {
+	t.Helper()
+	f.Seed(runtime.Container{
+		ID:       id,
+		Name:     testCLIContainerName(),
+		Image:    cliDefaultImage,
+		Labels:   testCLIBlipLabels(t),
+		Running:  true,
+		HostPort: port,
+	})
+}
+
+// testCLIBlipLabels is the label set `up` verifies.
+func testCLIBlipLabels(t *testing.T) map[string]string {
+	t.Helper()
+	return map[string]string{
+		cliLabelOwner:    testCLIUID(),
+		cliLabelImage:    cliDefaultImage,
+		cliLabelSettings: testCLISettingsDigest(t),
+	}
+}
+
+// testCLIWriteState writes the record a previous successful up would leave.
+func testCLIWriteState(t *testing.T, id string, port int) {
+	t.Helper()
+	if err := state.Save(testCLIStatePath(t), state.Instance{
+		URL:         testCLIURL(port),
+		ContainerID: id,
+		Backend:     "fake",
+		Version:     cliDefaultImage,
+		StartedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+}
+
+// testCLIHealthyBackend is a fake with one running, healthy blip container
+// and the agreeing state record.
+func testCLIHealthyBackend(t *testing.T, id string, port int) *runtime.Fake {
+	t.Helper()
+	fake := &runtime.Fake{}
+	testCLISeedBlip(t, fake, id, port)
+	testCLIWriteState(t, id, port)
+	return fake
+}
+
+// testCLIStderrError decodes the single JSON error object on stderr, wherever
+// plain-text progress lines sit around it.
+func testCLIStderrError(t *testing.T, stderr string) (code, message string) {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(stderr, "\n"), "\n")
+	found := 0
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var payload struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(line), &payload); err != nil {
+			t.Fatalf("stderr error line is not single-line JSON: %q: %v", line, err)
+		}
+		if payload.Error.Code == "" {
+			t.Fatalf("stderr error object carries no code: %q", line)
+		}
+		code, message = payload.Error.Code, payload.Error.Message
+		found++
+	}
+	if found != 1 {
+		t.Fatalf("stderr carries %d JSON error objects, want exactly one: %q", found, stderr)
+	}
+	return code, message
+}
+
+// testCLIWantError asserts a failed instance CLI call: the exit code, empty
+// stdout and exactly one stderr error object carrying code.
+func testCLIWantError(t *testing.T, got int, stdout, stderr string, exit int, code string) string {
+	t.Helper()
+	if got != exit {
+		t.Fatalf("exit %d, want %d; stdout %q; stderr %q", got, exit, stdout, stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("a failed instance command printed to stdout: %q", stdout)
+	}
+	gotCode, message := testCLIStderrError(t, stderr)
+	if gotCode != code {
+		t.Fatalf("error code %q, want %q; stderr %q", gotCode, code, stderr)
+	}
+	return message
+}
+
+// TestInstanceUpRuntimeFlagSurface: `--runtime auto|docker|podman|nerdctl` is
+// accepted; any other value is exit 2 invalid_flag.
+func TestInstanceUpRuntimeFlagSurface(t *testing.T) {
+	t.Run("accepted values", func(t *testing.T) {
+		testCLIIsolate(t)
+		_, port := testCLIStartHealthz(t)
+		fake := testCLIHealthyBackend(t, "seeded-1", port)
+		testCLIWithBackend(t, fake)
+
+		for _, name := range []string{"auto", "docker", "podman", "nerdctl"} {
+			t.Run(name, func(t *testing.T) {
+				var out, errb bytes.Buffer
+				code := runCLI(t, &out, &errb, "instance", "up", "--runtime", name)
+				if code != 0 {
+					t.Fatalf("--runtime %s: exit %d, want 0; stderr %q", name, code, errb.String())
+				}
+				if out.String() != testCLIURL(port)+"\n" {
+					t.Fatalf("--runtime %s: stdout %q, want the URL line %q", name, out.String(), testCLIURL(port)+"\n")
+				}
+			})
+		}
+	})
+
+	t.Run("unknown value", func(t *testing.T) {
+		testCLIIsolate(t)
+		fake := &runtime.Fake{}
+		testCLIWithBackend(t, fake)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "up", "--runtime", "bogus")
+		testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
+	})
+}
+
+// TestInstanceUpImageFlagSurface: an empty --image is exit 2 invalid_flag.
+func TestInstanceUpImageFlagSurface(t *testing.T) {
+	testCLIIsolate(t)
+	fake := &runtime.Fake{}
+	testCLIWithBackend(t, fake)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "instance", "up", "--image", "")
+	testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
+}
+
+// TestInstanceUpRejectsPositional: a positional after up's flags is exit 2.
+func TestInstanceUpRejectsPositional(t *testing.T) {
+	testCLIIsolate(t)
+	fake := &runtime.Fake{}
+	testCLIWithBackend(t, fake)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "instance", "up", "--runtime", "auto", "extra")
+	testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
+}
+
+// TestInstanceUpDoubleDashEndsFlags: the DECISIONS 2026-11-26 `--` resolution
+// — what follows the terminator is a positional, so `instance up -- --help`
+// is exit 2 invalid_flag, not usage.
+func TestInstanceUpDoubleDashEndsFlags(t *testing.T) {
+	testCLIIsolate(t)
+	fake := &runtime.Fake{}
+	testCLIWithBackend(t, fake)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "instance", "up", "--", "--help")
+	if code != 2 {
+		t.Fatalf("instance up -- --help: exit %d, want 2; stdout %q; stderr %q", code, out.String(), errb.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("instance up -- --help printed usage to stdout: %q", out.String())
+	}
+	errCode, _ := testCLIStderrError(t, errb.String())
+	if errCode != "invalid_flag" {
+		t.Fatalf("instance up -- --help: error code %q, want invalid_flag", errCode)
+	}
+}
+
+// TestInstanceUpHelp: up's help is text, exit 0, and lists both flags.
+func TestInstanceUpHelp(t *testing.T) {
+	testCLIIsolate(t)
+	fake := &runtime.Fake{}
+	testCLIWithBackend(t, fake)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "instance", "up", "--help")
+	if code != 0 {
+		t.Fatalf("instance up --help: exit %d, want 0; stderr %q", code, errb.String())
+	}
+	text := out.String()
+	if strings.HasPrefix(strings.TrimSpace(text), "{") {
+		t.Fatalf("instance up --help must be text: %q", text)
+	}
+	for _, want := range []string{"--runtime", "--image"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("instance up --help does not mention %q: %q", want, text)
+		}
+	}
+	if errb.Len() != 0 {
+		t.Fatalf("instance up --help wrote to stderr: %q", errb.String())
+	}
+}
+
+// TestInstanceDownHelp: down's help is text, exit 0, lists --runtime and not
+// --image.
+func TestInstanceDownHelp(t *testing.T) {
+	testCLIIsolate(t)
+	fake := &runtime.Fake{}
+	testCLIWithBackend(t, fake)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "instance", "down", "--help")
+	if code != 0 {
+		t.Fatalf("instance down --help: exit %d, want 0; stderr %q", code, errb.String())
+	}
+	text := out.String()
+	if strings.HasPrefix(strings.TrimSpace(text), "{") {
+		t.Fatalf("instance down --help must be text: %q", text)
+	}
+	if !strings.Contains(text, "--runtime") {
+		t.Fatalf("instance down --help does not mention --runtime: %q", text)
+	}
+	if strings.Contains(text, "--image") {
+		t.Fatalf("instance down --help mentions --image, which down does not take: %q", text)
+	}
+	if errb.Len() != 0 {
+		t.Fatalf("instance down --help wrote to stderr: %q", errb.String())
+	}
+}
+
+// TestInstanceDownFlagSurface: down accepts --runtime and rejects --image.
+func TestInstanceDownFlagSurface(t *testing.T) {
+	t.Run("accepts runtime", func(t *testing.T) {
+		testCLIIsolate(t)
+		fake := &runtime.Fake{}
+		testCLIWithBackend(t, fake)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "down", "--runtime", "auto")
+		if code != 0 {
+			t.Fatalf("instance down --runtime auto: exit %d, want 0; stderr %q", code, errb.String())
+		}
+		if out.Len() != 0 {
+			t.Fatalf("instance down --runtime auto printed to stdout: %q", out.String())
+		}
+	})
+
+	t.Run("rejects image", func(t *testing.T) {
+		testCLIIsolate(t)
+		fake := &runtime.Fake{}
+		testCLIWithBackend(t, fake)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "down", "--image", "x")
+		testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
+	})
+}
+
+// testCLIWantDownUntouched asserts a rejected down left the backend and the
+// record alone: no mutation call at all, and the state file still in place.
+func testCLIWantDownUntouched(t *testing.T, fake *runtime.Fake) {
+	t.Helper()
+	for _, call := range fake.Calls() {
+		switch call.Op {
+		case "create", "start", "stop", "remove":
+			t.Fatalf("a rejected down mutated: %s %s", call.Op, call.ID)
+		}
+	}
+	if _, err := os.Stat(testCLIStatePath(t)); err != nil {
+		t.Fatalf("state file %s was touched by a rejected down: %v", testCLIStatePath(t), err)
+	}
+}
+
+// Review case 3: a positional after down is exit 2 invalid_flag, rejected
+// before any mutation and before the record is deleted.
+func TestInstanceDownRejectsPositional(t *testing.T) {
+	testCLIIsolate(t)
+	fake := testCLIHealthyBackend(t, "seeded-1", 41000)
+	testCLIWithBackend(t, fake)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "instance", "down", "extra")
+	testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
+	testCLIWantDownUntouched(t, fake)
+}
+
+// Review case 4: an unknown --runtime is exit 2 invalid_flag, which Down
+// rejects before taking the lock, and leaves the backend and record alone.
+func TestInstanceDownRejectsUnknownRuntime(t *testing.T) {
+	testCLIIsolate(t)
+	fake := testCLIHealthyBackend(t, "seeded-1", 41000)
+	testCLIWithBackend(t, fake)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "instance", "down", "--runtime", "bogus")
+	testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
+	testCLIWantDownUntouched(t, fake)
+}
+
+// TestInstanceURLFlag: a passed --url is validated in either position and is
+// otherwise unused; a good one does not change the flow.
+func TestInstanceURLFlag(t *testing.T) {
+	t.Run("up validates a bad pre-word url", func(t *testing.T) {
+		testCLIIsolate(t)
+		fake := &runtime.Fake{}
+		testCLIWithBackend(t, fake)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "--url=garbage", "instance", "up")
+		testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
+	})
+
+	t.Run("up validates a bad post-word url", func(t *testing.T) {
+		testCLIIsolate(t)
+		fake := &runtime.Fake{}
+		testCLIWithBackend(t, fake)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "up", "--url", "garbage")
+		testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
+	})
+
+	t.Run("up ignores a good pre-word url", func(t *testing.T) {
+		testCLIIsolate(t)
+		_, port := testCLIStartHealthz(t)
+		fake := testCLIHealthyBackend(t, "seeded-1", port)
+		testCLIWithBackend(t, fake)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "--url", "http://ok.example", "instance", "up")
+		if code != 0 {
+			t.Fatalf("exit %d, want 0; stderr %q", code, errb.String())
+		}
+		if out.String() != testCLIURL(port)+"\n" {
+			t.Fatalf("stdout %q, want the URL line %q", out.String(), testCLIURL(port)+"\n")
+		}
+	})
+
+	t.Run("up ignores a good post-word url", func(t *testing.T) {
+		testCLIIsolate(t)
+		_, port := testCLIStartHealthz(t)
+		fake := testCLIHealthyBackend(t, "seeded-1", port)
+		testCLIWithBackend(t, fake)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "up", "--url", "http://ok.example")
+		if code != 0 {
+			t.Fatalf("exit %d, want 0; stderr %q", code, errb.String())
+		}
+		if out.String() != testCLIURL(port)+"\n" {
+			t.Fatalf("stdout %q, want the URL line %q", out.String(), testCLIURL(port)+"\n")
+		}
+	})
+
+	t.Run("down validates a bad pre-word url", func(t *testing.T) {
+		testCLIIsolate(t)
+		fake := &runtime.Fake{}
+		testCLIWithBackend(t, fake)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "--url=garbage", "instance", "down")
+		testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
+	})
+
+	t.Run("down validates a bad post-word url", func(t *testing.T) {
+		testCLIIsolate(t)
+		fake := &runtime.Fake{}
+		testCLIWithBackend(t, fake)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "down", "--url", "garbage")
+		testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
+	})
+
+	t.Run("down ignores a good url in either position", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"--url", "http://ok.example", "instance", "down"},
+			{"instance", "down", "--url", "http://ok.example"},
+		} {
+			testCLIIsolate(t)
+			fake := &runtime.Fake{}
+			testCLIWithBackend(t, fake)
+
+			var out, errb bytes.Buffer
+			code := runCLI(t, &out, &errb, args...)
+			if code != 0 {
+				t.Fatalf("%v: exit %d, want 0; stderr %q", args, code, errb.String())
+			}
+			if out.Len() != 0 {
+				t.Fatalf("%v printed to stdout: %q", args, out.String())
+			}
+		}
+	})
+}
+
+// TestInstanceUnknownCommands: bare `instance` and `instance foo` stay
+// unknown_command, unchanged from M1.
+func TestInstanceUnknownCommands(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "bare", args: []string{"instance"}, want: "instance"},
+		{name: "unknown word", args: []string{"instance", "foo"}, want: "instance foo"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testCLIIsolate(t)
+			fake := &runtime.Fake{}
+			testCLIWithBackend(t, fake)
+
+			var out, errb bytes.Buffer
+			code := runCLI(t, &out, &errb, tc.args...)
+			message := testCLIWantError(t, code, out.String(), errb.String(), 2, "unknown_command")
+			if !strings.Contains(message, tc.want) {
+				t.Fatalf("message %q does not name %q", message, tc.want)
+			}
+		})
+	}
+}
+
+// TestInstanceErrorRegistry: every instance error code renders the §3
+// single-line JSON object and exits 4 or 5.
+func TestInstanceErrorRegistry(t *testing.T) {
+	t.Run("no_runtime", func(t *testing.T) {
+		// Deliberately un-injected: a named podman with no socket on this
+		// machine is deterministic, and podman filters the detection order so
+		// no other machine runtime can answer.
+		testCLIIsolate(t)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "up", "--runtime", "podman")
+		message := testCLIWantError(t, code, out.String(), errb.String(), 4, "no_runtime")
+		if !strings.Contains(message, "--url") {
+			t.Fatalf("no_runtime message %q does not suggest --url", message)
+		}
+	})
+
+	t.Run("pull_failed", func(t *testing.T) {
+		testCLIIsolate(t)
+		fake := &runtime.Fake{}
+		fake.Fail("pull", errors.New("registry unreachable"))
+		testCLIWithBackend(t, fake)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "up")
+		testCLIWantError(t, code, out.String(), errb.String(), 4, "pull_failed")
+	})
+
+	t.Run("start_failed", func(t *testing.T) {
+		testCLIIsolate(t)
+		fake := &runtime.Fake{}
+		fake.Fail("create", errors.New("engine said no"))
+		testCLIWithBackend(t, fake)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "up")
+		testCLIWantError(t, code, out.String(), errb.String(), 4, "start_failed")
+	})
+
+	t.Run("runtime_error", func(t *testing.T) {
+		testCLIIsolate(t)
+		fake := &runtime.Fake{}
+		fake.Fail("list", errors.New("engine said no"))
+		testCLIWithBackend(t, fake)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "up")
+		testCLIWantError(t, code, out.String(), errb.String(), 4, "runtime_error")
+	})
+
+	t.Run("adopt_refused", func(t *testing.T) {
+		testCLIIsolate(t)
+		fake := &runtime.Fake{}
+		fake.Seed(runtime.Container{
+			ID:       "orphan-1",
+			Name:     testCLIContainerName(),
+			Labels:   map[string]string{cliLabelOwner: testCLIUID()},
+			Running:  true,
+			HostPort: 41000,
+		})
+		testCLIWithBackend(t, fake)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "up")
+		testCLIWantError(t, code, out.String(), errb.String(), 5, "adopt_refused")
+	})
+
+	t.Run("state_mismatch", func(t *testing.T) {
+		testCLIIsolate(t)
+		path := testCLIStatePath(t)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("create state dir: %v", err)
+		}
+		if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+			t.Fatalf("write malformed state: %v", err)
+		}
+		fake := &runtime.Fake{}
+		testCLIWithBackend(t, fake)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "up")
+		testCLIWantError(t, code, out.String(), errb.String(), 5, "state_mismatch")
+	})
+
+	t.Run("settings_write", func(t *testing.T) {
+		testCLIIsolate(t)
+		path := testCLISettingsPath(t)
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatalf("create the settings path as a directory: %v", err)
+		}
+		fake := &runtime.Fake{}
+		testCLIWithBackend(t, fake)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "instance", "up")
+		testCLIWantError(t, code, out.String(), errb.String(), 5, "settings_write")
+	})
+}
+
+// TestInstanceUpCLISuccess: up through the CLI with the fake runtime and a
+// testutil healthz — the URL line alone on stdout, pull progress and mutation
+// lines plain text on stderr.
+func TestInstanceUpCLISuccess(t *testing.T) {
+	testCLIIsolate(t)
+	_, port := testCLIStartHealthz(t)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+	testCLIWithBackend(t, fake)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "instance", "up")
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, errb.String())
+	}
+	if out.String() != testCLIURL(port)+"\n" {
+		t.Fatalf("stdout %q, want only the URL line %q", out.String(), testCLIURL(port)+"\n")
+	}
+
+	stderr := errb.String()
+	if !strings.Contains(stderr, "Pulling "+cliDefaultImage+"\n") {
+		t.Fatalf("stderr %q lacks the fake pull progress line", stderr)
+	}
+	if !strings.Contains(stderr, "blip: creating container "+testCLIContainerName()+"\n") {
+		t.Fatalf("stderr %q lacks the plain-text create line", stderr)
+	}
+	if !strings.Contains(stderr, "blip: starting container ") {
+		t.Fatalf("stderr %q lacks the plain-text start line", stderr)
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(stderr, "\n"), "\n") {
+		if strings.HasPrefix(line, "{") {
+			t.Fatalf("a successful up wrote a JSON line to stderr: %q", stderr)
+		}
+	}
+}
+
+// TestInstanceDownCLISuccess: down through the CLI exits 0 with empty stdout.
+func TestInstanceDownCLISuccess(t *testing.T) {
+	testCLIIsolate(t)
+	fake := &runtime.Fake{}
+	testCLISeedBlip(t, fake, "seeded-1", 41000)
+	testCLIWriteState(t, "seeded-1", 41000)
+	testCLIWithBackend(t, fake)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "instance", "down")
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, errb.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("down printed to stdout: %q", out.String())
+	}
+	if _, err := os.Stat(testCLIStatePath(t)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s still exists (stat err %v)", testCLIStatePath(t), err)
+	}
+	ids, err := fake.ListByLabel(context.Background(), cliLabelOwner, testCLIUID())
+	if err != nil {
+		t.Fatalf("list labelled containers: %v", err)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("labelled containers %v survived down", ids)
+	}
+}

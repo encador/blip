@@ -790,17 +790,21 @@ func TestInstanceSubcommandWithGlobalsBeforeWord(t *testing.T) {
 	// M1's interspersed parse reached the up/down dispatch that way, and
 	// "instance up" is a known command whatever precedes the word.
 	t.Run("valid url before up", func(t *testing.T) {
+		// Re-frozen by job 0151: the stub expectation is gone, but the case's
+		// point survives — "instance up" is a known command whatever precedes
+		// the word, so a global flag before it reaches the real flow.
+		testCLIIsolate(t)
+		_, port := testCLIStartHealthz(t)
+		fake := testCLIHealthyBackend(t, "seeded-1", port)
+		testCLIWithBackend(t, fake)
+
 		var out, errb bytes.Buffer
 		code := runCLI(t, &out, &errb, "instance", "--url", "http://ok.example", "up")
-		if code != 2 {
-			t.Fatalf("instance --url ok up: exit code %d, want 2 (the stub, not an unknown command)", code)
+		if code != 0 {
+			t.Fatalf("instance --url ok up: exit code %d, want 0 (the real up flow); stderr %q", code, errb.String())
 		}
-		errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
-		if errCode == "unknown_command" {
-			t.Fatalf(`instance --url ok up: "instance up" is a known command, not unknown: %q`, message)
-		}
-		if !strings.Contains(message, "instance up") {
-			t.Fatalf("instance --url ok up: message %q does not name instance up", message)
+		if out.String() != testCLIURL(port)+"\n" {
+			t.Fatalf("instance --url ok up: stdout %q, want the URL line %q", out.String(), testCLIURL(port)+"\n")
 		}
 	})
 

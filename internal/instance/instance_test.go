@@ -33,6 +33,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1856,4 +1857,530 @@ func TestUpHangingHealthzHonoursCallerDeadline(t *testing.T) {
 		t.Fatalf("call log %v, want a stop of %s before its remove", log, created)
 	}
 	testNoLabelled(t, fake)
+}
+
+// testRunDown runs Down with a background context and returns its exit code
+// and both streams.
+func testRunDown(t *testing.T, opts DownOptions) (code int, stdout, stderr string) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	code = Down(context.Background(), opts, &out, &errb)
+	return code, out.String(), errb.String()
+}
+
+// testWantDownFailure asserts a failed `down`: the exit code, nothing on
+// stdout, and exactly one stderr error object carrying code.
+func testWantDownFailure(t *testing.T, got int, stdout, stderr string, exit int, code string) string {
+	t.Helper()
+	if got != exit {
+		t.Fatalf("exit %d, want %d; stdout %q; stderr %q", got, exit, stdout, stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("a failed down printed to stdout: %q", stdout)
+	}
+	gotCode, message := testStderrError(t, stderr)
+	if gotCode != code {
+		t.Fatalf("error code %q, want %q; stderr %q", gotCode, code, stderr)
+	}
+	return message
+}
+
+// testWantPlainMutationLine asserts stderr carries a plain-text line naming id
+// and the mutation verb. It does not pin the wording beyond that: the case
+// requires a plain-text mutation line, not one exact sentence.
+func testWantPlainMutationLine(t *testing.T, stderr, id, verb string) {
+	t.Helper()
+	for _, line := range testStderrLines(stderr) {
+		if strings.HasPrefix(line, "{") {
+			continue
+		}
+		if strings.Contains(line, id) && strings.Contains(strings.ToLower(line), verb) {
+			return
+		}
+	}
+	t.Fatalf("stderr %q carries no plain-text line naming container %s and %q", stderr, id, verb)
+}
+
+// testWantNoJSONOnStderr asserts a successful command wrote no error object.
+func testWantNoJSONOnStderr(t *testing.T, stderr string) {
+	t.Helper()
+	for _, line := range testStderrLines(stderr) {
+		if strings.HasPrefix(line, "{") {
+			t.Fatalf("a successful command wrote a JSON line to stderr: %q", stderr)
+		}
+	}
+}
+
+// testStopSeconds is the Seconds argument of the stop call for id.
+func testStopSeconds(t *testing.T, f *runtime.Fake, id string) int {
+	t.Helper()
+	for _, call := range f.Calls() {
+		if call.Op == "stop" && call.ID == id {
+			return call.Seconds
+		}
+	}
+	t.Fatalf("no stop call for %s in %v", id, testCallLog(f.Calls()))
+	return 0
+}
+
+// testDownSeeded is the common down fixture: one seeded blip container plus
+// the state record that names it.
+func testDownSeeded(t *testing.T, env testInstanceEnv, f *runtime.Fake, id string, port int) {
+	t.Helper()
+	testSeedBlip(t, f, id, true, port, testDefaultImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: id,
+		Backend:     "fake",
+		Version:     testDefaultImage,
+		StartedAt:   time.Now().UTC(),
+	})
+}
+
+// Case 1: a seeded container and its state record -> stop with -t 5, remove,
+// delete the state file, exit 0, empty stdout, plain-text mutation lines.
+func TestDownStopsRemovesAndDeletesState(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+	testDownSeeded(t, env, fake, "seeded-1", 41000)
+
+	code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("stdout %q, want empty", stdout)
+	}
+
+	// stop(seeded-1) before remove(seeded-1).
+	log := testCallLog(fake.Calls())
+	stop := testIndexOf(log, "stop:seeded-1")
+	remove := testIndexOf(log, "remove:seeded-1")
+	if stop < 0 || remove < 0 || stop > remove {
+		t.Fatalf("call log %v, want a stop of seeded-1 before its remove", log)
+	}
+	if got := testStopSeconds(t, fake, "seeded-1"); got != 5 {
+		t.Fatalf("stop timeout %d, want 5", got)
+	}
+
+	// The state file is gone and nothing carries the label.
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s still exists (stat err %v)", env.statePath(), err)
+	}
+	testNoLabelled(t, fake)
+
+	// The mutation report is plain text, one line per action.
+	testWantNoJSONOnStderr(t, stderr)
+	testWantPlainMutationLine(t, stderr, "seeded-1", "stop")
+	testWantPlainMutationLine(t, stderr, "seeded-1", "remove")
+}
+
+// Case 2: a second labelled leftover from a crashed run is swept too.
+func TestDownSweepsLeftoverContainers(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+	testDownSeeded(t, env, fake, "seeded-1", 41000)
+	testSeedBlip(t, fake, "leftover-2", true, 41001, testDefaultImage, testSettingsSHA256())
+
+	code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("stdout %q, want empty", stdout)
+	}
+
+	log := testCallLog(fake.Calls())
+	for _, id := range []string{"seeded-1", "leftover-2"} {
+		stop := testIndexOf(log, "stop:"+id)
+		remove := testIndexOf(log, "remove:"+id)
+		if stop < 0 || remove < 0 || stop > remove {
+			t.Fatalf("call log %v, want a stop of %s before its remove", log, id)
+		}
+		if got := testStopSeconds(t, fake, id); got != 5 {
+			t.Fatalf("stop timeout for %s is %d, want 5", id, got)
+		}
+	}
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s still exists (stat err %v)", env.statePath(), err)
+	}
+	testNoLabelled(t, fake)
+	testWantNoJSONOnStderr(t, stderr)
+}
+
+// Case 3: NotFound is tolerated at every step.
+func TestDownToleratesNotFound(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, env testInstanceEnv, fake *runtime.Fake)
+	}{
+		{
+			// The state names an id the backend does not know.
+			name: "recorded id unknown to the backend",
+			setup: func(t *testing.T, env testInstanceEnv, fake *runtime.Fake) {
+				testWriteState(t, env.statePath(), state.Instance{
+					URL:         testUrlFor(41000),
+					ContainerID: "gone-1",
+					Backend:     "fake",
+					Version:     testDefaultImage,
+				})
+			},
+		},
+		{
+			// Inspect answers NotFound; the record's container is treated as
+			// already gone.
+			name: "inspect answers NotFound",
+			setup: func(t *testing.T, env testInstanceEnv, fake *runtime.Fake) {
+				testDownSeeded(t, env, fake, "seeded-1", 41000)
+				fake.Fail("inspect", fmt.Errorf("fake: inspect: %w", runtime.NotFound))
+			},
+		},
+		{
+			// Stopping and removing the recorded container both answer
+			// NotFound.
+			name: "stop and remove answer NotFound",
+			setup: func(t *testing.T, env testInstanceEnv, fake *runtime.Fake) {
+				testDownSeeded(t, env, fake, "seeded-1", 41000)
+				fake.Fail("stop", fmt.Errorf("fake: stop: %w", runtime.NotFound))
+				fake.Fail("remove", fmt.Errorf("fake: remove: %w", runtime.NotFound))
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			fake := &runtime.Fake{}
+			tc.setup(t, env, fake)
+
+			code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
+			if code != 0 {
+				t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+			}
+			if stdout != "" {
+				t.Fatalf("stdout %q, want empty", stdout)
+			}
+			testWantNoJSONOnStderr(t, stderr)
+			if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("state file %s still exists (stat err %v)", env.statePath(), err)
+			}
+		})
+	}
+}
+
+// Case 4: no state and no containers is success.
+func TestDownNothingToDo(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+
+	code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("stdout %q, want empty", stdout)
+	}
+	testWantNoJSONOnStderr(t, stderr)
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s exists (stat err %v)", env.statePath(), err)
+	}
+	testNoLabelled(t, fake)
+	for _, call := range fake.Calls() {
+		switch call.Op {
+		case "create", "start", "stop", "remove":
+			t.Fatalf("an empty down mutated: %v", testCallLog(fake.Calls()))
+		}
+	}
+}
+
+// Case 5: a malformed state file is deleted and does not stop the label sweep.
+func TestDownMalformedStateStillSweeps(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, "leftover-1", true, 41000, testDefaultImage, testSettingsSHA256())
+	testWriteFile(t, env.statePath(), []byte("{"), 0o600)
+
+	code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("stdout %q, want empty", stdout)
+	}
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("malformed state file %s still exists (stat err %v)", env.statePath(), err)
+	}
+
+	log := testCallLog(fake.Calls())
+	stop := testIndexOf(log, "stop:leftover-1")
+	remove := testIndexOf(log, "remove:leftover-1")
+	if stop < 0 || remove < 0 || stop > remove {
+		t.Fatalf("call log %v, want the labelled leftover stopped and removed", log)
+	}
+	testNoLabelled(t, fake)
+	testWantNoJSONOnStderr(t, stderr)
+}
+
+// Case 6: a backend operation failing mid-sweep is exit 4 runtime_error.
+func TestDownBackendFailureIsRuntimeError(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+	testDownSeeded(t, env, fake, "seeded-1", 41000)
+	fake.Fail("remove", errors.New("engine said no"))
+
+	code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
+	testWantDownFailure(t, code, stdout, stderr, 4, "runtime_error")
+}
+
+// Review case 1: two labelled containers and no state record. A stop failure
+// on the first must not stop the cleaner: both containers are stopped and
+// removed (four mutation calls), and the run still reports the first failure
+// exactly once. NotFound tolerance is unchanged (TestDownToleratesNotFound).
+func TestDownSweepBestEffortAcrossContainers(t *testing.T) {
+	testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, "leftover-1", true, 41000, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "leftover-2", true, 41001, testDefaultImage, testSettingsSHA256())
+	fake.Fail("stop", errors.New("engine said no"))
+
+	code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
+	message := testWantDownFailure(t, code, stdout, stderr, 4, "runtime_error")
+	if !strings.Contains(message, "leftover-1") {
+		t.Fatalf("error message %q does not report the first failure (leftover-1's stop)", message)
+	}
+
+	// Both containers are attempted: a stop and a remove each, in that order.
+	calls := fake.Calls()
+	if got := testCountOp(calls, "stop"); got != 2 {
+		t.Fatalf("stop calls %d, want 2 for two labelled containers; calls %v", got, testCallLog(calls))
+	}
+	if got := testCountOp(calls, "remove"); got != 2 {
+		t.Fatalf("remove calls %d, want 2 for two labelled containers; calls %v", got, testCallLog(calls))
+	}
+	log := testCallLog(calls)
+	for _, id := range []string{"leftover-1", "leftover-2"} {
+		stop := testIndexOf(log, "stop:"+id)
+		remove := testIndexOf(log, "remove:"+id)
+		if stop < 0 || remove < 0 || stop > remove {
+			t.Fatalf("call log %v, want a stop of %s before its remove", log, id)
+		}
+	}
+}
+
+// Review case 2: a recorded container whose stop fails still gets the record
+// deleted and the label sweep run. The leftover's own failing stop is
+// attempted, and the first failure is the one reported.
+func TestDownRecordedFailureStillCleans(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+	testDownSeeded(t, env, fake, "seeded-1", 41000)
+	testSeedBlip(t, fake, "leftover-2", true, 41001, testDefaultImage, testSettingsSHA256())
+	fake.Fail("stop", errors.New("engine said no"))
+
+	code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
+	testWantDownFailure(t, code, stdout, stderr, 4, "runtime_error")
+
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s still exists after a failed stop (stat err %v)", env.statePath(), err)
+	}
+	log := testCallLog(fake.Calls())
+	recorded := testIndexOf(log, "stop:seeded-1")
+	leftover := testIndexOf(log, "stop:leftover-2")
+	if recorded < 0 || leftover < 0 || recorded > leftover {
+		t.Fatalf("call log %v, want the recorded container's stop before the leftover's attempted stop", log)
+	}
+}
+
+// Review case 1: the state path is a non-empty directory, so the record cannot
+// be read (no container is named) and cannot be deleted either. The read
+// failure is ignored, the label sweep still stops and removes the labelled
+// container, and the delete failure is what the run reports: exit 4
+// runtime_error naming the state path, one JSON object, empty stdout.
+func TestDownStateRemoveFailureStillSweeps(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, "leftover-1", true, 41000, testDefaultImage, testSettingsSHA256())
+
+	// instance.json is a directory holding one file: state.Load reads nothing
+	// usable, and os.Remove answers ENOTEMPTY.
+	if err := os.MkdirAll(env.statePath(), 0o700); err != nil {
+		t.Fatalf("create %s as a directory: %v", env.statePath(), err)
+	}
+	testWriteFile(t, filepath.Join(env.statePath(), "keep.json"), []byte("{}\n"), 0o600)
+
+	code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
+	message := testWantDownFailure(t, code, stdout, stderr, 4, "runtime_error")
+	if want := "remove " + env.statePath(); !strings.Contains(message, want) {
+		t.Fatalf("error message %q does not carry %q", message, want)
+	}
+
+	// The unreadable record did not stop the sweep.
+	log := testCallLog(fake.Calls())
+	stop := testIndexOf(log, "stop:leftover-1")
+	remove := testIndexOf(log, "remove:leftover-1")
+	if stop < 0 || remove < 0 || stop > remove {
+		t.Fatalf("call log %v, want the labelled leftover stopped and removed", log)
+	}
+	testNoLabelled(t, fake)
+}
+
+// Review cases 3 and 5 composed: the recorded container and a labelled
+// leftover are both present and every stop fails. The first failure (the
+// recorded container's stop) is the one reported, but the sweep still runs:
+// the leftover's stop is attempted, its remove succeeds, the state file is
+// deleted, and the run is exit 4 runtime_error with one JSON object and empty
+// stdout.
+func TestDownFirstFailureWinsAndSweepContinues(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+	testDownSeeded(t, env, fake, "seeded-1", 41000)
+	testSeedBlip(t, fake, "leftover-2", true, 41001, testDefaultImage, testSettingsSHA256())
+	fake.Fail("stop", errors.New("engine said no"))
+
+	code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
+	message := testWantDownFailure(t, code, stdout, stderr, 4, "runtime_error")
+	if want := "stop container seeded-1"; !strings.Contains(message, want) {
+		t.Fatalf("error message %q does not report the first failure as %q", message, want)
+	}
+
+	// The record is deleted even though its container was not stopped.
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s still exists after a failed stop (stat err %v)", env.statePath(), err)
+	}
+
+	// Both containers are attempted, stop before remove each, and both removes
+	// succeed — the leftover's stop failing does not skip its remove.
+	calls := fake.Calls()
+	if got := testCountOp(calls, "stop"); got != 2 {
+		t.Fatalf("stop calls %d, want 2 for the recorded container and the leftover; calls %v", got, testCallLog(calls))
+	}
+	if got := testCountOp(calls, "remove"); got != 2 {
+		t.Fatalf("remove calls %d, want 2 for the recorded container and the leftover; calls %v", got, testCallLog(calls))
+	}
+	log := testCallLog(calls)
+	for _, id := range []string{"seeded-1", "leftover-2"} {
+		stop := testIndexOf(log, "stop:"+id)
+		remove := testIndexOf(log, "remove:"+id)
+		if stop < 0 || remove < 0 || stop > remove {
+			t.Fatalf("call log %v, want a stop of %s before its remove", log, id)
+		}
+	}
+	testNoLabelled(t, fake)
+}
+
+// Case 7: the lock is blocking — a second down serialises behind a first and
+// then completes.
+func TestDownLockSerialises(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+	testDownSeeded(t, env, fake, "seeded-1", 41000)
+	gated := &testFirstCallGateBackend{
+		Backend: fake,
+		entered: make(chan struct{}),
+		gate:    make(chan struct{}),
+	}
+
+	var firstOut, firstErr bytes.Buffer
+	firstDone := make(chan int, 1)
+	go func() {
+		firstDone <- Down(context.Background(), DownOptions{Backend: gated}, &firstOut, &firstErr)
+	}()
+
+	// Wait until the first down is inside its first backend call, holding the
+	// lock.
+	select {
+	case <-gated.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first down never reached its backend")
+	}
+
+	var secondOut, secondErr bytes.Buffer
+	secondDone := make(chan int, 1)
+	go func() {
+		secondDone <- Down(context.Background(), DownOptions{Backend: gated}, &secondOut, &secondErr)
+	}()
+
+	// The second down cannot finish while the first holds the lock.
+	select {
+	case code := <-secondDone:
+		t.Fatalf("the second down returned %d while the first held the lock; stderr %q", code, secondErr.String())
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	close(gated.gate)
+	if code := testAwaitCode(t, "the first down", firstDone, 30*time.Second); code != 0 {
+		t.Fatalf("first down exit %d, want 0; stderr %q", code, firstErr.String())
+	}
+	if code := testAwaitCode(t, "the second down", secondDone, 30*time.Second); code != 0 {
+		t.Fatalf("second down exit %d, want 0; stderr %q", code, secondErr.String())
+	}
+	if firstOut.String() != "" {
+		t.Fatalf("first down stdout %q, want empty", firstOut.String())
+	}
+	if secondOut.String() != "" {
+		t.Fatalf("second down stdout %q, want empty", secondOut.String())
+	}
+
+	// The first run cleaned everything; the second found nothing to do.
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s still exists (stat err %v)", env.statePath(), err)
+	}
+	testNoLabelled(t, fake)
+}
+
+// testFirstCallGateBackend blocks the first backend call until gate closes and
+// forwards every call to the embedded backend. It is the down lock test's way
+// of holding the flock inside a real flow, whatever operation the flow starts
+// with.
+type testFirstCallGateBackend struct {
+	runtime.Backend
+	once    sync.Once
+	entered chan struct{}
+	gate    chan struct{}
+}
+
+func (b *testFirstCallGateBackend) wait() {
+	b.once.Do(func() {
+		close(b.entered)
+		<-b.gate
+	})
+}
+
+func (b *testFirstCallGateBackend) Name() string {
+	b.wait()
+	return b.Backend.Name()
+}
+
+func (b *testFirstCallGateBackend) ListByLabel(ctx context.Context, key, value string) ([]string, error) {
+	b.wait()
+	return b.Backend.ListByLabel(ctx, key, value)
+}
+
+func (b *testFirstCallGateBackend) Inspect(ctx context.Context, id string) (runtime.Container, error) {
+	b.wait()
+	return b.Backend.Inspect(ctx, id)
+}
+
+func (b *testFirstCallGateBackend) Pull(ctx context.Context, image string, progress io.Writer) error {
+	b.wait()
+	return b.Backend.Pull(ctx, image, progress)
+}
+
+func (b *testFirstCallGateBackend) Create(ctx context.Context, spec runtime.Spec) (string, error) {
+	b.wait()
+	return b.Backend.Create(ctx, spec)
+}
+
+func (b *testFirstCallGateBackend) Start(ctx context.Context, id string) error {
+	b.wait()
+	return b.Backend.Start(ctx, id)
+}
+
+func (b *testFirstCallGateBackend) Stop(ctx context.Context, id string, seconds int) error {
+	b.wait()
+	return b.Backend.Stop(ctx, id, seconds)
+}
+
+func (b *testFirstCallGateBackend) Remove(ctx context.Context, id string) error {
+	b.wait()
+	return b.Backend.Remove(ctx, id)
 }
