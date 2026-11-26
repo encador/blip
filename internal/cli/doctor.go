@@ -244,26 +244,18 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 	}
 	fmt.Fprintf(stdout, "%s\n", rendered)
 
-	// The findings are the payload; the exit code carries the severity.
-	// Under --probe an unreachable instance is exit 4 and wins over the
-	// problems the payload carries; otherwise a problem or a failed engine is
-	// exit 5. Offline, unreachable (4) wins over problems (5) when there was
-	// a base to dial; with no dial, a state finding is exit 5.
+	// The findings are the payload; the exit code carries the severity, and
+	// the rules are the same with and without --probe. A dialled, unreachable
+	// instance is exit 4 and wins over the problems the payload carries;
+	// otherwise a problem or a failed engine (which only exists under --probe)
+	// is exit 5. With no dial, a state finding is exit 5, and anything else is
+	// exit 4.
 	switch {
-	case *probe:
-		switch {
-		case !probing:
-			return exitNoConfig
-		case payload.OK:
-			return exitOK
-		default:
-			return exitUpstream
-		}
 	case payload.OK:
 		return exitOK
 	case dialled && !reachable:
 		return exitNoConfig
-	case len(problems) > 0:
+	case len(problems) > 0 || !enginesOK:
 		return exitUpstream
 	default:
 		return exitNoConfig
