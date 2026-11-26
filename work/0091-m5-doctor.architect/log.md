@@ -4,7 +4,7 @@ status: working
 ## State
 Base: fc83c3f1fd29c89e637c5f5709b97557fe92182a
 Milestones: M1–M4 done; M5 in flight (this job); M6 remaining
-Done: phase 0 contract edits (42105ff); task 1 accepted (0092–0095, escalations resolved ddd9c68); task 1b accepted — config usability fix (0096–0099), audit green, the engines-key probe read against the resultsValue precedent, 21 pins green; task 2 delivered — doctor offline (0102–0108): 19 frozen cases + 5 review pins + 1 exit-order pin green, fix 0106 for review 0104's finding 2, gate green
+Done: phase 0 contract edits (42105ff); task 1 accepted (0092–0095, escalations resolved ddd9c68); task 1b accepted — config usability fix (0096–0099), audit green, the engines-key probe read against the resultsValue precedent, 21 pins green; task 2 delivered — doctor offline (0102–0108): 19 frozen cases + 5 review pins + 1 exit-order pin green, fix 0106 for review 0104's finding 2, gate green; accepted after audit — E1 dial-gate adopted and pinned (9fccb08), E2 endorsed, E3 noted for task 3
 Remaining: task 3 (--probe, incl. the preflight-usability case); closing run + live smoke
 Tree: clean
 Blocked: -
