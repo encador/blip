@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 )
 
@@ -28,6 +29,10 @@ type Call struct {
 	Spec    Spec
 }
 
+// shortIDLen is the abbreviated id length the docker and nerdctl CLIs list
+// and accept: 12 hex characters.
+const shortIDLen = 12
+
 // Fake is an in-memory Backend with seeded containers, stateful
 // transitions, both port modes, failure injection and a call log.
 type Fake struct {
@@ -42,7 +47,8 @@ type Fake struct {
 	nextErr    error
 	nextID     int
 	nextPort   int
-	published  int // the port the next zero-HostPort Create publishes
+	published  int  // the port the next zero-HostPort Create publishes
+	shortIDs   bool // ListByLabel answers 12-char prefixes, as `ps -q` does
 }
 
 // Name reports "fake", which no real backend uses.
@@ -69,6 +75,19 @@ func (f *Fake) Publish(port int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.published = port
+}
+
+// ShortIDs chooses the id form ListByLabel answers. Off — the zero Fake, and
+// the default every existing pin runs in — is docker's Engine API shape: the
+// full id the Fake stores. On is the docker/nerdctl *CLI* shape the
+// 2026-11-26 closing smoke measured for nerdctl's `ps -a --filter label=… -q`:
+// the 12-char prefix of each id, ids of 12 characters or fewer unchanged. The
+// mode changes the wire, not what can be looked up: Inspect resolves either
+// form against the stored ids.
+func (f *Fake) ShortIDs(enable bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.shortIDs = enable
 }
 
 // Fail makes every subsequent op fail with err; Fail(op, nil) clears the
@@ -133,14 +152,18 @@ func (f *Fake) ListByLabel(_ context.Context, key, value string) ([]string, erro
 	var ids []string
 	for _, id := range f.order {
 		if f.containers[id].Labels[key] == value {
-			ids = append(ids, id)
+			ids = append(ids, f.listedID(id))
 		}
 	}
 	return ids, nil
 }
 
-// Inspect returns the container, or an error wrapping NotFound for an
-// unknown id.
+// Inspect returns the container, or an error wrapping NotFound for an unknown
+// id. An id that is not an exact key is resolved by unique prefix match
+// against the stored ids, in either direction — the argument a prefix of a
+// stored id, or a stored id a prefix of the argument — the way the docker and
+// nerdctl CLIs accept abbreviated ids. Exact match wins first; an ambiguous or
+// non-matching id is NotFound.
 func (f *Fake) Inspect(_ context.Context, id string) (Container, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -149,9 +172,43 @@ func (f *Fake) Inspect(_ context.Context, id string) (Container, error) {
 	}
 	container, ok := f.containers[id]
 	if !ok {
-		return Container{}, f.notFound("inspect", id)
+		resolved, found := f.resolvePrefix(id)
+		if !found {
+			return Container{}, f.notFound("inspect", id)
+		}
+		container = f.containers[resolved]
 	}
 	return copyContainer(container), nil
+}
+
+// listedID is the id ListByLabel answers: the stored id, or its 12-char prefix
+// in the short-id listing mode. The caller holds f.mu.
+func (f *Fake) listedID(id string) string {
+	if !f.shortIDs || len(id) <= shortIDLen {
+		return id
+	}
+	return id[:shortIDLen]
+}
+
+// resolvePrefix is the unique prefix match Inspect falls back to, in either
+// direction. The caller holds f.mu and has already tried the exact key. An
+// empty id matches nothing and two candidates are ambiguous, so both stay
+// NotFound.
+func (f *Fake) resolvePrefix(id string) (string, bool) {
+	if id == "" {
+		return "", false
+	}
+	match := ""
+	for _, stored := range f.order {
+		if !strings.HasPrefix(stored, id) && !strings.HasPrefix(id, stored) {
+			continue
+		}
+		if match != "" {
+			return "", false
+		}
+		match = stored
+	}
+	return match, match != ""
 }
 
 // Pull records the ref, reports success and writes a progress line to the

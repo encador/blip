@@ -229,7 +229,7 @@ func (f *flow) decide(inst state.Instance, labelled []string) *failure {
 		return &failure{exitState, codeStateMismatch, fmt.Sprintf("state url %q does not match the published port %d of container %s", inst.URL, container.HostPort, container.ID)}
 	}
 	for _, id := range labelled {
-		if id != inst.ContainerID {
+		if !sameContainer(id, inst.ContainerID) {
 			return &failure{exitState, codeStateMismatch, fmt.Sprintf("container %s carries %s=%s but is not the recorded %s; run 'blip instance down'", id, ownerLabel, f.owner, inst.ContainerID)}
 		}
 	}
@@ -250,6 +250,20 @@ func (f *flow) decide(inst state.Instance, labelled []string) *failure {
 	}
 	fmt.Fprintln(f.stdout, inst.URL)
 	return nil
+}
+
+// sameContainer reports whether two ids name the same container: they are
+// equal, or either is a prefix of the other. The wire fact behind it is the
+// 2026-11-26 closing smoke: `nerdctl ps -a --filter label=… -q` lists
+// 12-character short ids while the state record carries the full 64-character
+// one, and the docker and nerdctl CLIs accept either form for the same
+// container. An empty id is a prefix of everything, so it matches only itself:
+// a genuinely different container — short or long — still mismatches.
+func sameContainer(a, b string) bool {
+	if a == "" || b == "" {
+		return a == b
+	}
+	return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
 }
 
 // recreate is §9's mutation path: stop, remove, then the cold-start sequence.

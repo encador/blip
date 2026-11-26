@@ -18,6 +18,15 @@ package instance
 // cold start's own Start of the fresh container is unavoidable (Create leaves
 // it stopped and only Start publishes the port), which is why case 9's pin
 // reads "never starts the recorded container" — see the note there.
+//
+// The short-id wire (job 0159, from the 2026-11-26 closing smoke): nerdctl's
+// `ps -a --filter label=… -q` answers the 12-char prefix of the 64-char id a
+// container really carries, while the state record carries the full id; the
+// Fake's default listing is docker's Engine API shape (full ids), and
+// Fake.ShortIDs(true) is the CLI shape. The Fake's Inspect resolves either
+// form by unique prefix match, and the cases below measure both forms before
+// the flow runs, so the abbreviated wire the live defect came from is a
+// measured fixture fact rather than an assumption.
 
 import (
 	"bytes"
@@ -56,6 +65,15 @@ const (
 const (
 	testDefaultImage = "docker.io/searxng/searxng:2026.11.23-a7163d091"
 	testOtherImage   = "docker.io/searxng/searxng:9.9.9"
+)
+
+// The 64-hex-char ids a daemon stores, as the closing smoke measured them, and
+// the 12-char prefix `nerdctl ps -q` lists for testFullID. The two full ids
+// differ from their first character, so neither is a prefix of the other and
+// the short-id cases' mismatches cannot be an accidental prefix relation.
+const (
+	testFullID      = "3b8f0d2a4c6e7f1094b5c8d2e6f0193b8f0d2a4c6e7f1094b5c8d2e6f0193b8f"
+	testOtherFullID = "9a1c5e7b3d0f2468ace13579bdf02468ace13579bdf02468ace13579bdf02468"
 )
 
 // testEmbeddedSettings is the bytes `internal/instance/settings.yml` holds
@@ -655,6 +673,123 @@ func TestUpIdempotent(t *testing.T) {
 	}
 }
 
+// Pin 1 (job 0159): the closing smoke's idempotence defect — a healthy
+// recorded container whose id the wire lists abbreviated. nerdctl's
+// `ps -a --filter label=… -q` answers the 12-char prefix of the 64-char id the
+// state record carries (the Fake's short-id listing mode), and decide's
+// labelled loop compares the two exactly, so a perfectly healthy container was
+// answered with exit 5 state_mismatch. The case pins the prefix-equal
+// comparison: exit 0, the URL line, zero mutation calls and an untouched
+// settings file.
+func TestUpIdempotentShortListedID(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.ShortIDs(true)
+	testSeedBlip(t, fake, testFullID, true, port, testDefaultImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: testFullID,
+		Backend:     "fake",
+		Version:     testDefaultImage,
+		StartedAt:   time.Now().UTC(),
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	old := testAgeFile(t, env.settingsPath())
+
+	// The fixture's wire fact, measured before the flow runs: the mode lists
+	// the 12-char prefix of the stored 64-char id. A healthy run is one exit
+	// code away only because of that difference.
+	listed, err := fake.ListByLabel(context.Background(), testLabelOwner, testUidLabel())
+	if err != nil {
+		t.Fatalf("list labelled containers: %v", err)
+	}
+	if len(listed) != 1 {
+		t.Fatalf("listed containers %v, want exactly one", listed)
+	}
+	if got := listed[0]; len(got) != 12 || got != testFullID[:12] {
+		t.Fatalf("listed id %q, want the 12-char prefix %q of the stored %q", got, testFullID[:12], testFullID)
+	}
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+
+	// Zero mutation calls: the labelled id is the same container, abbreviated.
+	testWantNoMutations(t, fake)
+	if got := testMtime(t, env.settingsPath()); !got.Equal(old) {
+		t.Fatalf("settings mtime moved to %v, want the untouched %v", got, old)
+	}
+}
+
+// Pin 2 (job 0159): the same wire difference from the other side — the state
+// records the 12-char short form while the daemon stores the container under
+// the full id and the list answers it (the Fake's default full-id listing).
+// The Fake resolves the short id to the stored container, and the labelled
+// loop still compares the listed full id to the recorded short one exactly, so
+// today the run is exit 5 state_mismatch. The case pins exit 0, the URL line
+// and zero mutation calls once the comparison is prefix-equal.
+func TestUpIdempotentShortRecordedID(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, testFullID, true, port, testDefaultImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: testFullID[:12],
+		Backend:     "fake",
+		Version:     testDefaultImage,
+		StartedAt:   time.Now().UTC(),
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	old := testAgeFile(t, env.settingsPath())
+
+	// The fixture's wire facts, measured before the flow runs: the default
+	// listing answers the full id, which differs from the recorded short form
+	// in the short/long direction, and the recorded short form resolves to the
+	// very container the list named.
+	listed, err := fake.ListByLabel(context.Background(), testLabelOwner, testUidLabel())
+	if err != nil {
+		t.Fatalf("list labelled containers: %v", err)
+	}
+	if len(listed) != 1 {
+		t.Fatalf("listed containers %v, want exactly one", listed)
+	}
+	if got := listed[0]; got != testFullID {
+		t.Fatalf("listed id %q, want the full stored %q of the default listing", got, testFullID)
+	}
+	if listed[0] == testFullID[:12] {
+		t.Fatalf("the fixture's listed id is the recorded short form %q, want the full id", testFullID[:12])
+	}
+	container, err := fake.Inspect(context.Background(), testFullID[:12])
+	if err != nil {
+		t.Fatalf("inspect the recorded short id %q: %v", testFullID[:12], err)
+	}
+	if container.ID != testFullID {
+		t.Fatalf("the recorded short id resolved to %q, want the stored %q", container.ID, testFullID)
+	}
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+
+	// Zero mutation calls: the short recorded id is the same container.
+	testWantNoMutations(t, fake)
+	if got := testMtime(t, env.settingsPath()); !got.Equal(old) {
+		t.Fatalf("settings mtime moved to %v, want the untouched %v", got, old)
+	}
+}
+
 // Case 4: a labelled container without state is never adopted.
 func TestUpAdoptRefused(t *testing.T) {
 	testNewInstanceEnv(t)
@@ -675,6 +810,10 @@ func TestUpStateMismatch(t *testing.T) {
 	cases := []struct {
 		name  string
 		setup func(t *testing.T, env testInstanceEnv, fake *runtime.Fake, port int)
+		// wantMessage, when set, must appear in the state_mismatch message. It
+		// is the row's reason: a row that fails on a different disagreement
+		// than the one it names is caught here instead of passing by accident.
+		wantMessage string
 	}{
 		{
 			// The recorded id resolves to a container without our label.
@@ -688,6 +827,30 @@ func TestUpStateMismatch(t *testing.T) {
 					Version:     testDefaultImage,
 				})
 			},
+		},
+		{
+			// The closing smoke's wire, negative side (job 0159): the recorded
+			// container agrees, but a second labelled container's abbreviated
+			// id shares no prefix relation with the recorded id, so the
+			// labelled comparison still disagrees. A prefix-equal comparison
+			// must not swallow a different container.
+			//
+			// The state records the recorded container's short form, so the
+			// recorded container's own abbreviated id agrees exactly and the
+			// mismatch is the leftover's — today and after the comparison fix.
+			name: "short id that is not a prefix of the recorded",
+			setup: func(t *testing.T, env testInstanceEnv, fake *runtime.Fake, port int) {
+				fake.ShortIDs(true)
+				testSeedBlip(t, fake, testFullID, true, port, testDefaultImage, testSettingsSHA256())
+				testSeedBlip(t, fake, testOtherFullID, true, port+1, testDefaultImage, testSettingsSHA256())
+				testWriteState(t, env.statePath(), state.Instance{
+					URL:         testUrlFor(port),
+					ContainerID: testFullID[:12],
+					Backend:     "fake",
+					Version:     testDefaultImage,
+				})
+			},
+			wantMessage: "is not the recorded",
 		},
 		{
 			// Labels agree, container runs, but the state url's port is not
@@ -743,7 +906,10 @@ func TestUpStateMismatch(t *testing.T) {
 			tc.setup(t, env, fake, port)
 
 			code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
-			testWantFailure(t, code, stdout, stderr, 5, "state_mismatch")
+			message := testWantFailure(t, code, stdout, stderr, 5, "state_mismatch")
+			if tc.wantMessage != "" && !strings.Contains(message, tc.wantMessage) {
+				t.Fatalf("state_mismatch message %q does not carry the row's reason %q", message, tc.wantMessage)
+			}
 			testWantNoMutations(t, fake)
 		})
 	}
@@ -930,6 +1096,88 @@ func TestUpStoppedContainerRecreates(t *testing.T) {
 	}
 	if testCountOp(fake.Calls(), "start") != 1 {
 		t.Fatalf("start calls %v, want exactly one (the fresh container)", testCallLog(fake.Calls()))
+	}
+}
+
+// Pin 1 (job 0162): the recreate path under the short listing. A stopped
+// recorded container is listed by nerdctl's `ps -q` shape — the 12-char prefix
+// of the 64-char id the state record carries — and the recreate's stop and
+// remove ids come from Inspect, which answers the full stored id, never the
+// listed short one. The case pins exit 0, the URL line, the stop/remove/create
+// order and the full id on both mutation calls.
+func TestUpStoppedShortListedIDRecreateUsesFullID(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.ShortIDs(true)
+	testSeedBlip(t, fake, testFullID, false, port, testDefaultImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: testFullID,
+		Backend:     "fake",
+		Version:     testDefaultImage,
+		StartedAt:   time.Now().UTC(),
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	fake.Publish(port)
+
+	// The fixture's wire facts, measured before the flow runs: the list
+	// answers the 12-char prefix, while the recorded full id resolves to the
+	// stored container — stopped, labels and port agreeing — so the only
+	// disagreement the run can act on is the stopped state.
+	listed, err := fake.ListByLabel(context.Background(), testLabelOwner, testUidLabel())
+	if err != nil {
+		t.Fatalf("list labelled containers: %v", err)
+	}
+	if len(listed) != 1 {
+		t.Fatalf("listed containers %v, want exactly one", listed)
+	}
+	if got := listed[0]; len(got) != 12 || got != testFullID[:12] {
+		t.Fatalf("listed id %q, want the 12-char prefix %q of the recorded %q", got, testFullID[:12], testFullID)
+	}
+	container, err := fake.Inspect(context.Background(), testFullID)
+	if err != nil {
+		t.Fatalf("inspect the recorded full id %q: %v", testFullID, err)
+	}
+	if container.ID != testFullID {
+		t.Fatalf("the recorded full id resolved to %q, want the stored %q", container.ID, testFullID)
+	}
+	if container.Running {
+		t.Fatal("the seeded container runs, want the stopped state the recreate path acts on")
+	}
+	if container.HostPort != port {
+		t.Fatalf("seeded container publishes port %d, want %d", container.HostPort, port)
+	}
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+
+	// The recreate order, and both mutation calls carry the full id Inspect
+	// answered — not the 12-char id the list handed out.
+	testWantRecreate(t, fake, testFullID)
+	for _, call := range fake.Calls() {
+		if call.Op != "stop" && call.Op != "remove" {
+			continue
+		}
+		if call.ID == testFullID[:12] {
+			t.Fatalf("the %s carried the listed 12-char id %q: %v", call.Op, call.ID, testCallLog(fake.Calls()))
+		}
+		if call.ID != testFullID {
+			t.Fatalf("the %s carried id %q, want the recorded full id %q", call.Op, call.ID, testFullID)
+		}
+	}
+
+	// The recorded container is stopped and removed, never started.
+	for _, call := range fake.Calls() {
+		if call.Op == "start" && (call.ID == testFullID || call.ID == testFullID[:12]) {
+			t.Fatalf("the flow started the recorded container: %v", testCallLog(fake.Calls()))
+		}
 	}
 }
 
