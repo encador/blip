@@ -4,8 +4,8 @@ status: working
 ## State
 Base: fc83c3f1fd29c89e637c5f5709b97557fe92182a
 Milestones: M1–M4 done; M5 in flight (this job); M6 remaining
-Done: phase 0 contract edits (42105ff); task 1 accepted (0092–0095, escalations resolved ddd9c68); task 1b accepted — config usability fix (0096–0099), audit green, the engines-key probe read against the resultsValue precedent, 21 pins green
-Remaining: task 2 (doctor offline); task 3 (--probe, incl. the preflight-usability case); closing run + live smoke
+Done: phase 0 contract edits (42105ff); task 1 accepted (0092–0095, escalations resolved ddd9c68); task 1b accepted — config usability fix (0096–0099), audit green, the engines-key probe read against the resultsValue precedent, 21 pins green; task 2 delivered — doctor offline (0102–0108): 19 frozen cases + 5 review pins + 1 exit-order pin green, fix 0106 for review 0104's finding 2, gate green
+Remaining: task 3 (--probe, incl. the preflight-usability case); closing run + live smoke
 Tree: clean
 Blocked: -
 ## Work
@@ -16,6 +16,7 @@ Blocked: -
 - triage 0094 escalations: probe body usability kept request-level (the preflight owns it); config 2xx shapeless body accepted as a defect (engines key required); comment corrections to ride the fix
 - commit: ddd9c68 usability rules pinned — DESIGN §8 + DECISIONS entry
 - dispatch: task 1b from ddd9c68 — drafter 0096 (fixtures measured through the real pipeline, cases 1-2 failing for the intended reason, 3-4 green as regression guards, cda94f5), writer 0097 (engines-key raw probe + the three comment corrections, gate green on the runner's own run, 573f91d), review 0098 (1 comment-only finding, 5 uncovered), drafter 0099 (4 uncovered cases pinned green, 5d3b7a0)
+- dispatch: task 2 from c4a99d5 — the M1 pin "doctor honours a post-word --url" corrected in place first (it pinned the stub's exit 2; fa06820); drafter 0102 (fixtures measured — started_at "2026-11-25T10:30:00Z" round-trips byte-identically, pflag parses --engines "" as zero values, Resolve resolves a state url "not a url" — 19 cases frozen, 16 failing on the stub for their intended reasons, the flag/hint cases green locks, 4aaa097); writer 0103 (doctor.go new + the cli.go branch off the stub, gate green on the runner's own run, b2ee703); review 0104 (2 findings, 5 uncovered); drafter 0105 (5 adjudicated pins, 4 green locks + the finding-2 pin failing as intended); writer 0106 (dial re-keyed on the resolved base, b265dc9); review 0107 (no findings); drafter 0108 (exit-4-wins-over-problems pinned green, 8c9bc94)
 ## Decisions
 - T1-D1: probe ok stays request-level even on a shapeless 2xx body — the composed flow's preflight (a Do-shaped call with M2's usability rules) aborts before any probe, so the hole is unreachable in doctor itself; per-engine body checking would re-ask the ground-truth question the pin exists to avoid (review 0094, escalation 1; ddd9c68)
 - T1-D2: review 0094's config finding accepted — a 2xx `{}` decoded as a clean bill; /config now requires `engines` as a non-null array (the probe candidates, M2 results-key precedent), scalars decode as found; fix job before task 3 (escalation 2; ddd9c68)
@@ -24,4 +25,8 @@ Blocked: -
 - audit: task 1b accepted — gate green, scope exact (instance.go, search_test.go, testutil.go comment-only), the engines raw-key probe verified against the resultsValue precedent
 - decision: the ConfigBody doc defect gets its own comment-only job — no later task's writer scope touches testutil.go, and a future drafter trusting that extras list would mis-build fixtures
 - T1b-D1: review 0098's discarded 302-composition case endorsed (the status gate fires before body handling, already pinned for Config); comment defect accepted as real
+- T2-D1: the M1 pin "doctor honours a post-word --url" corrected before the writer ran — it pinned exit 2 "command still a stub", which the frozen cases necessarily supersede; the correction keeps its intent (env names a healthy fake, the post-word --url names a closed port → exit 4, the fake never asked)
+- T2-D2: doctorUsage carries a Commands section — the M1 pin TestStubCommandURLPrecedence asserts "Commands" in `doctor --url=garbage --help`'s text and stays green
+- T2-D3: review 0104 triaged — finding 1 (exitUpstream undefined) discarded, it is the M3 package-level const in internal/cli/search.go:25 outside the reviewer's read set; finding 2 accepted: reachable answers the resolved URL, so a usable flag/env base is dialled even when the state file's own url is unusable, the state.invalid problem riding the payload (DESIGN §8 "the resolved URL … and /healthz reachability"; task 3's pinned analogy "the offline problem rides the probe payload") — the writer's literal no-dial reading of the runner's ambiguous job line recorded, fix 0106; uncovered: the reviewer's case-1 expected values corrected before pinning (a non-url state problem does not suppress the dial — reachable true), case 5 (state url "http://") discarded as a pure composition of case 8's gate that would freeze url/source the case list left open
+- T2-D4: review 0107 clean; its exit-4-wins-over-problems uncovered case pinned (0108), the three env-variant compositions not pinned
 - dispatch: comment-only fix from 8167e70 — writer 0100 (2b4156f), review 0101 (3c972f7, comment-only verified, no findings); audit: diff read, three-line comment change, gate green; reviewer's three uncovered behavioural-pin suggestions discarded — decode shapes already pinned (extras dropped, engines-key usability), no case list named them
