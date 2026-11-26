@@ -94,7 +94,7 @@ history, nothing to purge.
 
 | thing | value |
 |---|---|
-| state file | `$XDG_STATE_HOME/blip/instance.json` — `{url, container_id, backend, version, started_at}` |
+| state file | `$XDG_STATE_HOME/blip/instance.json` — `{url, container_id, backend, version, started_at}`; `version` is the image ref the container was created from (pinned 2026-11-26) |
 | locks | `$XDG_RUNTIME_DIR/blip/instance.lock` (fallback `$TMPDIR/blip-$UID/`) |
 | settings file | `$XDG_STATE_HOME/blip/settings.yml` — embedded bytes, written by blip, never parsed |
 | container | name `blip-searxng-<uid>`; labels `com.blip.searxng=<uid>`, `com.blip.settings-sha256`, `com.blip.image` |
@@ -456,6 +456,44 @@ it is removed and recreated. Errors are the runtime's own, in the foreground.
 `down`: stop (`-t 5`), remove, delete `instance.json`, and always sweep
 labelled containers left by a crashed run; "already gone" is success.
 Exit `0`; `4` no runtime / backend failure.
+
+**Error codes, outputs and pins** (added 2026-11-26, DECISIONS): the
+instance commands speak the §3 stderr object with a closed registry —
+`no_runtime` (exit 4: detection found nothing, or a named `--runtime` is
+not detected; the message suggests `--url`), `pull_failed` (4),
+`start_failed` (4: create or start error, or the readiness ceiling),
+`runtime_error` (4: a backend operation failing mid-flow — list,
+inspect, stop, remove), `adopt_refused` (5), `state_mismatch` (5: every
+state/container disagreement, plus an unreadable, malformed or incomplete
+state file on `up` — blip never silently overwrites a state file it
+cannot read; `down` ignores state readability, deletes the file and
+sweeps by label regardless), `settings_write` (5). Exit map per §5:
+`up` 0/2/4/5, `down` 0/2/4. stdout on success: `up` prints **only the
+URL line**, `down` prints nothing; stderr: pull progress forwarded
+verbatim, one plain-text line per mutation action, errors the
+single-line JSON object as ever.
+
+Pins, same date: the lock is a **blocking** `flock` — no timeout, flock
+releases on process death, so no stale-lock case exists — held by both
+commands for the whole flow, so a second `up` serialises and then
+re-runs the decision table; a detection candidate counts when its
+socket **dials** (the podman socket-activated service starts on dial),
+and an undialable `DOCKER_HOST` falls through to the next candidate;
+an explicit `--runtime` filters detection and a named-but-missing
+backend is exit 4 `no_runtime` naming it, `auto` is the default and any
+other value is `invalid_flag` 2; `--image` takes any non-empty ref and
+an empty one is `invalid_flag` 2; the default image is pinned
+`docker.io/searxng/searxng:2026.11.23-a7163d091` (dated tags carry
+commit suffixes, measured on the registry; the pin moves by job, not
+at runtime); the `com.blip.image` label and the state record's
+`version` carry the image ref as passed to create; the stop timeout is
+5 s everywhere (recreate and `down`); the readiness poll goes through
+the egress client with the rule `{127.0.0.1}` (§11.3 — it is a blip
+call), dial 1 s per attempt, 200 ms interval, 30 s ceiling, the caller's
+context always honoured, 2xx = ready — and on readiness failure the
+container is stopped and removed: a failed `up` leaves no container.
+Doctor is unchanged: container-vs-state checks are `up`'s decision
+table (DECISIONS 2026-11-25 stands).
 
 Runtime detection order:
 
