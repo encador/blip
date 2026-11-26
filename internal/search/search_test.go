@@ -1081,3 +1081,127 @@ func TestProbeLatencyMS(t *testing.T) {
 	}
 	onlyRequest(t, failFake, "/search")
 }
+
+// Cases pinned by job 0095 from review 0094's uncovered list: compositions
+// of the job-0092 rules on the instance surface.
+
+func TestProbeUnresponsiveOtherEngine(t *testing.T) {
+	s := testutil.Start(t)
+	// Another engine is unresponsive; the probe names brave. The check is by
+	// name, so the entry never fails this probe.
+	s.RespondSearch("blip-doctor", testutil.Fill(3), [][]string{{"google", "Suspended: too many requests"}})
+
+	res := search.Probe(context.Background(), s.URL, "brave")
+	if !res.OK {
+		t.Fatalf("probe with another engine unresponsive: OK = false, want true (error %q)", res.Error)
+	}
+	if res.Error != "" {
+		t.Fatalf("error %q, want empty: google's unresponsive entry is not brave's", res.Error)
+	}
+	if res.Results != 3 {
+		t.Fatalf("results = %d, want the raw upstream 3", res.Results)
+	}
+	onlyRequest(t, s, "/search")
+}
+
+func TestInstanceSurface302(t *testing.T) {
+	const target = "https://duckduckgo.com/?q=blip-doctor"
+	redirect := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", target)
+		w.WriteHeader(http.StatusFound)
+	}
+
+	t.Run("healthz", func(t *testing.T) {
+		s := testutil.Start(t)
+		s.Respond(redirect)
+
+		if search.Healthz(context.Background(), s.URL) {
+			t.Fatal("302 /healthz: Healthz = true, want false")
+		}
+		onlyRequest(t, s, "/healthz")
+	})
+
+	t.Run("config", func(t *testing.T) {
+		s := testutil.Start(t)
+		s.Respond(redirect)
+
+		if _, err := search.Config(context.Background(), s.URL); err == nil {
+			t.Fatal("302 /config: no error, want error")
+		}
+		onlyRequest(t, s, "/config")
+	})
+}
+
+func TestInstanceSurfacePathPrefix(t *testing.T) {
+	s := testutil.Start(t)
+	engines := []testutil.Engine{
+		{Name: "brave", Enabled: true},
+		{Name: "google", Enabled: false},
+	}
+	s.RespondHealthz(http.StatusOK)
+	s.RespondConfig("2024.11.1+5f1c2d9", true, true, engines)
+	s.RespondSearch("blip-doctor", testutil.Fill(1), nil)
+	base := s.URL + "/searx"
+
+	if !search.Healthz(context.Background(), base) {
+		t.Fatal("prefixed /healthz: Healthz = false, want true")
+	}
+	cfg, err := search.Config(context.Background(), base)
+	if err != nil {
+		t.Fatalf("prefixed /config: unexpected error: %v", err)
+	}
+	if cfg.Version != "2024.11.1+5f1c2d9" {
+		t.Fatalf("version %q, want /config's version verbatim", cfg.Version)
+	}
+	if len(cfg.Engines) != len(engines) {
+		t.Fatalf("%d engines, want %d", len(cfg.Engines), len(engines))
+	}
+	res := search.Probe(context.Background(), base, "brave")
+	if !res.OK {
+		t.Fatalf("prefixed /search: OK = false, want true (error %q)", res.Error)
+	}
+
+	seen := s.Requests()
+	want := []string{"/searx/healthz", "/searx/config", "/searx/search"}
+	if len(seen) != len(want) {
+		t.Fatalf("%d requests recorded, want %d in call order", len(seen), len(want))
+	}
+	for i, path := range want {
+		if seen[i].Path != path {
+			t.Fatalf("request %d path %q, want %q", i, seen[i].Path, path)
+		}
+	}
+}
+
+func TestInstanceSurfaceBadBase(t *testing.T) {
+	s := testutil.Start(t)
+	// The fake's own host under a non-http(s) scheme: a dial would be
+	// recorded, so the zero-request assertion is real.
+	ftpBase := "ftp://" + strings.TrimPrefix(s.URL, "http://")
+	const hostless = "http://"
+
+	if search.Healthz(context.Background(), ftpBase) {
+		t.Fatal("non-http(s) base: Healthz = true, want false")
+	}
+	if seen := s.Requests(); len(seen) != 0 {
+		t.Fatalf("non-http(s) base: %d requests recorded, want none", len(seen))
+	}
+
+	if _, err := search.Config(context.Background(), hostless); err == nil {
+		t.Fatal("hostless base: Config error = nil, want error")
+	}
+	if seen := s.Requests(); len(seen) != 0 {
+		t.Fatalf("hostless base: %d requests recorded, want none", len(seen))
+	}
+
+	res := search.Probe(context.Background(), hostless, "brave")
+	if res.OK {
+		t.Fatal("hostless base: OK = true, want false")
+	}
+	if res.Error == "" {
+		t.Fatal("hostless base: error empty, want non-empty")
+	}
+	if seen := s.Requests(); len(seen) != 0 {
+		t.Fatalf("hostless base: %d requests recorded, want none", len(seen))
+	}
+}
