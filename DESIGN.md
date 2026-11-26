@@ -457,6 +457,9 @@ it is removed and recreated. Errors are the runtime's own, in the foreground.
 
 `down`: stop (`-t 5`), remove, delete `instance.json`, and always sweep
 labelled containers left by a crashed run; "already gone" is success.
+Down is **best-effort end to end**: every step is attempted, the first
+failure reported once after everything has been tried — one backend
+hiccup never strands the state record or a leftover behind it.
 Exit `0`; `4` no runtime / backend failure.
 
 **Error codes, outputs and pins** (added 2026-11-26, DECISIONS): the
