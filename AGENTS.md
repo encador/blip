@@ -12,3 +12,15 @@ never replaces it. The tree is expected clean: `go vet` output, any
 Tests are behavioural contracts: table-driven, at package boundaries
 (public API or CLI), never internal structure. New cases join the
 existing test files' idioms rather than inventing new harnesses.
+
+Measured pipeline traps, for anyone writing test fixtures — measure a
+fixture through the real pipeline before pinning it, never assume:
+
+go-readability strips headings similar to the page title (similarity
+0.75, containment not exact match — a fixture whose heading repeats the
+title loses it); relative hrefs resolve against the final URL after
+redirects; readability leaves `#fragment` hrefs unresolved, so fragment
+detection must see the raw href; html2md escapes literal backticks,
+percent-encodes parentheses and other special characters in link
+destinations, and answers embedded code fences with longer backtick
+runs, never tildes.
