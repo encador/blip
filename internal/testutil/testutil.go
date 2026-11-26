@@ -3,7 +3,7 @@
 // renders canned /search responses with the raw, unsanitised fields a real
 // instance emits.
 //
-// Only /search exists in M2; /config and /healthz are later milestones'.
+// /search, /config and /healthz all exist from M5 on.
 package testutil
 
 import (
@@ -176,4 +176,31 @@ func Fill(n int) []Result {
 		}
 	}
 	return rs
+}
+
+// The M5 canned /healthz and /config support: compile stubs only, no
+// behaviour, so the frozen cases in internal/search/search_test.go
+// build and fail for one intended reason — no canned /healthz or
+// /config answer is installed and the default 404 handler answers. The
+// task 1 writer implements them.
+
+// Engine is one canned /config engine entry.
+type Engine struct {
+	Name    string
+	Enabled bool
+}
+
+// ConfigBody renders a SearXNG /config response. Stub: not implemented.
+func ConfigBody(version string, limiter, publicInstance bool, engines []Engine) string {
+	return ""
+}
+
+// RespondHealthz installs a canned /healthz answer with status. Stub:
+// not implemented (installs nothing).
+func (s *SearXNG) RespondHealthz(status int) {
+}
+
+// RespondConfig installs a canned /config response rendering ConfigBody.
+// Stub: not implemented (installs nothing).
+func (s *SearXNG) RespondConfig(version string, limiter, publicInstance bool, engines []Engine) {
 }

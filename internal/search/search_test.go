@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/encador/blip/internal/search"
 	"github.com/encador/blip/internal/testutil"
@@ -759,4 +760,324 @@ func TestShortBodyIsUnreachable(t *testing.T) {
 	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
 		t.Fatalf("short body: error %v, want unreachable", err)
 	}
+}
+
+// Cases pinned by job 0092 for the M5 task 1 diff: the instance surface
+// doctor leans on — /healthz, /config and the per-engine probe.
+
+// shortCtxTimeout is the caller's ctx for the asleep cases: short enough
+// that no client budget (1 s dial, 5 s / 20 s totals) can be what ends the
+// call.
+const shortCtxTimeout = 50 * time.Millisecond
+
+// ctxHonourBound bounds a call whose caller ctx expires at shortCtxTimeout.
+// It is far under the 1 s dial budget: a client that honours its ctx
+// returns in tens of milliseconds, one that waits for a budget does not.
+const ctxHonourBound = 500 * time.Millisecond
+
+// shortCtx returns a context that expires after shortCtxTimeout.
+func shortCtx(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), shortCtxTimeout)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// asleep is a handler that sleeps for d before answering: only the caller's
+// ctx can end the call in time.
+func asleep(d time.Duration) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(d)
+		fmt.Fprint(w, "{}")
+	}
+}
+
+// onlyRequest fails unless exactly one request was recorded, to path. Every
+// frozen call below must have reached its endpoint; the fake records a
+// request before the handler runs, so an aborted call is counted too.
+func onlyRequest(t *testing.T, s *testutil.SearXNG, path string) testutil.Request {
+	t.Helper()
+	seen := s.Requests()
+	if len(seen) != 1 {
+		t.Fatalf("%d requests recorded, want exactly 1 to %s", len(seen), path)
+	}
+	if seen[0].Path != path {
+		t.Fatalf("request path %q, want %q", seen[0].Path, path)
+	}
+	return seen[0]
+}
+
+func TestHealthzStatusCodes(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		status int
+		want   bool
+	}{
+		{"200", http.StatusOK, true},
+		{"404", http.StatusNotFound, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := testutil.Start(t)
+			s.RespondHealthz(tt.status)
+
+			if got := search.Healthz(context.Background(), s.URL); got != tt.want {
+				t.Fatalf("healthz %d: Healthz = %v, want %v", tt.status, got, tt.want)
+			}
+			onlyRequest(t, s, "/healthz")
+		})
+	}
+}
+
+func TestHealthzAsleep(t *testing.T) {
+	s := testutil.Start(t)
+	s.Respond(asleep(500 * time.Millisecond))
+
+	ctx := shortCtx(t)
+	start := time.Now()
+	got := search.Healthz(ctx, s.URL)
+	elapsed := time.Since(start)
+
+	if got {
+		t.Fatal("asleep /healthz: Healthz = true, want false")
+	}
+	if elapsed >= ctxHonourBound {
+		t.Fatalf("asleep /healthz: Healthz took %v, want well under a second (the caller's ctx ends the call, not a budget)", elapsed)
+	}
+	onlyRequest(t, s, "/healthz")
+}
+
+func TestConfigDecode(t *testing.T) {
+	engines := []testutil.Engine{
+		{Name: "brave", Enabled: true},
+		{Name: "duckduckgo", Enabled: false},
+		{Name: "wikipedia", Enabled: true},
+	}
+	s := testutil.Start(t)
+	// /search stays canned: doctor installs /healthz and /config next to the
+	// search response, and all three paths must answer at once.
+	s.RespondSearch("blip-doctor", testutil.Fill(1), nil)
+	s.RespondHealthz(http.StatusOK)
+	s.RespondConfig("2024.11.1+5f1c2d9", true, true, engines)
+
+	// The canned body carries extra keys at the top level and per engine,
+	// with limiter in the upstream object shape; the client must drop the
+	// extras by not decoding them.
+	body := testutil.ConfigBody("2024.11.1+5f1c2d9", true, true, engines)
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(body), &top); err != nil {
+		t.Fatalf("config body is not a JSON object: %v", err)
+	}
+	if len(top) <= 4 {
+		t.Fatalf("config body carries %d top-level keys, want the four payload keys plus extras: %s", len(top), body)
+	}
+	var limiter map[string]json.RawMessage
+	if err := json.Unmarshal(top["limiter"], &limiter); err != nil {
+		t.Fatalf("config body limiter is not an object (upstream shape): %v", err)
+	}
+	if _, ok := limiter["enabled"]; !ok {
+		t.Fatalf("config body limiter has no enabled key: %v", limiter)
+	}
+	var perEngine []map[string]json.RawMessage
+	if err := json.Unmarshal(top["engines"], &perEngine); err != nil {
+		t.Fatalf("config body engines: %v", err)
+	}
+	for i, e := range perEngine {
+		if len(e) <= 2 {
+			t.Fatalf("config body engine %d carries %d keys, want name/enabled plus extras: %v", i, len(e), e)
+		}
+	}
+
+	cfg, err := search.Config(context.Background(), s.URL)
+	if err != nil {
+		t.Fatalf("search.Config: unexpected error: %v", err)
+	}
+	if cfg == nil {
+		t.Fatal("search.Config returned no config (stub)")
+	}
+	if cfg.Version != "2024.11.1+5f1c2d9" {
+		t.Fatalf("version %q, want /config's version verbatim", cfg.Version)
+	}
+	if !cfg.Limiter {
+		t.Fatal("limiter = false, want /config's limiter.enabled (upstream limiter is an object, the payload bool is the nested field)")
+	}
+	if !cfg.PublicInstance {
+		t.Fatal("public_instance = false, want /config's bool")
+	}
+	if len(cfg.Engines) != len(engines) {
+		t.Fatalf("%d engines, want %d", len(cfg.Engines), len(engines))
+	}
+	for i, want := range engines {
+		if cfg.Engines[i].Name != want.Name || cfg.Engines[i].Enabled != want.Enabled {
+			t.Fatalf("engine %d = {%q, %v}, want {%q, %v} in the body's order", i,
+				cfg.Engines[i].Name, cfg.Engines[i].Enabled, want.Name, want.Enabled)
+		}
+	}
+	onlyRequest(t, s, "/config")
+}
+
+func TestConfigErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{"404", func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		}},
+		{"malformed json", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"version":"2024.11.1`)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := testutil.Start(t)
+			s.Respond(tt.handler)
+
+			if _, err := search.Config(context.Background(), s.URL); err == nil {
+				t.Fatalf("config %s: no error, want error", tt.name)
+			}
+			onlyRequest(t, s, "/config")
+		})
+	}
+}
+
+func TestConfigAsleep(t *testing.T) {
+	s := testutil.Start(t)
+	s.Respond(asleep(500 * time.Millisecond))
+
+	if _, err := search.Config(shortCtx(t), s.URL); err == nil {
+		t.Fatal("asleep /config: no error, want error (the caller's ctx is honoured)")
+	}
+	onlyRequest(t, s, "/config")
+}
+
+func TestProbeRequestShape(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("blip-doctor", testutil.Fill(1), nil)
+
+	_ = search.Probe(context.Background(), s.URL, "brave")
+	r := onlyRequest(t, s, "/search")
+
+	if got := r.Params.Get("q"); got != "blip-doctor" {
+		t.Fatalf("q param %q, want blip-doctor", got)
+	}
+	if got := r.Params.Get("format"); got != "json" {
+		t.Fatalf("format param %q, want json", got)
+	}
+	if got := r.Params.Get("engines"); got != "brave" {
+		t.Fatalf("engines param %q, want the probed engine name", got)
+	}
+	if r.UserAgent != "blip/dev" {
+		t.Fatalf("User-Agent %q, want blip/<version>", r.UserAgent)
+	}
+	// A probe carries no time range: the param is absent, not merely empty.
+	if _, ok := r.Params["time_range"]; ok {
+		t.Fatalf("time_range param present (%q), want absent", r.Params.Get("time_range"))
+	}
+}
+
+func TestProbeCountsRawResults(t *testing.T) {
+	s := testutil.Start(t)
+	s.RespondSearch("blip-doctor", testutil.Fill(15), nil)
+	// Installing the canned /healthz and /config after the /search response
+	// must not uninstall it: the fake serves all three paths at once.
+	s.RespondHealthz(http.StatusOK)
+	s.RespondConfig("2024.11.1+5f1c2d9", true, true, []testutil.Engine{{Name: "brave", Enabled: true}})
+
+	res := search.Probe(context.Background(), s.URL, "brave")
+	if !res.OK {
+		t.Fatalf("probe of a 200 search response: OK = false, want true (error %q)", res.Error)
+	}
+	if res.Results != 15 {
+		t.Fatalf("results = %d, want the raw upstream 15 (the probe never applies search.Do's 10 cap)", res.Results)
+	}
+	onlyRequest(t, s, "/search")
+}
+
+func TestProbeUnresponsiveEngineReason(t *testing.T) {
+	s := testutil.Start(t)
+	const reason = "Suspended: too many requests"
+	s.RespondSearch("blip-doctor", testutil.Fill(1), [][]string{{"brave", reason}})
+
+	res := search.Probe(context.Background(), s.URL, "brave")
+	if res.OK {
+		t.Fatal("probe of an unresponsive engine: OK = true, want false")
+	}
+	if res.Error != reason {
+		t.Fatalf("error %q, want the unresponsive reason verbatim %q", res.Error, reason)
+	}
+	onlyRequest(t, s, "/search")
+}
+
+func TestProbeHTTPError(t *testing.T) {
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+
+	res := search.Probe(context.Background(), s.URL, "brave")
+	if res.OK {
+		t.Fatal("probe of a 500: OK = true, want false")
+	}
+	if res.Error != "http 500" {
+		t.Fatalf("error %q, want %q", res.Error, "http 500")
+	}
+	onlyRequest(t, s, "/search")
+}
+
+func TestProbe302NeverFollowed(t *testing.T) {
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://duckduckgo.com/?q=blip-doctor")
+		w.WriteHeader(http.StatusFound)
+	})
+
+	res := search.Probe(context.Background(), s.URL, "brave")
+	if res.OK {
+		t.Fatal("probe of a 302: OK = true, want false")
+	}
+	if res.Error != "http 302" {
+		t.Fatalf("error %q, want %q", res.Error, "http 302")
+	}
+	// The redirect is never followed: no second dial, ever.
+	onlyRequest(t, s, "/search")
+}
+
+func TestProbeAsleep(t *testing.T) {
+	s := testutil.Start(t)
+	s.Respond(asleep(500 * time.Millisecond))
+
+	res := search.Probe(shortCtx(t), s.URL, "brave")
+	if res.OK {
+		t.Fatal("asleep /search: OK = true, want false")
+	}
+	if res.Error != "context deadline exceeded" {
+		t.Fatalf("error %q, want %q", res.Error, "context deadline exceeded")
+	}
+	onlyRequest(t, s, "/search")
+}
+
+func TestProbeLatencyMS(t *testing.T) {
+	okFake := testutil.Start(t)
+	okFake.RespondSearch("blip-doctor", testutil.Fill(1), nil)
+	ok := search.Probe(context.Background(), okFake.URL, "brave")
+	if !ok.OK {
+		t.Fatalf("canned 200: OK = false, want true (error %q); the ok half needs a real ok probe", ok.Error)
+	}
+	if ok.LatencyMS < 0 {
+		t.Fatalf("ok probe: latency_ms = %d, want >= 0", ok.LatencyMS)
+	}
+	onlyRequest(t, okFake, "/search")
+
+	failFake := testutil.Start(t)
+	failFake.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	failed := search.Probe(context.Background(), failFake.URL, "brave")
+	if failed.OK {
+		t.Fatal("500: OK = true, want false; the failed half needs a real failed probe")
+	}
+	if failed.LatencyMS < 0 {
+		t.Fatalf("failed probe: latency_ms = %d, want >= 0", failed.LatencyMS)
+	}
+	onlyRequest(t, failFake, "/search")
 }
