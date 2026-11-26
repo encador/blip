@@ -351,6 +351,10 @@ engines costs 10–25 s.
 2026-11-25, DECISIONS): `state.invalid` — offline, the state file exists but
 is unusable (unreadable, malformed, no url, or a url that is not a usable
 http(s) URL — v1's whole definition; container-vs-state checks are M6's);
+the state url's usability is a finding, never a dial gate: the dial
+answers the resolved base whenever that base is usable, and with the
+state url itself as the resolved base an unusable one records no request
+(pinned 2026-11-25, DECISIONS);
 `config.unreadable` — with `--probe`, `/config` is not a usable
 response: non-2xx, undecodable, or without `engines` as a non-null
 array (the probe candidates — the M2 `results`-key precedent, pinned
