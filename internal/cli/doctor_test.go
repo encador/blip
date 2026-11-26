@@ -1416,3 +1416,80 @@ func TestDoctorProbeMalformedStateWithHealthyProbe(t *testing.T) {
 	}
 	wantDoctorProbeEngineNames(t, payload.Engines, doctorProbeEngineA, doctorProbeEngineB)
 }
+
+// Job 0112 — two pins adjudicated by the runner from review 0111 of the
+// `--probe` diff (d2d0db3..34cb7b8): the review's accepted finding as one
+// representative, and its uncovered case 3. Three further uncovered cases
+// were discarded as pure compositions.
+
+// Pin 1 (review finding, runner-adjudicated representative) — the --probe
+// analog of TestDoctorNothingConfiguredMalformedState: a malformed state file,
+// nothing else configured (no env, no flag) and a healthy fake started so any
+// stray dial would be recorded. `doctor --probe` → exit 5, payload on stdout
+// carrying exactly one state.invalid problem, reachable:false, ok:false, url
+// and source null (present, not omitted), the four probe-only keys absent from
+// the bytes (no /config was read — nothing was dialled), stderr empty, and the
+// fake recorded zero requests. With no dial, a state finding is exit 5 whether
+// or not --probe was passed; 4 is for an unreachable instance. Expected to
+// fail against the current code, whose `case *probe:` branch takes !probing to
+// exit 4 (the observed exit).
+func TestDoctorProbeNothingConfiguredMalformedState(t *testing.T) {
+	dir := isolateConfigEnv(t)
+	s := startDoctorProbeFake(t)
+	writeDoctorState(t, dir, "garbage")
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "doctor", "--probe")
+	if code != 5 {
+		t.Fatalf("doctor --probe with nothing configured and a malformed state file: exit code %d, want 5 (a no-dial state finding is 5, not 4)", code)
+	}
+	raw := decodeDoctorRaw(t, out.String())
+	payload, rawProbe := decodeDoctorProbePayload(t, out.String())
+	if payload.OK {
+		t.Fatalf("ok = true, want false")
+	}
+	if payload.Reachable {
+		t.Fatalf("reachable = true, want false (nothing was dialled)")
+	}
+	wantNullKey(t, raw, "url")
+	wantNullKey(t, raw, "source")
+	wantOneDoctorProbeProblem(t, payload, "state.invalid")
+	wantNoDoctorProbeConfigKeys(t, rawProbe)
+	if errb.Len() != 0 {
+		t.Fatalf("doctor wrote to stderr: %q (the findings are the payload)", errb.String())
+	}
+	if requests := s.Requests(); len(requests) != 0 {
+		t.Fatalf("the fake recorded %d requests, want zero (a no-dial run must not dial): %+v", len(requests), requests)
+	}
+}
+
+// Pin 2 (review uncovered case 3, accepted) — a padded --engines name is
+// trimmed, matched and probed: the healthy three-engine fixture and
+// `doctor --probe --engines " duckduckgo "` (leading and trailing spaces
+// around the second enabled engine) → exit 0, payload carrying exactly one
+// engines entry named duckduckgo (the trimmed name), enabled:true, ok:true,
+// and the fake recording exactly one probe /search request with
+// engines=duckduckgo, the trimmed value (DESIGN §8: "--engines values are
+// trimmed"; the frozen blank-after-trim case pins only the negative half).
+func TestDoctorProbeEnginesPaddedNameTrimmed(t *testing.T) {
+	isolateConfigEnv(t)
+	s := startDoctorProbeFake(t)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "doctor", "--probe", "--engines", " "+doctorProbeEngineB+" ", "--url", s.URL)
+	if code != 0 {
+		t.Fatalf("doctor --probe --engines %q: exit code %d, want 0", " "+doctorProbeEngineB+" ", code)
+	}
+	payload, _ := decodeDoctorProbePayload(t, out.String())
+	wantDoctorProbeEngineNames(t, payload.Engines, doctorProbeEngineB)
+	if !payload.Engines[0].Enabled {
+		t.Fatalf("engines[0] = %+v, want enabled:true for the enabled engine", payload.Engines[0])
+	}
+	if !payload.Engines[0].OK {
+		t.Fatalf("engines[0] = %+v, want ok:true on a healthy probe", payload.Engines[0])
+	}
+	probes, engineNames := doctorProbeRecorded(t, s)
+	if len(probes) != 1 || engineNames[0] != doctorProbeEngineB {
+		t.Fatalf("probe requests = %+v (engines %v), want exactly one with the trimmed value engines=%q", probes, engineNames, doctorProbeEngineB)
+	}
+}
