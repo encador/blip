@@ -226,35 +226,3 @@ func dialable(ctx context.Context, path string) (bool, error) {
 	conn.Close()
 	return true, nil
 }
-
-// nerdctlBackend is §9's third backend, the nerdctl CLI. Detection needs
-// only its name; the exec implementation is job 0123 task 2's
-// (nerdctl.go), so every operation reports the gap instead of pretending
-// to run nerdctl.
-type nerdctlBackend struct{}
-
-var errNerdctlUnwired = errors.New("runtime: the nerdctl backend is not implemented yet")
-
-func (b *nerdctlBackend) Name() string { return "nerdctl" }
-
-func (b *nerdctlBackend) ListByLabel(context.Context, string, string) ([]string, error) {
-	return nil, errNerdctlUnwired
-}
-
-func (b *nerdctlBackend) Inspect(context.Context, string) (Container, error) {
-	return Container{}, errNerdctlUnwired
-}
-
-func (b *nerdctlBackend) Pull(context.Context, string, io.Writer) error {
-	return errNerdctlUnwired
-}
-
-func (b *nerdctlBackend) Create(context.Context, Spec) (string, error) {
-	return "", errNerdctlUnwired
-}
-
-func (b *nerdctlBackend) Start(context.Context, string) error { return errNerdctlUnwired }
-
-func (b *nerdctlBackend) Stop(context.Context, string, int) error { return errNerdctlUnwired }
-
-func (b *nerdctlBackend) Remove(context.Context, string) error { return errNerdctlUnwired }

@@ -160,7 +160,9 @@ body lines forwarded to the writer verbatim, 500 → error; 404 →
 NotFound.
 
 **Task 2 — nerdctl CLI backend** (writer files:
-`internal/runtime/nerdctl.go` (new); drafter files:
+`internal/runtime/nerdctl.go` (new), `internal/runtime/runtime.go`
+(the `nerdctlBackend` stub task 1 left as the seam comes out, the real
+methods live in nerdctl.go); drafter files:
 `internal/runtime/nerdctl_test.go`):
 
 - exec-based, docker-CLI-compatible argv; progress/pull stderr
