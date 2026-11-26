@@ -136,15 +136,18 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 	}
 
 	// The state read precedes the unconfigured decision: an unusable file is
-	// a finding even when nothing else is configured.
-	instance, problems, stateURLUnusable := readDoctorState()
+	// a finding even when nothing else is configured. Its own url's usability
+	// is reported but no longer gates the dial: the dial is the resolved
+	// base's, so a flag- or env-named instance is diagnosed even when the
+	// state file is at fault.
+	instance, problems, _ := readDoctorState()
 
 	base, source, resolved := config.Resolve(flagURL)
 
-	// Dial only a resolved *and* usable base, and never when the state file's
-	// own url is unusable: that problem already decided reachable false.
+	// Dial only a resolved *and* usable base. When nothing else is resolved,
+	// the base is the state url, so an unusable one still records no request.
 	reachable, dialled := false, false
-	if resolved && !stateURLUnusable && usableHTTPURL(base) {
+	if resolved && usableHTTPURL(base) {
 		dialled = true
 		reachable = search.Healthz(ctx, base)
 	}
@@ -191,8 +194,8 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 
 // readDoctorState loads the instance record, distinguishing absence from
 // unusability. It returns the record when it is usable (nil otherwise), the
-// problems the file raises, and whether the file's own url is unusable —
-// which forbids a dial even when a flag or env resolved another base.
+// problems the file raises, and whether the file's own url is unusable — the
+// latter informational for callers; the dial is keyed on the resolved base.
 func readDoctorState() (instance *state.Instance, problems []doctorProblem, stateURLUnusable bool) {
 	problems = []doctorProblem{}
 
