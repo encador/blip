@@ -8,10 +8,10 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 |---|---|---|---|
 | M1 | Skeleton & configuration | CLI dispatch, `--help`/`--version`, config precedence, egress client | done |
 | M2 | `search` | full search command per DESIGN §6 | done |
-| M3 | `read` core | fetch, redirect policy, extraction, truncation, multi-URL per DESIGN §7 | open |
-| M4 | `read` views | `--outline`, `--section`, `--for`, `--links` per DESIGN §7 | open |
-| M5 | `doctor` | offline diagnosis + `--probe` per DESIGN §8 | open |
-| M6 | `instance up\|down` | runtime backends, settings provisioning, state, lock per DESIGN §9–10 | open |
+| M3 | `read` core | fetch, redirect policy, extraction, truncation, multi-URL per DESIGN §7 | done |
+| M4 | `read` views | `--outline`, `--section`, `--for`, `--links` per DESIGN §7 | done |
+| M5 | `doctor` | offline diagnosis + `--probe` per DESIGN §8 | done |
+| M6 | `instance up\|down` | runtime backends, settings provisioning, state, lock per DESIGN §9–10 | done |
 
 ## M1 — Skeleton & configuration
 
@@ -61,34 +61,51 @@ target; followed hops in `final_url`; private/link-local target refused
 threshold; extraction emits markdown with outline/sections/links in the
 model; structural truncation (whole sections dropped, `… N sections omitted
 (N chars)` marker, leading sections + outline on an oversize default);
-multi-URL array with per-URL `{url, error:{code,message}}` entries, exit 0
-if ≥1 produced content, 7 if none; single-URL keeps 3/4/5; `-` from stdin,
-empty stdin → 2; human mode `=== <url> ===` separators; UA sent.
+array always (one object per URL, single URL included) with per-URL
+`{url, error:{code,message}}` entries, exit 0 if ≥1 produced content, 7 if
+none; single-URL failure keeps 3/4/5 on stderr; `-` from stdin,
+empty stdin → 2; UA sent.
 
 Acceptance: `go test ./...` against `httptest` servers; no request dials
 outside the call's rule (egress assertion).
 
 ## M4 — `read` views
 
-Cases: `--outline` (`[{id, level, title, chars}]`); section ids slug +
-numeric suffix on duplicates, stable within a run; `--section` by id and by
-heading text, repeatable; `--for` BM25 over ≤900-char paragraph chunks,
-deterministic across runs, top 3 passages; `--links` main-content only
+Cases: `--outline` (`[{id, level, title, chars}]`, content empty); section
+ids slug + numeric suffix on duplicates, stable within a run; `--section` by
+id and by heading text, repeatable, document-order output, all-or-nothing per
+URL — an unmatched value → `no_section` (exit 3); `--for` BM25 over
+≤900-char paragraph chunks, deterministic across runs, top 3 passages, an
+all-zero query → `no_match` (exit 3); `--links` main-content only
 (`{text, url}`); any two view flags together → exit 2; `--max-chars`
-composes with every view.
+composes with every view by rounding down to whole items, `truncated: true`
+plus a marker whenever the cap fired.
 
-Acceptance: `go test ./...`.
+Acceptance: `go test ./...`; a live smoke — `--outline` on a public page,
+then `--for <query>`, then `--section <an id from that outline>`, the agent
+flow the views exist for.
 
 ## M5 — `doctor`
 
 Cases: offline default — resolved URL + source (`flag|env|state`),
-`instance.json` contents, `/healthz` reachability; unreachable → 4; state
-inconsistency → 5; no engine traffic offline; `--probe` — `/config`
-fields (`version`, `limiter`, `public_instance`, `engines` present only
-with `--probe`), format=json preflight 403 →
-`problems:[{code:"settings.formats"}]`, per-engine probe (ok, results,
-error, latency) with 20 s budget, `--engines` narrowing, `--all-engines`
-including disabled; exit 5 when problems found; output JSON shape per
+`instance.json` contents (the state record's five keys: url,
+container_id, backend, version, started_at — the record has no port
+field; restated 2026-11-25), `/healthz` reachability; unreachable → 4;
+state inconsistency (`state.invalid`) → 5; no engine traffic offline;
+findings are the payload — stdout JSON on failing diagnoses too, never
+the stderr error object, save the shared unconfigured flow (nothing
+configured, no state file → 4 `no_url` hint, no payload); `--probe` —
+`/config` fields (`version`, `limiter` (the `enabled` bool),
+`public_instance`, `engines` present only with `--probe`), probe order
+`/healthz` → `/config` → name validation → format=json preflight
+(`q=blip-doctor`; 403 → `problems:[{code:"settings.formats"}]` and the
+probe aborts, `engines: []`) → per-engine probes
+(`q=blip-doctor&engines=<name>`, ok/results/error/latency, 20 s budget,
+`/config` order, 0 results is data not failure), `--engines` selection
+from the full list (unknown name → 2 after `/config`), `--all-engines`
+including disabled (both without `--probe` → 2); `config.unreadable` /
+`search.unavailable` problems; exit 5 when problems found or an engine
+failed, 4 unreachable wins over problems; output JSON shape per
 DESIGN §8.
 
 Acceptance: `go test ./...` against the fake SearXNG; a live `--probe` smoke

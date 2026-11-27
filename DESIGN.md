@@ -62,23 +62,27 @@ Commands: `blip search`, `blip read`, `blip doctor`,
 not subcommands. Global flags on every command: `--url`, `--help`,
 `--version`.
 
-**Output encoding** is decided by stdout: JSON when stdout is not a TTY
-(`os.Stdout.Stat()` + `ModeCharDevice`; no isatty dependency), human text
-when it is. Exceptions, always:
+**Output encoding is JSON always.** stdout carries the payload as one
+single-line JSON value per call (`search`, and later `read` and
+`doctor`), whatever the stdout type — blip's consumers are agents and
+they always exec it through a pipe; there is no TTY branch and no
+isatty check. Exceptions, always text, never JSON:
 
-- `instance up` prints **only the URL line** to stdout (progress and warnings
-  are text on stderr), so `SEARXNG_URL=$(blip instance up)` works;
+- `instance up` prints **only the URL line** to stdout (progress and
+  warnings are text on stderr), so `SEARXNG_URL=$(blip instance up)`
+  works;
 - `--urls` always prints one URL per line;
 - `--help`/`--version` are always text.
 
-stdout carries only the payload. stderr carries hints, warnings and errors —
-in JSON mode as a single-line object of the shape
-`{"error":{"code":"…","message":"…"}}`, in human mode as plain text;
-the mode is decided by stdout. Error codes in v1: `unknown_command`,
-`invalid_flag` (unknown or malformed flag or value, including a bad `--url`
-value), and `no_url` (nothing configured, exit 4). `--version` prints
-three text lines — `blip <version>`, `commit <commit>`, `date <date>`,
-ldflags-injected with `dev` defaults — and is always text.
+stdout carries only the payload. stderr carries hints, warnings and
+errors — errors always as a single-line object of the shape
+`{"error":{"code":"…","message":"…"}}`, warnings always as plain
+text lines; the mode does not exist. Error codes in v1:
+`unknown_command`, `invalid_flag` (unknown or malformed flag or value,
+including a bad `--url` value), and `no_url` (nothing configured,
+exit 4). `--version` prints three text lines — `blip <version>`,
+`commit <commit>`, `date <date>`, ldflags-injected with `dev`
+defaults — and is always text.
 
 Nothing ever prompts.
 
@@ -90,7 +94,7 @@ history, nothing to purge.
 
 | thing | value |
 |---|---|
-| state file | `$XDG_STATE_HOME/blip/instance.json` — `{url, container_id, backend, version, started_at}` |
+| state file | `$XDG_STATE_HOME/blip/instance.json` — `{url, container_id, backend, version, started_at}`; `version` is the image ref the container was created from (pinned 2026-11-26) |
 | locks | `$XDG_RUNTIME_DIR/blip/instance.lock` (fallback `$TMPDIR/blip-$UID/`) |
 | settings file | `$XDG_STATE_HOME/blip/settings.yml` — embedded bytes, written by blip, never parsed |
 | container | name `blip-searxng-<uid>`; labels `com.blip.searxng=<uid>`, `com.blip.settings-sha256`, `com.blip.image` |
@@ -208,8 +212,7 @@ blip read <url…>                # 1..N URLs, or - (one URL per line)
 exclusive.** Any two in one call is exit `2`. `--max-chars` composes with any
 of them. An agent that wants two views makes two calls.
 
-JSON form — one object per URL, a bare object for a single URL, an array for
-several:
+JSON form — an array always, one object per URL, whatever the count:
 
 ```json
 {"url": "…", "final_url": "…", "title": "…", "published": null, "modified": null,
@@ -242,7 +245,46 @@ several:
 - **Structural truncation marker**: `… 7 sections omitted (14,300 chars)` —
   a marker, never a split word.
 - **Links** are filtered to the main content region.
-- In human mode each page is preceded by `=== <url> ===`.
+
+**View payloads and cap composition** (pinned 2026-11-25, DECISIONS): the
+cap rounds down to whole items on every view — sections, passages, outline
+entries, links — and `truncated: true` plus the M3-style marker in
+`content` always says when the cap fired; one 20000 default serves every
+view. Per view:
+
+- `--outline`: `outline` populated, `content` empty (or the marker),
+  `sections` and `links` empty; the cap bounds the cumulative section
+  `chars` of outline entries, whole trailing entries dropped.
+- `--section`: `sections` carries the matched entries in document order
+  (argument order is irrelevant), `content` their markdown joined in the
+  same order. An id match is exact and wins over a title collision; a
+  title match is the exact plain-text heading title, first match on
+  duplicates. All-or-nothing per URL: one unmatched value fails the URL
+  with `no_section` naming every missing value. The cap drops whole
+  matched sections from the end.
+- `--for`: **positive only** — up to 3 passages that each carry at
+  least one query term, in rank order, ties broken by document order;
+  zero-score chunks are never filler (DECISIONS 2026-11-25: the model
+  has no score field, so filler would look ranked). BM25 with k1=1.2,
+  b=0.75, idf=ln(1+(N-df+0.5)/(df+0.5)), the length unit the rune
+  count of the chunk text. `sections` carries one entry per passage —
+  the parent section's
+  `id`/`level`/`title` and the passage's own `chars` (duplicate parent ids
+  allowed) — and `content` is the passages in rank order, each under its
+  parent heading line. Every score zero — no chunk carries any query term
+  — is `no_match`, never a document-order fallback. The cap drops whole
+  passages from the rank tail.
+- `--links`: `links` in document order as `{text, url}`, no dedup;
+  fragment-only hrefs, non-http(s) schemes and empty-text anchors are
+  skipped; hrefs resolved absolute against the userinfo-stripped
+  `final_url`, and **an href that cannot be parsed or resolved is
+  emitted as written** — a malformed target is data, not a drop —
+  unless classification says otherwise: ASCII tab/LF/CR are stripped
+  first (browsers do the same), an http(s) scheme is kept, a
+  non-http(s) scheme is skipped, and any other control byte before
+  the scheme terminator marks a smuggled or corrupt target, skipped
+  (DECISIONS 2026-11-25); the cap bounds the cumulative text+url chars,
+  whole trailing links dropped.
 
 **Redirects stay within the named site.** A hop is followed when its hostname
 shares the registrable domain (eTLD+1) of a URL the caller named in that
@@ -269,11 +311,13 @@ instead of guessing):
 | code | meaning | exit |
 |---|---|---|
 | `http_error` | non-2xx final status | 5 |
-| `paywall` | paywalled content detected | 5 |
+| `paywall` | reserved — never emitted in v1 (DECISIONS 2026-11-24); a paywalled page surfaces as whatever a plain fetch yields | — |
 | `too_large` | body over the internal 5 MiB cap | 5 |
 | `redirect_blocked` | hop outside the named site's registrable domain | 5 |
 | `needs_js` | extracted body below threshold while the page carries scripts | 3 |
 | `empty` | nothing extractable | 3 |
+| `no_section` | a `--section` value matched no section of the page (DECISIONS 2026-11-25); per-URL, all-or-nothing per URL | 3 |
+| `no_match` | a `--for` query matched no passage — every BM25 chunk scored zero (DECISIONS 2026-11-25) | 3 |
 | `blocked_target` | private/refused address without `--allow-private` | 2 |
 
 ## 8. `blip doctor`
@@ -283,26 +327,88 @@ blip doctor [--probe] [--engines a,b] [--all-engines]
 ```
 
 **Default (offline, fast):** the resolved URL **and its source**
-(`flag|env|state`), the `instance.json` contents (backend, container id,
-port, started_at) and `/healthz` reachability. No engine traffic. An
-unreachable instance exits `4` — doctor is a diagnosis command, not a passive
-report; a state inconsistency exits `5`.
+(`flag|env|state`), the `instance.json` contents (the state record's five
+keys: url, container_id, backend, version, started_at — pinned 2026-11-25;
+there is no port in the record) and `/healthz` reachability. No engine
+traffic. An unreachable instance exits `4` — doctor is a diagnosis command,
+not a passive report; a state inconsistency exits `5`.
+
+**The findings are the payload** (pinned 2026-11-25, DECISIONS): doctor
+writes its single-line JSON to stdout on every diagnosis it can make,
+including the failing ones — unreachable, problems, failed engines — and
+never renders those as the stderr error object; the exit code carries the
+severity, and stderr carries nothing in v1 doctor. The one exception is the
+shared instance-command flow: nothing configured and no state file at all →
+exit `4` with the `no_url` hint on stderr, no payload.
+
+`ok` is `reachable ∧ problems empty ∧ (with --probe) every probed engine
+ok`. Exit: `0` healthy; `4` unreachable — it wins over problems, and the
+payload carries both; `5` problems found or a probed engine failed; `2`
+argument errors, which win over resolution as ever. `--probe` over ~9
+engines costs 10–25 s.
+
+**Problems carry call-level findings, from a closed registry** (pinned
+2026-11-25, DECISIONS): `state.invalid` — offline, the state file exists but
+is unusable (unreadable, malformed, no url, or a url that is not a usable
+http(s) URL — v1's whole definition; container-vs-state checks are M6's);
+the state url's usability is a finding, never a dial gate: the dial
+answers the resolved base whenever that base is usable, and with the
+state url itself as the resolved base an unusable one records no request
+(pinned 2026-11-25, DECISIONS);
+`config.unreadable` — with `--probe`, `/config` is not a usable
+response: non-2xx, undecodable, or without `engines` as a non-null
+array (the probe candidates — the M2 `results`-key precedent, pinned
+2026-11-25 DECISIONS; `version`/`limiter`/`public_instance` decode as
+found), and then `version`/`limiter`/`public_instance`/`engines` are
+omitted; `settings.formats` — the preflight answered 403;
+`search.unavailable` — the preflight failed otherwise: non-2xx, or a
+body unusable as a search response under M2's `results`-key rules —
+the preflight, never the per-engine probe, owns body usability. Unreachable is not a problem entry (`reachable:
+false` carries it) and a failed engine is not a problem entry (`engines[].ok`
+carries it) — but both flip `ok` and the exit. `problems` and `engines` are
+never null: empty arrays.
 
 **`--probe` (online, slower):** `/config` (version, limiter, public_instance,
 engine list) → a `format=json` preflight (`GET /search?q=blip-doctor&format=json`;
 a 403 becomes `problems:[{code:"settings.formats"}]` — it checks the
-*effective* configuration, not the mounted file) → per-engine probe with
-result counts and error reasons, 20 s per engine; `--engines` narrows the set,
-`--all-engines` includes disabled ones.
+*effective* configuration, not the mounted file) → per-engine probes. A
+preflight failure aborts before any engine probe (`engines: []`). Order:
+`/healthz` → `/config` → `--engines` name validation → preflight → probes,
+sequential in `/config` order. Budgets: `/healthz` dial 1 s / total 5 s;
+`/config`, the preflight and each engine probe dial 1 s / total 20 s (the
+constants live in `internal/search`; the caller's context is always
+honoured).
+
+**The per-engine probe** is one
+`GET /search?q=blip-doctor&format=json&engines=<name>` — SearXNG's `engines`
+request parameter selects exactly those engines (verified in source,
+`searx/webadapter.py:181-199`; upstream drops unknown names silently, so
+blip validates names against `/config` itself). ok is request-level: a 2xx
+with the engine absent from `unresponsive_engines`. `results` is the raw
+result count, no cap, and **0 results with no unresponsive entry is data,
+not a failure** — the probe query is no ground truth. `error` is the
+unresponsive reason verbatim, else `http <status>` or the transport error;
+`latency_ms` the whole request's wall time.
+
+**Probe-set selection** (pinned 2026-11-25, DECISIONS): candidates are the
+`/config` engine list in order; the default probe set is the enabled ones;
+`--all-engines` probes all; `--engines` selects from the **full** list
+regardless of enabled — the user naming an engine outranks its default. A
+name unknown to `/config` → exit `2` `invalid_flag` naming it, checked
+after `/config` and before any probe request. `--engines`/`--all-engines`
+without `--probe` → exit `2`; both together allowed, the named set wins;
+`--engines` values are trimmed and a blank-after-trim value is
+`invalid_flag`.
 
 Output JSON:
 `{ok, url, source, reachable, instance, version, limiter, public_instance,
 problems:[{code, message}], engines:[{name, enabled, ok, results, error,
 latency_ms}]}`. `version`, `limiter`, `public_instance` and `engines` come
-from `/config` and are present only with `--probe`.
-
-Exit: `0` healthy; `5` problems found; `4` unreachable. `--probe` over ~9
-engines costs 10–25 s.
+from `/config` and are present only with `--probe`; the payload's `limiter`
+is `/config`'s `limiter.enabled` bool (upstream it is an object). `instance`
+is the state record as read, or null, reported whenever the file is usable,
+whatever resolved the URL; `url` and `source` are null when nothing
+resolved. `version` comes from `/config` verbatim.
 
 **Engine failures are handled statically, not with client-side bookkeeping.**
 SearXNG already suspends engines it can classify; its gaps (engines retried
@@ -329,7 +435,9 @@ blip instance down
      sweeps the label, then `up`);
    - state and container disagree (recorded backend cannot inspect the
      recorded id; id resolves to a container without our label; recorded port
-     differs from the published port; a labelled container that is not the
+     differs from the published port — the comparison applies to a
+     **running** recorded container (a stopped one reports no port; it is
+     the recreate case, never exit 5); a labelled container that is not the
      recorded id) → exit `5`;
    - state present, container gone, no labelled container → cold start;
    - labels `com.blip.settings-sha256` or `com.blip.image` differ from the
@@ -349,7 +457,53 @@ it is removed and recreated. Errors are the runtime's own, in the foreground.
 
 `down`: stop (`-t 5`), remove, delete `instance.json`, and always sweep
 labelled containers left by a crashed run; "already gone" is success.
+Down is **best-effort end to end**: every step is attempted, the first
+failure reported once after everything has been tried — one backend
+hiccup never strands the state record or a leftover behind it.
 Exit `0`; `4` no runtime / backend failure.
+
+**Error codes, outputs and pins** (added 2026-11-26, DECISIONS): the
+instance commands speak the §3 stderr object with a closed registry —
+`no_runtime` (exit 4: detection found nothing, or a named `--runtime` is
+not detected; the message suggests `--url`), `pull_failed` (4),
+`start_failed` (4: create or start error, or the readiness ceiling),
+`runtime_error` (4: a backend operation failing mid-flow — list,
+inspect, stop, remove), `adopt_refused` (5), `state_mismatch` (5: every
+state/container disagreement, plus an unreadable, malformed or incomplete
+state file on `up` — blip never silently overwrites a state file it
+cannot read; `down` ignores state readability, deletes the file and
+sweeps by label regardless), `settings_write` (5) — covering any state-home write failure, the
+settings file **or** `instance.json` itself; the message names the
+path. Exit map per §5:
+`up` 0/2/4/5, `down` 0/2/4. stdout on success: `up` prints **only the
+URL line**, `down` prints nothing; stderr: pull progress forwarded
+verbatim, one plain-text line per mutation action, errors the
+single-line JSON object as ever.
+
+Pins, same date: the lock is a **blocking** `flock` — no timeout, flock
+releases on process death, so no stale-lock case exists — held by both
+commands for the whole flow, so a second `up` serialises and then
+re-runs the decision table; a detection candidate counts when its
+socket **dials** (the podman socket-activated service starts on dial),
+and an undialable `DOCKER_HOST` falls through to the next candidate;
+an explicit `--runtime` filters detection and a named-but-missing
+backend is exit 4 `no_runtime` naming it, `auto` is the default and any
+other value is `invalid_flag` 2; `--image` takes any non-empty ref and
+an empty one is `invalid_flag` 2; the default image is pinned
+`docker.io/searxng/searxng:2026.11.23-a7163d091` (dated tags carry
+commit suffixes, measured on the registry; the pin moves by job, not
+at runtime); the `com.blip.image` label and the state record's
+`version` carry the image ref as passed to create; the stop timeout is
+5 s everywhere (recreate and `down`); the readiness poll goes through
+the egress client with the rule `{127.0.0.1}` (§11.3 — it is a blip
+call), dial 1 s per attempt, 200 ms interval, 30 s ceiling, the caller's
+context always honoured, 2xx = ready — and on readiness failure the
+container is stopped and removed: a failed `up` leaves no container —
+best-effort: the reported failure still wins, the stop/remove is
+attempted even on a wedged path, and a cleanup that itself fails names
+the leftover on stderr after the error object.
+Doctor is unchanged: container-vs-state checks are `up`'s decision
+table (DECISIONS 2026-11-25 stands).
 
 Runtime detection order:
 

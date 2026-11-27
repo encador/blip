@@ -3,15 +3,12 @@ package cli_test
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
-	"unsafe"
 
 	"github.com/encador/blip/internal/testutil"
 )
@@ -23,58 +20,6 @@ func isolate(t *testing.T) {
 	t.Setenv("BLIP_SEARXNG_URL", "")
 	t.Setenv("SEARXNG_URL", "")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-}
-
-// ptyStdout returns a stdout that Stat()s as a character device (a real
-// terminal, so the CLI renders human text) and a readback function that
-// returns everything written, with the terminal's CRLF translation
-// normalised back to plain newlines. Linux-only, like blip's tests (§1).
-func ptyStdout(t *testing.T) (*os.File, func() string) {
-	t.Helper()
-	const (
-		tiocgptn   = 0x80045430 // get pty number
-		tiocsptlck = 0x40045431 // unlock the slave
-	)
-	ioctl := func(fd uintptr, req uint32, arg unsafe.Pointer) error {
-		if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, uintptr(req), uintptr(arg)); errno != 0 {
-			return errno
-		}
-		return nil
-	}
-	master, err := os.OpenFile("/dev/ptmx", syscall.O_RDWR|syscall.O_NOCTTY, 0)
-	if err != nil {
-		t.Fatalf("open /dev/ptmx: %v", err)
-	}
-	t.Cleanup(func() { master.Close() })
-	var n uint32
-	if err := ioctl(master.Fd(), tiocgptn, unsafe.Pointer(&n)); err != nil {
-		t.Fatalf("TIOCGPTN: %v", err)
-	}
-	var unlock int32
-	if err := ioctl(master.Fd(), tiocsptlck, unsafe.Pointer(&unlock)); err != nil {
-		t.Fatalf("unlock pty: %v", err)
-	}
-	slave, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), syscall.O_RDWR|syscall.O_NOCTTY, 0)
-	if err != nil {
-		t.Fatalf("open pty slave: %v", err)
-	}
-	t.Cleanup(func() { slave.Close() })
-	readback := func() string {
-		slave.Close()
-		var b strings.Builder
-		buf := make([]byte, 4096)
-		for {
-			m, err := master.Read(buf)
-			if m > 0 {
-				b.Write(buf[:m])
-			}
-			if err != nil {
-				break
-			}
-		}
-		return strings.ReplaceAll(b.String(), "\r\n", "\n")
-	}
-	return slave, readback
 }
 
 // stdinOf replaces the process stdin with the given content for the
@@ -115,8 +60,10 @@ func TestSearchPipedJSON(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("search: exit code %d, want 0", code)
 	}
-	if want := "blip: unknown bang \"!gihub\" searched as text\n"; errb.String() != want {
-		t.Fatalf("search stderr:\n got: %q\nwant: %q (the bang warning, nothing else)", errb.String(), want)
+	wantStderr := "blip: unknown bang \"!gihub\" searched as text\n" +
+		"blip: unresponsive engine brave: Suspended: too many requests\n"
+	if errb.String() != wantStderr {
+		t.Fatalf("search stderr:\n got: %q\nwant: %q (both warnings; the mode no longer suppresses either)", errb.String(), wantStderr)
 	}
 	blob := out.String()
 	if strings.Count(blob, "\n") != 1 || !strings.HasSuffix(blob, "\n") {
@@ -167,98 +114,30 @@ func TestSearchURLsMode(t *testing.T) {
 		if out.String() != want {
 			t.Fatalf("--urls piped: stdout %q, want %q", out.String(), want)
 		}
-		// Warnings are independent of the output mode of stdout: the
-		// canned fixture's unknown bang still warns on stderr.
-		if w := "blip: unknown bang \"!gihub\" searched as text\n"; errb.String() != w {
+		// Warnings are independent of the payload mode: the fixture's
+		// unknown bang and unresponsive engine both warn on stderr.
+		w := "blip: unknown bang \"!gihub\" searched as text\n" +
+			"blip: unresponsive engine brave: Suspended: too many requests\n"
+		if errb.String() != w {
 			t.Fatalf("--urls piped stderr:\n got: %q\nwant: %q", errb.String(), w)
 		}
 	})
 
 	t.Run("char device", func(t *testing.T) {
-		stdout, readback := ptyStdout(t)
-		var errb bytes.Buffer
-		code := runCLI(t, stdout, &errb, "search", "nerdctl", "--url", s.URL, "--urls")
-		if code != 0 {
-			t.Fatalf("exit code %d, want 0", code)
+		// --urls is always text; with the mode gone, a character
+		// device gets the same lines (written where they vanish, the
+		// exit code is the pin).
+		devnull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatalf("open %s: %v", os.DevNull, err)
 		}
-		if got := readback(); got != "https://example.com/nerdctl\nhttps://example.com/docs\n" {
-			t.Fatalf("--urls on a terminal: stdout %q, want URLs only", got)
+		defer devnull.Close()
+		var errb bytes.Buffer
+		code := runCLI(t, devnull, &errb, "search", "nerdctl", "--url", s.URL, "--urls")
+		if code != 0 {
+			t.Fatalf("--urls on a char device: exit code %d, want 0", code)
 		}
 	})
-}
-
-func TestSearchHumanRendering(t *testing.T) {
-	isolate(t)
-	s := testutil.Start(t)
-	long := strings.Repeat("x", 600)
-	s.RespondSearch("!gihub nerdctl", []testutil.Result{
-		{Title: "nerdctl", URL: "https://example.com/nerdctl", Content: "Docker-compatible CLI for containerd.", Engines: []string{"google"}},
-		{Title: "nerdctl docs", URL: "https://example.com/docs", Content: long, Engines: []string{"duckduckgo"}},
-		{Title: "nerdctl repo", URL: "https://example.com/repo", Content: "", Engines: []string{"github"}},
-	}, [][]string{{"brave", "Suspended: too many requests"}, {"duckduckgo", "error", "timeout"}})
-
-	stdout, readback := ptyStdout(t)
-	var errb bytes.Buffer
-	code := runCLI(t, stdout, &errb, "search", "!gihub", "nerdctl", "--url", s.URL)
-	if code != 0 {
-		t.Fatalf("exit code %d, want 0", code)
-	}
-
-	var want strings.Builder
-	// The header carries the echoed query, bangs included: what was
-	// actually searched is what the header says.
-	want.WriteString("!gihub nerdctl — 3 results\n")
-	want.WriteString("1. nerdctl\n")
-	want.WriteString("    https://example.com/nerdctl\n")
-	want.WriteString("    Docker-compatible CLI for containerd.\n")
-	want.WriteString("2. nerdctl docs\n")
-	want.WriteString("    https://example.com/docs\n")
-	want.WriteString("    " + strings.Repeat("x", 500) + "…\n")
-	want.WriteString("3. nerdctl repo\n")
-	want.WriteString("    https://example.com/repo\n")
-	if got := readback(); got != want.String() {
-		t.Fatalf("human rendering:\n got: %q\nwant: %q", got, want.String())
-	}
-
-	wantWarn := "blip: unknown bang \"!gihub\" searched as text\n" +
-		"blip: unresponsive engine brave: Suspended: too many requests\n" +
-		"blip: unresponsive engine duckduckgo: error: timeout\n"
-	if errb.String() != wantWarn {
-		t.Fatalf("human stderr:\n got: %q\nwant: %q", errb.String(), wantWarn)
-	}
-}
-
-func TestSearchHumanOneResultAndZeroResults(t *testing.T) {
-	isolate(t)
-	s := testutil.Start(t)
-	s.RespondSearch("solo", []testutil.Result{
-		{Title: "only", URL: "https://example.com/only", Content: "one", Engines: []string{"google"}},
-	}, nil)
-
-	stdout, readback := ptyStdout(t)
-	var errb bytes.Buffer
-	code := runCLI(t, stdout, &errb, "search", "solo", "--url", s.URL)
-	if code != 0 {
-		t.Fatalf("exit code %d, want 0", code)
-	}
-	want := "solo — 1 result\n1. only\n    https://example.com/only\n    one\n"
-	if got := readback(); got != want {
-		t.Fatalf("one-result rendering:\n got: %q\nwant: %q", got, want)
-	}
-
-	s.RespondSearch("zzz", nil, nil)
-	stdout, readback = ptyStdout(t)
-	var errb2 bytes.Buffer
-	code = runCLI(t, stdout, &errb2, "search", "zzz", "--url", s.URL)
-	if code != 3 {
-		t.Fatalf("zero results: exit code %d, want 3", code)
-	}
-	if got, want := readback(), "zzz — 0 results\n"; got != want {
-		t.Fatalf("zero-result rendering:\n got: %q\nwant: %q", got, want)
-	}
-	if errb2.Len() != 0 {
-		t.Fatalf("zero results wrote to stderr: %q", errb2.String())
-	}
 }
 
 func TestSearchURLAfterCommandWord(t *testing.T) {
@@ -298,8 +177,10 @@ func TestSearchUnknownBangsWarnOnStderr(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("unknown bangs: exit code %d, want 0 (a warning, not an error)", code)
 	}
-	if want := "blip: unknown bang \"!gihub\" searched as text\n"; errb.String() != want {
-		t.Fatalf("JSON-mode stderr:\n got: %q\nwant: %q", errb.String(), want)
+	want := "blip: unknown bang \"!gihub\" searched as text\n" +
+		"blip: unresponsive engine brave: Suspended: too many requests\n"
+	if errb.String() != want {
+		t.Fatalf("stderr:\n got: %q\nwant: %q (both warnings always)", errb.String(), want)
 	}
 	var env map[string]any
 	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
@@ -333,20 +214,6 @@ func TestSearchExternalBang(t *testing.T) {
 	}
 	if !strings.Contains(message, target) {
 		t.Fatalf("external bang: message %q does not name the target %q", message, target)
-	}
-
-	// Human mode: the same failure renders as text on stderr.
-	stdout, readback := ptyStdout(t)
-	var errb2 bytes.Buffer
-	code = runCLI(t, stdout, &errb2, "search", "!!g", "x", "--url", s.URL)
-	if code != 2 {
-		t.Fatalf("external bang (human): exit code %d, want 2", code)
-	}
-	if got := readback(); got != "" {
-		t.Fatalf("external bang (human) wrote to stdout: %q", got)
-	}
-	if msg := errb2.String(); strings.HasPrefix(strings.TrimSpace(msg), "{") || !strings.Contains(msg, target) {
-		t.Fatalf("external bang (human) stderr must be text naming the target: %q", msg)
 	}
 }
 
@@ -677,10 +544,27 @@ func TestGlobalsAfterCommandWord(t *testing.T) {
 	})
 
 	t.Run("doctor honours a post-word --url", func(t *testing.T) {
+		// Post-M5 task 2: doctor dials the URL the flag names. env
+		// points at a healthy fake; the post-word --url names a closed
+		// port and must win over it — exit 4 (unreachable, the closed
+		// port) with the fake never asked proves the flag was honoured.
+		s := testutil.Start(t)
+		s.RespondHealthz(200)
+		t.Setenv("BLIP_SEARXNG_URL", s.URL)
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		addr := l.Addr().String()
+		l.Close()
+
 		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "doctor", "--url", "http://x.example")
-		if code != 2 {
-			t.Fatalf("doctor --url http://x.example: exit code %d, want 2 (flag honoured, command still a stub)", code)
+		code := runCLI(t, &out, &errb, "doctor", "--url", "http://"+addr)
+		if code != 4 {
+			t.Fatalf("doctor --url <closed port> with env set: exit code %d, want 4 (the flag URL was dialled and is unreachable)", code)
+		}
+		if requests := s.Requests(); len(requests) != 0 {
+			t.Fatalf("the env fake was asked %d times, want zero (the post-word --url outranks env)", len(requests))
 		}
 	})
 
@@ -906,17 +790,21 @@ func TestInstanceSubcommandWithGlobalsBeforeWord(t *testing.T) {
 	// M1's interspersed parse reached the up/down dispatch that way, and
 	// "instance up" is a known command whatever precedes the word.
 	t.Run("valid url before up", func(t *testing.T) {
+		// Re-frozen by job 0151: the stub expectation is gone, but the case's
+		// point survives — "instance up" is a known command whatever precedes
+		// the word, so a global flag before it reaches the real flow.
+		testCLIIsolate(t)
+		_, port := testCLIStartHealthz(t)
+		fake := testCLIHealthyBackend(t, "seeded-1", port)
+		testCLIWithBackend(t, fake)
+
 		var out, errb bytes.Buffer
 		code := runCLI(t, &out, &errb, "instance", "--url", "http://ok.example", "up")
-		if code != 2 {
-			t.Fatalf("instance --url ok up: exit code %d, want 2 (the stub, not an unknown command)", code)
+		if code != 0 {
+			t.Fatalf("instance --url ok up: exit code %d, want 0 (the real up flow); stderr %q", code, errb.String())
 		}
-		errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
-		if errCode == "unknown_command" {
-			t.Fatalf(`instance --url ok up: "instance up" is a known command, not unknown: %q`, message)
-		}
-		if !strings.Contains(message, "instance up") {
-			t.Fatalf("instance --url ok up: message %q does not name instance up", message)
+		if out.String() != testCLIURL(port)+"\n" {
+			t.Fatalf("instance --url ok up: stdout %q, want the URL line %q", out.String(), testCLIURL(port)+"\n")
 		}
 	})
 
@@ -1066,4 +954,92 @@ func TestInstanceBranchLocks(t *testing.T) {
 			t.Fatalf("error code %q, want invalid_flag", errCode)
 		}
 	})
+}
+
+// Pinned by job 0032: with the output mode gone, warnings are plain text
+// lines on stderr in every case — including the unresponsive engines that
+// were previously human-mode only.
+
+func TestUnresponsiveEnginesAlwaysWarn(t *testing.T) {
+	isolate(t)
+	s := testutil.Start(t)
+	s.RespondSearch("nerdctl", []testutil.Result{
+		{Title: "t", URL: "https://example.com/x", Content: "c", Engines: []string{"google"}},
+	}, [][]string{{"brave", "Suspended: too many requests"}, {"duckduckgo", "error", "timeout"}})
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "search", "nerdctl", "--url", s.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d, want 0", code)
+	}
+	want := "blip: unresponsive engine brave: Suspended: too many requests\n" +
+		"blip: unresponsive engine duckduckgo: error: timeout\n"
+	if errb.String() != want {
+		t.Fatalf("unresponsive warnings on stderr:\n got: %q\nwant: %q", errb.String(), want)
+	}
+	var env map[string]any
+	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+		t.Fatalf("stdout is not the envelope: %v", err)
+	}
+	if got, _ := env["unresponsive_engines"].([]any); len(got) != 2 {
+		t.Fatalf("envelope unresponsive_engines = %v, want the two passthrough entries", env["unresponsive_engines"])
+	}
+}
+
+func TestCharDeviceSearchIsModeless(t *testing.T) {
+	isolate(t)
+	s := testutil.Start(t)
+	s.RespondSearch("nerdctl", []testutil.Result{
+		{Title: "t", URL: "https://example.com/x", Content: "c", Engines: []string{"google"}},
+	}, [][]string{{"brave", "Suspended: too many requests"}})
+
+	// The payload goes to the character device and is unread from there;
+	// the pins are the exit code and the warnings, which the mode never
+	// owned. A search on a terminal behaves exactly like a piped one.
+	devnull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	defer devnull.Close()
+	var errb bytes.Buffer
+	code := runCLI(t, devnull, &errb, "search", "nerdctl", "--url", s.URL)
+	if code != 0 {
+		t.Fatalf("search on a char device: exit code %d, want 0", code)
+	}
+	if want := "blip: unresponsive engine brave: Suspended: too many requests\n"; errb.String() != want {
+		t.Fatalf("search on a char device stderr:\n got: %q\nwant: %q", errb.String(), want)
+	}
+
+	// Zero results on a char device keeps exit 3; there is no
+	// "zzz — 0 results" header line any more, and nothing is required on
+	// stderr.
+	s.RespondSearch("zzz", nil, nil)
+	var errb2 bytes.Buffer
+	code = runCLI(t, devnull, &errb2, "search", "zzz", "--url", s.URL)
+	if code != 3 {
+		t.Fatalf("zero results on a char device: exit code %d, want 3", code)
+	}
+	if errb2.Len() != 0 {
+		t.Fatalf("zero results on a char device wrote to stderr: %q", errb2.String())
+	}
+}
+
+// Green lock pinned by review 0035: an empty unresponsive entry warns
+// nothing and breaks nothing.
+
+func TestUnresponsiveEmptyEntrySkips(t *testing.T) {
+	isolate(t)
+	s := testutil.Start(t)
+	s.RespondSearch("nerdctl", []testutil.Result{
+		{Title: "t", URL: "https://example.com/x", Content: "c", Engines: []string{"google"}},
+	}, [][]string{{}, {"brave", "Suspended: too many requests"}})
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "search", "nerdctl", "--url", s.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d, want 0", code)
+	}
+	if want := "blip: unresponsive engine brave: Suspended: too many requests\n"; errb.String() != want {
+		t.Fatalf("stderr:\n got: %q\nwant: %q (the empty entry is skipped)", errb.String(), want)
+	}
 }

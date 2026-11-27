@@ -1,0 +1,314 @@
+// Package read is blip's one-shot page fetch and extraction (DESIGN §7).
+//
+// This file is the fetch engine: one GET per URL, manual redirects under
+// the call's site rule, the private-address guard and the 5 MiB body cap.
+// Extraction (task 2) and the CLI (task 3) are later jobs.
+package read
+
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/encador/blip/internal/egress"
+)
+
+// Failure codes, the read slice of DESIGN §7's taxonomy (paywall is
+// reserved — never emitted; needs_js and empty arrive with extraction).
+const (
+	CodeRedirectBlocked = "redirect_blocked"
+	CodeBlockedTarget   = "blocked_target"
+	CodeTooLarge        = "too_large"
+	CodeHTTPError       = "http_error"
+	CodeUnreachable     = "unreachable"
+)
+
+// Timeouts and bounds (DESIGN §7; the chain budget is this task's
+// decision): five seconds to connect, thirty seconds for the whole
+// redirect chain of one URL, a 5 MiB body, at most five redirect hops.
+const (
+	dialTimeout  = 5 * time.Second
+	chainTimeout = 30 * time.Second
+	bodyCap      = 5 << 20
+	maxHops      = 5
+)
+
+// Error is one fetch failure. Code is the taxonomy code; Target names the
+// refused redirect target for CodeRedirectBlocked in rendered form (no
+// userinfo, no fragment), or is empty when the target cannot be rendered;
+// Status carries the final HTTP status for CodeHTTPError.
+type Error struct {
+	Code    string
+	Target  string
+	Status  int
+	Message string
+}
+
+// Error implements error.
+func (e *Error) Error() string { return e.Code + ": " + e.Message }
+
+// FetchResult is one successful fetch: the URL after following
+// policy-allowed redirect hops, the final status, the response
+// Content-Type and the body (bounded by the 5 MiB cap).
+type FetchResult struct {
+	FinalURL    string
+	Status      int
+	ContentType string
+	Body        []byte
+}
+
+// Fetcher applies one call's egress rule: the sites of every URL the
+// caller named, plus redirect hops within those sites. It is built once
+// per `read` invocation.
+type Fetcher struct {
+	rule   egress.Rule
+	client *http.Client
+}
+
+// NewFetcher builds the fetcher for one call. namedURLs are every URL the
+// caller named in that call; a malformed named URL (not a parseable
+// http(s) URL with a non-empty host) is an error, not a skip.
+func NewFetcher(allowPrivate bool, namedURLs ...string) (*Fetcher, error) {
+	return newFetcher(nil, false, allowPrivate, namedURLs)
+}
+
+// NewFetcherWithTLSRoot is NewFetcher with custom TLS roots (nil = system).
+// Test seam for self-signed httptest servers.
+func NewFetcherWithTLSRoot(rootCAs *x509.CertPool, allowPrivate bool, namedURLs ...string) (*Fetcher, error) {
+	return newFetcher(rootCAs, true, allowPrivate, namedURLs)
+}
+
+// newFetcher parses the named URLs, derives the call's site rule from their
+// hosts and builds the one client every fetch of the call shares.
+func newFetcher(rootCAs *x509.CertPool, useTLSRoot, allowPrivate bool, namedURLs []string) (*Fetcher, error) {
+	hosts := make([]string, 0, len(namedURLs))
+	for i, raw := range namedURLs {
+		u, err := parseHTTPURL(raw)
+		if err != nil {
+			// The raw input may carry credentials, so the error names
+			// the argument by position and the reason, nothing more.
+			return nil, fmt.Errorf("read: named URL %d is not a usable http(s) URL", i+1)
+		}
+		hosts = append(hosts, u.Hostname())
+	}
+
+	var client *http.Client
+	if useTLSRoot {
+		client = egress.NewSiteWithTLSRoot(dialTimeout, chainTimeout, rootCAs, allowPrivate, hosts...)
+	} else {
+		client = egress.NewSiteWithTimeout(dialTimeout, chainTimeout, allowPrivate, hosts...)
+	}
+	// Redirects are followed by Fetch under the per-hop policy, never by
+	// the client (the search client's precedent).
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	return &Fetcher{rule: egress.SiteRule(hosts...), client: client}, nil
+}
+
+// parseHTTPURL accepts only a parseable http(s) URL with a host.
+func parseHTTPURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("scheme %q is not http or https", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("no host")
+	}
+	return u, nil
+}
+
+// Fetch fetches one URL, following at most five redirect hops, each hop
+// within the named sites (exact IP literal or eTLD+1), http→https only,
+// Referer on same-origin hops only, the private-address guard on every
+// dial, the 5 MiB body cap.
+func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error) {
+	u, err := parseHTTPURL(rawURL)
+	if err != nil {
+		// The input cannot be rendered safely, so no URL text is echoed.
+		return nil, &Error{Code: CodeUnreachable, Message: "unusable URL: it is not an http(s) URL with a host"}
+	}
+
+	// One budget for the whole chain: the redirect hops are one fetch.
+	ctx, cancel := context.WithTimeout(ctx, chainTimeout)
+	defer cancel()
+
+	hops := 0
+	referer := ""
+	for {
+		req, err := egress.NewRequest(ctx, http.MethodGet, u.String())
+		if err != nil {
+			return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: the request could not be built", targetName(u))}
+		}
+		if referer != "" {
+			req.Header.Set("Referer", referer)
+		}
+
+		resp, err := f.client.Do(req)
+		if err != nil {
+			// The client parses Location before consulting CheckRedirect,
+			// so a malformed one surfaces here instead of below.
+			if isBadLocationError(err) {
+				return nil, badLocationRefusal(u)
+			}
+			if errors.Is(err, egress.ErrPrivate) {
+				return nil, &Error{Code: CodeBlockedTarget, Message: fmt.Sprintf("target %s is a private address", targetName(u))}
+			}
+			return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: the request failed", targetName(u))}
+		}
+
+		location := resp.Header.Get("Location")
+		if isRedirect(resp.StatusCode) && location != "" {
+			next, perr := u.Parse(location)
+			resp.Body.Close()
+			if perr != nil || next.Hostname() == "" {
+				return nil, badLocationRefusal(u)
+			}
+			hops++
+			if hops > maxHops {
+				return nil, &Error{Code: CodeRedirectBlocked, Target: targetName(next), Message: fmt.Sprintf("refused hop %d to %s: at most %d redirects are followed", hops, targetName(next), maxHops)}
+			}
+			if reason := f.refuseHop(u, next); reason != "" {
+				return nil, &Error{Code: CodeRedirectBlocked, Target: targetName(next), Message: reason}
+			}
+			referer = ""
+			if sameOrigin(u, next) {
+				referer = u.String()
+			}
+			u = next
+			continue
+		}
+
+		// The final status decides before the body is read: a non-2xx
+		// answer is http_error whatever its body size, so the body is
+		// never buffered and the cap never applies to it.
+		if resp.StatusCode < 200 || resp.StatusCode > 299 {
+			resp.Body.Close()
+			return nil, &Error{Code: CodeHTTPError, Status: resp.StatusCode, Message: fmt.Sprintf("%s: status %d", targetName(u), resp.StatusCode)}
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, bodyCap+1))
+		resp.Body.Close()
+		if err != nil {
+			return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: the response body could not be read", targetName(u))}
+		}
+		if len(body) > bodyCap {
+			return nil, &Error{Code: CodeTooLarge, Message: fmt.Sprintf("%s: body exceeds %d bytes", targetName(u), bodyCap)}
+		}
+		return &FetchResult{
+			FinalURL:    finalURLName(u),
+			Status:      resp.StatusCode,
+			ContentType: resp.Header.Get("Content-Type"),
+			Body:        body,
+		}, nil
+	}
+}
+
+// refuseHop applies the redirect policy to one hop before it is requested:
+// http(s) only, no https→http downgrade, and the target host inside the
+// call's site rule. It returns "" when the hop may be followed.
+func (f *Fetcher) refuseHop(cur, next *url.URL) string {
+	if next.Scheme != "http" && next.Scheme != "https" {
+		return fmt.Sprintf("redirect to non-http(s) target %s", targetName(next))
+	}
+	if cur.Scheme == "https" && next.Scheme == "http" {
+		return fmt.Sprintf("refusing https→http downgrade to %s", targetName(next))
+	}
+	if !f.rule.Allows(next.Hostname()) {
+		return fmt.Sprintf("hop to %s is outside the named sites", targetName(next))
+	}
+	return ""
+}
+
+// targetName renders a URL for an error as scheme://host[:port]/path[?query],
+// with no userinfo and no fragment. url.Redacted keeps the username, which can
+// itself be a bearer token, so the userinfo is dropped entirely rather than
+// masked. The query stays so a refused hop can still be fetched explicitly; a
+// fragment is never transmitted, so it is dropped. A path-less URL renders the
+// canonical trailing-slash form; a URL with no host renders nothing (the raw
+// input may carry credentials, so it is never a fallback).
+func targetName(u *url.URL) string {
+	if u.Hostname() == "" {
+		return ""
+	}
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	name := u.Scheme + "://" + u.Host + path
+	if u.RawQuery != "" {
+		name += "?" + u.RawQuery
+	}
+	return name
+}
+
+// finalURLName renders the URL after the chain for FetchResult.FinalURL:
+// the URL with its userinfo stripped and everything else intact — path,
+// query and fragment. A fragment is informational and never transmitted,
+// but final_url reports the URL as it was named.
+func finalURLName(u *url.URL) string {
+	c := *u
+	c.User = nil
+	return c.String()
+}
+
+// badLocationRefusal is the one refusal for a Location that does not parse or
+// names no host: redirect_blocked, no target (the raw header may carry
+// credentials) and a message that names only the referring URL.
+func badLocationRefusal(cur *url.URL) *Error {
+	return &Error{
+		Code:    CodeRedirectBlocked,
+		Message: fmt.Sprintf("refusing redirect from %s: the redirect target is not usable", targetName(cur)),
+	}
+}
+
+// isBadLocationError reports whether err is net/http's refusal of a redirect
+// whose Location header does not parse. The client parses Location before it
+// consults CheckRedirect, so the response never reaches Fetch; the error is
+// the only signal, and its text (which carries the raw header) is matched,
+// never surfaced.
+func isBadLocationError(err error) bool {
+	var uerr *url.Error
+	if !errors.As(err, &uerr) || uerr.Err == nil {
+		return false
+	}
+	return strings.HasPrefix(uerr.Err.Error(), "failed to parse Location header ")
+}
+
+// isRedirect reports whether status is a redirect Fetch follows.
+func isRedirect(status int) bool {
+	switch status {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	}
+	return false
+}
+
+// sameOrigin reports whether a and b share scheme, host and port (default
+// ports included), the condition for sending a Referer on a hop.
+func sameOrigin(a, b *url.URL) bool {
+	return a.Scheme == b.Scheme &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+// effectivePort returns the URL's explicit port or its scheme default.
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
