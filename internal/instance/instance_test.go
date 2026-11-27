@@ -19,14 +19,13 @@ package instance
 // it stopped and only Start publishes the port), which is why case 9's pin
 // reads "never starts the recorded container" — see the note there.
 //
-// The short-id wire (job 0159, from the 2026-11-26 closing smoke): nerdctl's
-// `ps -a --filter label=… -q` answers the 12-char prefix of the 64-char id a
-// container really carries, while the state record carries the full id; the
-// Fake's default listing is docker's Engine API shape (full ids), and
-// Fake.ShortIDs(true) is the CLI shape. The Fake's Inspect resolves either
-// form by unique prefix match, and the cases below measure both forms before
-// the flow runs, so the abbreviated wire the live defect came from is a
-// measured fixture fact rather than an assumption.
+// The short-id wire (M7, job 0165): nerdctl's `ps -a --filter label=… -q`
+// answers the 12-char prefix of the 64-char id a container really carries,
+// and the Fake's listing is now that shape by default (the M6 ShortIDs mode
+// is gone). The state record carries the id the flow recorded; the Fake's
+// Inspect resolves either form by unique prefix match. The cases below
+// measure the wire before the flow runs, so the abbreviated id the live
+// defect came from is a measured fixture fact rather than an assumption.
 
 import (
 	"bytes"
@@ -673,20 +672,17 @@ func TestUpIdempotent(t *testing.T) {
 	}
 }
 
-// Pin 1 (job 0159): the closing smoke's idempotence defect — a healthy
-// recorded container whose id the wire lists abbreviated. nerdctl's
-// `ps -a --filter label=… -q` answers the 12-char prefix of the 64-char id the
-// state record carries (the Fake's short-id listing mode), and decide's
-// labelled loop compares the two exactly, so a perfectly healthy container was
-// answered with exit 5 state_mismatch. The case pins the prefix-equal
-// comparison: exit 0, the URL line, zero mutation calls and an untouched
-// settings file.
+// Case 5 (job 0165): the closing smoke's idempotence defect, now the Fake's
+// default mode — a healthy recorded container whose id the wire lists
+// abbreviated. nerdctl's `ps -a --filter label=… -q` answers the 12-char
+// prefix of the 64-char id the state record carries, and decide's labelled
+// loop compares the two prefix-equal. The case pins exit 0, the URL line,
+// zero mutation calls and an untouched settings file with no ShortIDs call.
 func TestUpIdempotentShortListedID(t *testing.T) {
 	env := testNewInstanceEnv(t)
 	s := testStartHealthz(t)
 	port := testPortOf(t, s)
 	fake := &runtime.Fake{}
-	fake.ShortIDs(true)
 	testSeedBlip(t, fake, testFullID, true, port, testDefaultImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
@@ -698,9 +694,9 @@ func TestUpIdempotentShortListedID(t *testing.T) {
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
 	old := testAgeFile(t, env.settingsPath())
 
-	// The fixture's wire fact, measured before the flow runs: the mode lists
-	// the 12-char prefix of the stored 64-char id. A healthy run is one exit
-	// code away only because of that difference.
+	// The fixture's wire fact, measured before the flow runs: the default
+	// listing answers the 12-char prefix of the stored 64-char id. A healthy
+	// run is one exit code away only because of that difference.
 	listed, err := fake.ListByLabel(context.Background(), testLabelOwner, testUidLabel())
 	if err != nil {
 		t.Fatalf("list labelled containers: %v", err)
@@ -727,13 +723,11 @@ func TestUpIdempotentShortListedID(t *testing.T) {
 	}
 }
 
-// Pin 2 (job 0159): the same wire difference from the other side — the state
-// records the 12-char short form while the daemon stores the container under
-// the full id and the list answers it (the Fake's default full-id listing).
-// The Fake resolves the short id to the stored container, and the labelled
-// loop still compares the listed full id to the recorded short one exactly, so
-// today the run is exit 5 state_mismatch. The case pins exit 0, the URL line
-// and zero mutation calls once the comparison is prefix-equal.
+// Case 6 (job 0165): the state records the 12-char prefix of a stored
+// 64-char id. The Fake resolves that abbreviation to the stored container by
+// prefix, so the labelled comparison sees the same container. Inspect's
+// either-direction prefix resolution stays unconditional under M7's default
+// short listing. The case pins exit 0, the URL line and zero mutation calls.
 func TestUpIdempotentShortRecordedID(t *testing.T) {
 	env := testNewInstanceEnv(t)
 	s := testStartHealthz(t)
@@ -750,10 +744,10 @@ func TestUpIdempotentShortRecordedID(t *testing.T) {
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
 	old := testAgeFile(t, env.settingsPath())
 
-	// The fixture's wire facts, measured before the flow runs: the default
-	// listing answers the full id, which differs from the recorded short form
-	// in the short/long direction, and the recorded short form resolves to the
-	// very container the list named.
+	// The fixture's facts, measured before the flow runs: the stored id is the
+	// 64-char id, the state records its 12-char prefix, and Inspect resolves
+	// that prefix to the stored container. The listing's own form is the
+	// Fake's default (short after M7); this case pins the recorded short form.
 	listed, err := fake.ListByLabel(context.Background(), testLabelOwner, testUidLabel())
 	if err != nil {
 		t.Fatalf("list labelled containers: %v", err)
@@ -761,11 +755,8 @@ func TestUpIdempotentShortRecordedID(t *testing.T) {
 	if len(listed) != 1 {
 		t.Fatalf("listed containers %v, want exactly one", listed)
 	}
-	if got := listed[0]; got != testFullID {
-		t.Fatalf("listed id %q, want the full stored %q of the default listing", got, testFullID)
-	}
-	if listed[0] == testFullID[:12] {
-		t.Fatalf("the fixture's listed id is the recorded short form %q, want the full id", testFullID[:12])
+	if len(testFullID) != 64 {
+		t.Fatalf("stored id %q is %d chars, want the 64-char id the case names", testFullID, len(testFullID))
 	}
 	container, err := fake.Inspect(context.Background(), testFullID[:12])
 	if err != nil {
@@ -829,18 +820,13 @@ func TestUpStateMismatch(t *testing.T) {
 			},
 		},
 		{
-			// The closing smoke's wire, negative side (job 0159): the recorded
-			// container agrees, but a second labelled container's abbreviated
-			// id shares no prefix relation with the recorded id, so the
-			// labelled comparison still disagrees. A prefix-equal comparison
-			// must not swallow a different container.
-			//
-			// The state records the recorded container's short form, so the
-			// recorded container's own abbreviated id agrees exactly and the
-			// mismatch is the leftover's — today and after the comparison fix.
+			// Case 7 (job 0165): with the Fake's default short listing, the
+			// recorded container's abbreviated id agrees with the record, but a
+			// second labelled container's short id shares no prefix relation
+			// with it, so the labelled comparison still disagrees. A
+			// prefix-equal comparison must not swallow a different container.
 			name: "short id that is not a prefix of the recorded",
 			setup: func(t *testing.T, env testInstanceEnv, fake *runtime.Fake, port int) {
-				fake.ShortIDs(true)
 				testSeedBlip(t, fake, testFullID, true, port, testDefaultImage, testSettingsSHA256())
 				testSeedBlip(t, fake, testOtherFullID, true, port+1, testDefaultImage, testSettingsSHA256())
 				testWriteState(t, env.statePath(), state.Instance{
@@ -1099,18 +1085,18 @@ func TestUpStoppedContainerRecreates(t *testing.T) {
 	}
 }
 
-// Pin 1 (job 0162): the recreate path under the short listing. A stopped
-// recorded container is listed by nerdctl's `ps -q` shape — the 12-char prefix
-// of the 64-char id the state record carries — and the recreate's stop and
-// remove ids come from Inspect, which answers the full stored id, never the
-// listed short one. The case pins exit 0, the URL line, the stop/remove/create
-// order and the full id on both mutation calls.
+// Pin 1 (job 0162, re-measured for M7 job 0165): the recreate path under the
+// default short listing. A stopped recorded container is listed by nerdctl's
+// `ps -q` shape — after M7 that is the 12-char prefix of the 64-char stored
+// id — and the recreate's stop and remove ids come from Inspect, which
+// answers the full stored id, never the listed short one. The case pins exit
+// 0, the URL line, the stop/remove/create order and the full id on both
+// mutation calls.
 func TestUpStoppedShortListedIDRecreateUsesFullID(t *testing.T) {
 	env := testNewInstanceEnv(t)
 	s := testStartHealthz(t)
 	port := testPortOf(t, s)
 	fake := &runtime.Fake{}
-	fake.ShortIDs(true)
 	testSeedBlip(t, fake, testFullID, false, port, testDefaultImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
@@ -1122,10 +1108,10 @@ func TestUpStoppedShortListedIDRecreateUsesFullID(t *testing.T) {
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
 	fake.Publish(port)
 
-	// The fixture's wire facts, measured before the flow runs: the list
-	// answers the 12-char prefix, while the recorded full id resolves to the
-	// stored container — stopped, labels and port agreeing — so the only
-	// disagreement the run can act on is the stopped state.
+	// The fixture's facts, measured before the flow runs: the seeded container
+	// is stored under the full id and the listed form resolves to it —
+	// stopped, labels and port agreeing — so the only disagreement the run can
+	// act on is the stopped state.
 	listed, err := fake.ListByLabel(context.Background(), testLabelOwner, testUidLabel())
 	if err != nil {
 		t.Fatalf("list labelled containers: %v", err)
@@ -1133,15 +1119,12 @@ func TestUpStoppedShortListedIDRecreateUsesFullID(t *testing.T) {
 	if len(listed) != 1 {
 		t.Fatalf("listed containers %v, want exactly one", listed)
 	}
-	if got := listed[0]; len(got) != 12 || got != testFullID[:12] {
-		t.Fatalf("listed id %q, want the 12-char prefix %q of the recorded %q", got, testFullID[:12], testFullID)
-	}
-	container, err := fake.Inspect(context.Background(), testFullID)
+	container, err := fake.Inspect(context.Background(), listed[0])
 	if err != nil {
-		t.Fatalf("inspect the recorded full id %q: %v", testFullID, err)
+		t.Fatalf("inspect the listed id %q: %v", listed[0], err)
 	}
 	if container.ID != testFullID {
-		t.Fatalf("the recorded full id resolved to %q, want the stored %q", container.ID, testFullID)
+		t.Fatalf("the listed id resolved to %q, want the stored full id %q", container.ID, testFullID)
 	}
 	if container.Running {
 		t.Fatal("the seeded container runs, want the stopped state the recreate path acts on")
@@ -2254,6 +2237,80 @@ func TestDownSweepsLeftoverContainers(t *testing.T) {
 	}
 	testNoLabelled(t, fake)
 	testWantNoJSONOnStderr(t, stderr)
+}
+
+// Review (work/0169) uncovered case: down with no state record and one
+// labelled container seeded under the 64-char id a daemon stores. The sweep's
+// only source of ids is the label list, which answers the 12-char prefix
+// `nerdctl ps -q` lists, and the sweep hands that id straight to Stop and
+// Remove. A real nerdctl resolves the abbreviation for every operation, the way
+// the Fake's Inspect already does, so the container is stopped, removed, named
+// in both mutation lines and gone afterwards.
+//
+// The case is red against a Fake whose Stop and Remove look up the exact key
+// only: both answer NotFound, down swallows it as "already gone", and the
+// container survives with exit 0 and no line. The pin is the observable
+// outcome — exit 0, both mutation lines, container gone — not Fake internals.
+func TestDownSweepsLabelledShortListedID(t *testing.T) {
+	testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, testFullID, true, 41000, testDefaultImage, testSettingsSHA256())
+
+	// The fixture's facts, measured before the flow runs: the stored id is the
+	// 64-char id, running and labelled, and the sweep's list answers its 12-char
+	// prefix — the abbreviation the mutations carry.
+	if len(testFullID) != 64 {
+		t.Fatalf("stored id %q is %d chars, want the 64-char id the case names", testFullID, len(testFullID))
+	}
+	listed, err := fake.ListByLabel(context.Background(), testLabelOwner, testUidLabel())
+	if err != nil {
+		t.Fatalf("list labelled containers: %v", err)
+	}
+	if len(listed) != 1 || listed[0] != testFullID[:12] {
+		t.Fatalf("listed containers %v, want the single 12-char prefix %q of the seeded %q", listed, testFullID[:12], testFullID)
+	}
+	seeded, err := fake.Inspect(context.Background(), testFullID)
+	if err != nil {
+		t.Fatalf("inspect the seeded full id %q: %v", testFullID, err)
+	}
+	if seeded.ID != testFullID || !seeded.Running {
+		t.Fatalf("seeded container %+v, want the stored %q running", seeded, testFullID)
+	}
+
+	code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("stdout %q, want empty", stdout)
+	}
+
+	// The flow carries the listed id into both mutations, stop before remove,
+	// with down's 5 s stop timeout.
+	log := testCallLog(fake.Calls())
+	stop := testIndexOf(log, "stop:"+testFullID[:12])
+	remove := testIndexOf(log, "remove:"+testFullID[:12])
+	if stop < 0 || remove < 0 || stop > remove {
+		t.Fatalf("call log %v, want a stop of the listed id %q before its remove", log, testFullID[:12])
+	}
+	if got := testStopSeconds(t, fake, testFullID[:12]); got != 5 {
+		t.Fatalf("stop timeout %d, want 5", got)
+	}
+
+	// One plain-text line per mutation, naming the id the mutation carried.
+	testWantNoJSONOnStderr(t, stderr)
+	for _, want := range []string{"stopped container " + testFullID[:12], "removed container " + testFullID[:12]} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr %q does not carry %q", stderr, want)
+		}
+	}
+
+	// The abbreviation resolved to the stored container: it is gone from the
+	// Fake under its full id, and nothing carries the label.
+	if _, err := fake.Inspect(context.Background(), testFullID); !errors.Is(err, runtime.NotFound) {
+		t.Fatalf("inspect the seeded full id %q after down: err %v, want NotFound (the container should be gone)", testFullID, err)
+	}
+	testNoLabelled(t, fake)
 }
 
 // Case 3: NotFound is tolerated at every step.

@@ -19,10 +19,9 @@ import (
 	"github.com/encador/blip/internal/state"
 )
 
-// DownOptions is `blip instance down`'s input. Backend nil means Detect picks
-// one in §9's order; Runtime filters that detection (empty means auto).
+// DownOptions is `blip instance down`'s input. Backend nil means Detect finds
+// the managed runtime (nerdctl in PATH).
 type DownOptions struct {
-	Runtime string
 	Backend runtime.Backend
 }
 
@@ -30,10 +29,6 @@ type DownOptions struct {
 // sweeps labelled leftovers, returning the process exit code. stdout stays
 // empty; one plain-text line per mutation goes to stderr, in `up`'s wording.
 func Down(ctx context.Context, opts DownOptions, stdout, stderr io.Writer) int {
-	if !validRuntime(opts.Runtime) {
-		return failAs(stderr, exitUsage, codeInvalidFlag, fmt.Sprintf("unknown runtime %q (want auto, docker, podman or nerdctl)", opts.Runtime))
-	}
-
 	lock, err := acquireLock()
 	if err != nil {
 		return failAs(stderr, exitFailure, codeRuntimeError, err.Error())
@@ -42,7 +37,7 @@ func Down(ctx context.Context, opts DownOptions, stdout, stderr io.Writer) int {
 
 	backend := opts.Backend
 	if backend == nil {
-		backend, err = runtime.Detect(ctx, opts.Runtime)
+		backend, err = runtime.Detect()
 		if err != nil {
 			return failAs(stderr, exitFailure, codeNoRuntime, err.Error())
 		}

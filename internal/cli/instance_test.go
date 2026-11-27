@@ -7,8 +7,8 @@ package cli_test
 // real branch in `cli.Run`.
 //
 // Every flow case injects `cli.InstanceBackend` with a runtime.Fake; the one
-// `no_runtime` case deliberately leaves it nil and names `--runtime podman`,
-// whose socket this machine does not have. No case may reach the machine's
+// `no_runtime` case deliberately leaves it nil and strips PATH, so nerdctl
+// detection finds nothing on every machine. No case may reach the machine's
 // own runtimes.
 
 import (
@@ -210,38 +210,36 @@ func testCLIWantError(t *testing.T, got int, stdout, stderr string, exit int, co
 	return message
 }
 
-// TestInstanceUpRuntimeFlagSurface: `--runtime auto|docker|podman|nerdctl` is
-// accepted; any other value is exit 2 invalid_flag.
-func TestInstanceUpRuntimeFlagSurface(t *testing.T) {
-	t.Run("accepted values", func(t *testing.T) {
-		testCLIIsolate(t)
-		_, port := testCLIStartHealthz(t)
-		fake := testCLIHealthyBackend(t, "seeded-1", port)
-		testCLIWithBackend(t, fake)
-
-		for _, name := range []string{"auto", "docker", "podman", "nerdctl"} {
-			t.Run(name, func(t *testing.T) {
-				var out, errb bytes.Buffer
-				code := runCLI(t, &out, &errb, "instance", "up", "--runtime", name)
-				if code != 0 {
-					t.Fatalf("--runtime %s: exit %d, want 0; stderr %q", name, code, errb.String())
-				}
-				if out.String() != testCLIURL(port)+"\n" {
-					t.Fatalf("--runtime %s: stdout %q, want the URL line %q", name, out.String(), testCLIURL(port)+"\n")
-				}
-			})
+// testCLIWantNoMutations asserts a rejected command never created, started,
+// stopped or removed a container.
+func testCLIWantNoMutations(t *testing.T, fake *runtime.Fake) {
+	t.Helper()
+	for _, call := range fake.Calls() {
+		switch call.Op {
+		case "create", "start", "stop", "remove":
+			t.Fatalf("a rejected command mutated: %s %s", call.Op, call.ID)
 		}
-	})
+	}
+}
 
-	t.Run("unknown value", func(t *testing.T) {
-		testCLIIsolate(t)
-		fake := &runtime.Fake{}
-		testCLIWithBackend(t, fake)
+// TestInstanceUpRejectsRuntimeFlag (M7 case 3): `--runtime` is gone from up's
+// surface, so any value is pflag's unknown flag: exit 2 invalid_flag before
+// the flow runs, zero mutation calls. The backend is healthy, so the pre-M7
+// surface would have exited 0 instead of refusing.
+func TestInstanceUpRejectsRuntimeFlag(t *testing.T) {
+	for _, name := range []string{"docker", "podman"} {
+		t.Run(name, func(t *testing.T) {
+			testCLIIsolate(t)
+			_, port := testCLIStartHealthz(t)
+			fake := testCLIHealthyBackend(t, "seeded-1", port)
+			testCLIWithBackend(t, fake)
 
-		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "instance", "up", "--runtime", "bogus")
-		testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
-	})
+			var out, errb bytes.Buffer
+			code := runCLI(t, &out, &errb, "instance", "up", "--runtime", name)
+			testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
+			testCLIWantNoMutations(t, fake)
+		})
+	}
 }
 
 // TestInstanceUpImageFlagSurface: an empty --image is exit 2 invalid_flag.
@@ -262,7 +260,7 @@ func TestInstanceUpRejectsPositional(t *testing.T) {
 	testCLIWithBackend(t, fake)
 
 	var out, errb bytes.Buffer
-	code := runCLI(t, &out, &errb, "instance", "up", "--runtime", "auto", "extra")
+	code := runCLI(t, &out, &errb, "instance", "up", "--image", "x", "extra")
 	testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
 }
 
@@ -288,7 +286,8 @@ func TestInstanceUpDoubleDashEndsFlags(t *testing.T) {
 	}
 }
 
-// TestInstanceUpHelp: up's help is text, exit 0, and lists both flags.
+// TestInstanceUpHelp: up's help is text, exit 0, carries --image and --url,
+// and carries no --runtime line (M7 case 8).
 func TestInstanceUpHelp(t *testing.T) {
 	testCLIIsolate(t)
 	fake := &runtime.Fake{}
@@ -303,18 +302,21 @@ func TestInstanceUpHelp(t *testing.T) {
 	if strings.HasPrefix(strings.TrimSpace(text), "{") {
 		t.Fatalf("instance up --help must be text: %q", text)
 	}
-	for _, want := range []string{"--runtime", "--image"} {
+	for _, want := range []string{"--image", "--url"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("instance up --help does not mention %q: %q", want, text)
 		}
+	}
+	if strings.Contains(text, "--runtime") {
+		t.Fatalf("instance up --help mentions --runtime, which up no longer takes: %q", text)
 	}
 	if errb.Len() != 0 {
 		t.Fatalf("instance up --help wrote to stderr: %q", errb.String())
 	}
 }
 
-// TestInstanceDownHelp: down's help is text, exit 0, lists --runtime and not
-// --image.
+// TestInstanceDownHelp: down's help is text, exit 0, carries --url, and
+// carries neither --runtime nor --image (M7 case 8).
 func TestInstanceDownHelp(t *testing.T) {
 	testCLIIsolate(t)
 	fake := &runtime.Fake{}
@@ -329,8 +331,11 @@ func TestInstanceDownHelp(t *testing.T) {
 	if strings.HasPrefix(strings.TrimSpace(text), "{") {
 		t.Fatalf("instance down --help must be text: %q", text)
 	}
-	if !strings.Contains(text, "--runtime") {
-		t.Fatalf("instance down --help does not mention --runtime: %q", text)
+	if !strings.Contains(text, "--url") {
+		t.Fatalf("instance down --help does not mention --url: %q", text)
+	}
+	if strings.Contains(text, "--runtime") {
+		t.Fatalf("instance down --help mentions --runtime, which down no longer takes: %q", text)
 	}
 	if strings.Contains(text, "--image") {
 		t.Fatalf("instance down --help mentions --image, which down does not take: %q", text)
@@ -340,32 +345,35 @@ func TestInstanceDownHelp(t *testing.T) {
 	}
 }
 
-// TestInstanceDownFlagSurface: down accepts --runtime and rejects --image.
+// TestInstanceDownFlagSurface: down takes no --image; it is exit 2
+// invalid_flag. The --runtime refusal is TestInstanceDownRejectsRuntimeFlag.
 func TestInstanceDownFlagSurface(t *testing.T) {
-	t.Run("accepts runtime", func(t *testing.T) {
-		testCLIIsolate(t)
-		fake := &runtime.Fake{}
-		testCLIWithBackend(t, fake)
+	testCLIIsolate(t)
+	fake := &runtime.Fake{}
+	testCLIWithBackend(t, fake)
 
-		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "instance", "down", "--runtime", "auto")
-		if code != 0 {
-			t.Fatalf("instance down --runtime auto: exit %d, want 0; stderr %q", code, errb.String())
-		}
-		if out.Len() != 0 {
-			t.Fatalf("instance down --runtime auto printed to stdout: %q", out.String())
-		}
-	})
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "instance", "down", "--image", "x")
+	testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
+	testCLIWantNoMutations(t, fake)
+}
 
-	t.Run("rejects image", func(t *testing.T) {
-		testCLIIsolate(t)
-		fake := &runtime.Fake{}
-		testCLIWithBackend(t, fake)
+// TestInstanceDownRejectsRuntimeFlag (M7 case 3): down's surface is closed
+// the same way; a passed --runtime is an unknown flag, exit 2 invalid_flag,
+// and the backend and record are left alone.
+func TestInstanceDownRejectsRuntimeFlag(t *testing.T) {
+	for _, name := range []string{"docker", "podman"} {
+		t.Run(name, func(t *testing.T) {
+			testCLIIsolate(t)
+			fake := testCLIHealthyBackend(t, "seeded-1", 41000)
+			testCLIWithBackend(t, fake)
 
-		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "instance", "down", "--image", "x")
-		testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
-	})
+			var out, errb bytes.Buffer
+			code := runCLI(t, &out, &errb, "instance", "down", "--runtime", name)
+			testCLIWantError(t, code, out.String(), errb.String(), 2, "invalid_flag")
+			testCLIWantDownUntouched(t, fake)
+		})
+	}
 }
 
 // testCLIWantDownUntouched asserts a rejected down left the backend and the
@@ -396,8 +404,9 @@ func TestInstanceDownRejectsPositional(t *testing.T) {
 	testCLIWantDownUntouched(t, fake)
 }
 
-// Review case 4: an unknown --runtime is exit 2 invalid_flag, which Down
-// rejects before taking the lock, and leaves the backend and record alone.
+// Review case 4 (M7 shape): any --runtime is now an unknown flag, exit 2
+// invalid_flag, which Down rejects before taking the lock and leaves the
+// backend and record alone.
 func TestInstanceDownRejectsUnknownRuntime(t *testing.T) {
 	testCLIIsolate(t)
 	fake := testCLIHealthyBackend(t, "seeded-1", 41000)
@@ -536,13 +545,19 @@ func TestInstanceUnknownCommands(t *testing.T) {
 // single-line JSON object and exits 4 or 5.
 func TestInstanceErrorRegistry(t *testing.T) {
 	t.Run("no_runtime", func(t *testing.T) {
-		// Deliberately un-injected: a named podman with no socket on this
-		// machine is deterministic, and podman filters the detection order so
-		// no other machine runtime can answer.
+		// M7 case 9: detection is nerdctl in PATH alone. An empty PATH with
+		// no backend injected is no_runtime on every machine; the socket-era
+		// variables are scrubbed too, so the current tree cannot find a
+		// machine runtime either.
 		testCLIIsolate(t)
+		testCLIWithBackend(t, nil)
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("DOCKER_HOST", "")
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 
 		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "instance", "up", "--runtime", "podman")
+		code := runCLI(t, &out, &errb, "instance", "up")
 		message := testCLIWantError(t, code, out.String(), errb.String(), 4, "no_runtime")
 		if !strings.Contains(message, "--url") {
 			t.Fatalf("no_runtime message %q does not suggest --url", message)

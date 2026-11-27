@@ -29,8 +29,8 @@ type Call struct {
 	Spec    Spec
 }
 
-// shortIDLen is the abbreviated id length the docker and nerdctl CLIs list
-// and accept: 12 hex characters.
+// shortIDLen is the abbreviated id length nerdctl's CLI lists and accepts:
+// 12 hex characters.
 const shortIDLen = 12
 
 // Fake is an in-memory Backend with seeded containers, stateful
@@ -47,8 +47,7 @@ type Fake struct {
 	nextErr    error
 	nextID     int
 	nextPort   int
-	published  int  // the port the next zero-HostPort Create publishes
-	shortIDs   bool // ListByLabel answers 12-char prefixes, as `ps -q` does
+	published  int // the port the next zero-HostPort Create publishes
 }
 
 // Name reports "fake", which no real backend uses.
@@ -66,28 +65,14 @@ func (f *Fake) Seed(container Container) {
 	f.containers[container.ID] = copyContainer(container)
 }
 
-// Publish wires the next Create's daemon-picked port to port: a Create with
-// a zero Spec.HostPort publishes port on Start instead of the Fake's own
-// sequence. It is one-shot — the next zero-HostPort Create resumes the
-// sequence. The instance tests use it to hand the flow the loopback port
-// their healthz server listens on.
+// Publish wires the port the next zero-HostPort Create publishes to port,
+// instead of the Fake's own sequence. It is one-shot — the next zero-HostPort
+// Create resumes the sequence. The instance tests use it to hand the flow the
+// loopback port their healthz server listens on.
 func (f *Fake) Publish(port int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.published = port
-}
-
-// ShortIDs chooses the id form ListByLabel answers. Off — the zero Fake, and
-// the default every existing pin runs in — is docker's Engine API shape: the
-// full id the Fake stores. On is the docker/nerdctl *CLI* shape the
-// 2026-11-26 closing smoke measured for nerdctl's `ps -a --filter label=… -q`:
-// the 12-char prefix of each id, ids of 12 characters or fewer unchanged. The
-// mode changes the wire, not what can be looked up: Inspect resolves either
-// form against the stored ids.
-func (f *Fake) ShortIDs(enable bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.shortIDs = enable
 }
 
 // Fail makes every subsequent op fail with err; Fail(op, nil) clears the
@@ -142,7 +127,10 @@ func (f *Fake) Env(id string) map[string]string {
 }
 
 // ListByLabel returns the ids of the containers whose labels carry
-// key=value, in seed/create order.
+// key=value, in seed/create order, in nerdctl's listing wire: the 12-char
+// prefix of each id, ids of 12 characters or fewer unchanged. That is the
+// shape the 2026-11-26 closing smoke measured for
+// `nerdctl ps -a --filter label=… -q`, and the only managed backend's wire.
 func (f *Fake) ListByLabel(_ context.Context, key, value string) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -159,38 +147,43 @@ func (f *Fake) ListByLabel(_ context.Context, key, value string) ([]string, erro
 }
 
 // Inspect returns the container, or an error wrapping NotFound for an unknown
-// id. An id that is not an exact key is resolved by unique prefix match
-// against the stored ids, in either direction — the argument a prefix of a
-// stored id, or a stored id a prefix of the argument — the way the docker and
-// nerdctl CLIs accept abbreviated ids. Exact match wins first; an ambiguous or
-// non-matching id is NotFound.
+// id. The id is resolved by lookup: an exact key wins, otherwise a unique
+// prefix match against the stored ids, in either direction — the way nerdctl
+// accepts abbreviated ids. An ambiguous or non-matching id is NotFound.
 func (f *Fake) Inspect(_ context.Context, id string) (Container, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.record(Call{Op: "inspect", ID: id}); err != nil {
 		return Container{}, err
 	}
-	container, ok := f.containers[id]
+	stored, ok := f.lookup(id)
 	if !ok {
-		resolved, found := f.resolvePrefix(id)
-		if !found {
-			return Container{}, f.notFound("inspect", id)
-		}
-		container = f.containers[resolved]
+		return Container{}, f.notFound("inspect", id)
 	}
-	return copyContainer(container), nil
+	return copyContainer(f.containers[stored]), nil
 }
 
-// listedID is the id ListByLabel answers: the stored id, or its 12-char prefix
-// in the short-id listing mode. The caller holds f.mu.
+// listedID is the id ListByLabel answers: the stored id's 12-char prefix, as
+// nerdctl's `ps -q` lists it, with ids of 12 characters or fewer unchanged.
+// The caller holds f.mu.
 func (f *Fake) listedID(id string) string {
-	if !f.shortIDs || len(id) <= shortIDLen {
+	if len(id) <= shortIDLen {
 		return id
 	}
 	return id[:shortIDLen]
 }
 
-// resolvePrefix is the unique prefix match Inspect falls back to, in either
+// lookup resolves id to a stored key: an exact key first, then the unique
+// prefix match nerdctl's CLI accepts for every operation. The caller holds
+// f.mu.
+func (f *Fake) lookup(id string) (string, bool) {
+	if _, ok := f.containers[id]; ok {
+		return id, true
+	}
+	return f.resolvePrefix(id)
+}
+
+// resolvePrefix is the unique prefix match lookup falls back to, in either
 // direction. The caller holds f.mu and has already tried the exact key. An
 // empty id matches nothing and two candidates are ambiguous, so both stay
 // NotFound.
@@ -232,9 +225,9 @@ func (f *Fake) Pull(_ context.Context, image string, progress io.Writer) error {
 // Create adds a stopped container and returns its generated id. A zero
 // Spec.HostPort is assigned a port now and published on Start; a nonzero
 // one is used as given. A name another container still holds is a conflict,
-// the way docker and podman answer POST /containers/create with a 409: a
-// create that runs before the old container's Remove fails here too, and a
-// removed container's name is free again.
+// the way a runtime answers a duplicate create with a 409: a create that runs
+// before the old container's Remove fails here too, and a removed container's
+// name is free again.
 func (f *Fake) Create(_ context.Context, spec Spec) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -287,57 +280,71 @@ func (f *Fake) Create(_ context.Context, spec Spec) (string, error) {
 }
 
 // Start marks the container running and publishes the port the Fake
-// assigned in the daemon-picks mode.
+// assigned for a zero HostPort. Like Inspect it takes the abbreviated id
+// nerdctl's CLI accepts: an exact key first, then a unique prefix match, so
+// the 12-char id `ps -q` lists names the stored container. An ambiguous or
+// non-matching id wraps NotFound. The call log keeps the id the caller
+// passed.
 func (f *Fake) Start(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.record(Call{Op: "start", ID: id}); err != nil {
 		return err
 	}
-	container, ok := f.containers[id]
+	stored, ok := f.lookup(id)
 	if !ok {
 		return f.notFound("start", id)
 	}
+	container := f.containers[stored]
 	container.Running = true
-	if port, ok := f.pending[id]; ok {
+	if port, ok := f.pending[stored]; ok {
 		container.HostPort = port
-		delete(f.pending, id)
+		delete(f.pending, stored)
 	}
-	f.containers[id] = container
+	f.containers[stored] = container
 	return nil
 }
 
-// Stop marks the container stopped.
+// Stop marks the container stopped. The id may be abbreviated as it may be on
+// nerdctl's CLI — an exact key first, then a unique prefix match — and the
+// stored container is the one mutated. An ambiguous or non-matching id wraps
+// NotFound. The call log keeps the id the caller passed.
 func (f *Fake) Stop(_ context.Context, id string, seconds int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.record(Call{Op: "stop", ID: id, Seconds: seconds}); err != nil {
 		return err
 	}
-	container, ok := f.containers[id]
+	stored, ok := f.lookup(id)
 	if !ok {
 		return f.notFound("stop", id)
 	}
+	container := f.containers[stored]
 	container.Running = false
-	f.containers[id] = container
+	f.containers[stored] = container
 	return nil
 }
 
-// Remove deletes the container; an unknown id wraps NotFound.
+// Remove deletes the container the id resolves to: nerdctl's CLI accepts an
+// abbreviated id, so an exact key first, then a unique prefix match, and the
+// stored container and its bookkeeping are what go. An ambiguous or
+// non-matching id wraps NotFound. The call log keeps the id the caller
+// passed.
 func (f *Fake) Remove(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.record(Call{Op: "remove", ID: id}); err != nil {
 		return err
 	}
-	if _, ok := f.containers[id]; !ok {
+	stored, ok := f.lookup(id)
+	if !ok {
 		return f.notFound("remove", id)
 	}
-	delete(f.containers, id)
-	delete(f.env, id)
-	delete(f.pending, id)
+	delete(f.containers, stored)
+	delete(f.env, stored)
+	delete(f.pending, stored)
 	for i, existing := range f.order {
-		if existing == id {
+		if existing == stored {
 			f.order = append(f.order[:i], f.order[i+1:]...)
 			break
 		}

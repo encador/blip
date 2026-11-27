@@ -40,7 +40,6 @@ var settingsBytes []byte
 // (state).
 const (
 	exitOK      = 0
-	exitUsage   = 2
 	exitFailure = 4
 	exitState   = 5
 )
@@ -48,7 +47,6 @@ const (
 // The closed error-code registry DECISIONS 2026-11-26 pins for the instance
 // commands.
 const (
-	codeInvalidFlag   = "invalid_flag"
 	codeNoRuntime     = "no_runtime"
 	codePullFailed    = "pull_failed"
 	codeStartFailed   = "start_failed"
@@ -87,11 +85,9 @@ const (
 	healthzCeiling        = 30 * time.Second
 )
 
-// UpOptions is `blip instance up`'s input. Backend nil means Detect picks one
-// in §9's order; Runtime filters that detection (empty means auto). Image
-// empty means the pinned default.
+// UpOptions is `blip instance up`'s input. Backend nil means Detect finds the
+// managed runtime (nerdctl in PATH); Image empty means the pinned default.
 type UpOptions struct {
-	Runtime string
 	Image   string
 	Backend runtime.Backend
 }
@@ -100,9 +96,6 @@ type UpOptions struct {
 // code. On success it prints only the URL line to stdout; pull progress and
 // one plain-text notice per mutation go to stderr.
 func Up(ctx context.Context, opts UpOptions, stdout, stderr io.Writer) int {
-	if !validRuntime(opts.Runtime) {
-		return failAs(stderr, exitUsage, codeInvalidFlag, fmt.Sprintf("unknown runtime %q (want auto, docker, podman or nerdctl)", opts.Runtime))
-	}
 	image := opts.Image
 	if image == "" {
 		image = defaultImage
@@ -116,7 +109,7 @@ func Up(ctx context.Context, opts UpOptions, stdout, stderr io.Writer) int {
 
 	backend := opts.Backend
 	if backend == nil {
-		backend, err = runtime.Detect(ctx, opts.Runtime)
+		backend, err = runtime.Detect()
 		if err != nil {
 			return failAs(stderr, exitFailure, codeNoRuntime, err.Error())
 		}
@@ -256,9 +249,9 @@ func (f *flow) decide(inst state.Instance, labelled []string) *failure {
 // equal, or either is a prefix of the other. The wire fact behind it is the
 // 2026-11-26 closing smoke: `nerdctl ps -a --filter label=… -q` lists
 // 12-character short ids while the state record carries the full 64-character
-// one, and the docker and nerdctl CLIs accept either form for the same
-// container. An empty id is a prefix of everything, so it matches only itself:
-// a genuinely different container — short or long — still mismatches.
+// one, and nerdctl's CLI accepts either form for the same container. An empty
+// id is a prefix of everything, so it matches only itself: a genuinely
+// different container — short or long — still mismatches.
 func sameContainer(a, b string) bool {
 	if a == "" || b == "" {
 		return a == b
@@ -487,16 +480,6 @@ func newSecret() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buf), nil
-}
-
-// validRuntime reports whether name is one of §9's runtime values.
-func validRuntime(name string) bool {
-	switch name {
-	case "", "auto", "docker", "podman", "nerdctl":
-		return true
-	default:
-		return false
-	}
 }
 
 // portOfURL is the loopback port a state url names.
