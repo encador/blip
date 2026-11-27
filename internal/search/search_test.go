@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -102,8 +104,8 @@ func TestEnvelopeShapeAndKeys(t *testing.T) {
 	if r.Title != "nerdctl" || r.URL != "https://example.com/nerdctl" || r.Content != "Docker-compatible CLI for containerd." {
 		t.Fatalf("result 0 = %+v", r)
 	}
-	if r.Engines[0] != "google" || r.Score != 3.2 {
-		t.Fatalf("result 0 engines/score = %v/%g", r.Engines, r.Score)
+	if r.Engines[0] != "google" {
+		t.Fatalf("result 0 engines = %v", r.Engines)
 	}
 	if r.Published != nil {
 		t.Fatalf("published = %v, want null when upstream omits publishedDate", r.Published)
@@ -116,7 +118,7 @@ func TestEnvelopeShapeAndKeys(t *testing.T) {
 		t.Fatalf("unresponsive_engines = %v, want %v passed through unmodified", env.UnresponsiveEngines, want)
 	}
 
-	// The emitted JSON carries exactly the seven result keys — the fake's
+	// The emitted JSON carries exactly the six result keys — the fake's
 	// UI-only keys (positions, category, template, parsed_url, engine)
 	// must be gone, and the envelope exactly the five envelope keys.
 	blob, err := json.Marshal(env)
@@ -141,7 +143,7 @@ func TestEnvelopeShapeAndKeys(t *testing.T) {
 		t.Fatalf("results in JSON: %v", out["results"])
 	} else {
 		r0 = res[0].(map[string]any)
-		wantResKeys := []string{"title", "url", "content", "truncated", "engines", "published", "score"}
+		wantResKeys := []string{"title", "url", "content", "truncated", "engines", "published"}
 		if len(r0) != len(wantResKeys) {
 			t.Fatalf("result keys = %v, want exactly %v", r0, wantResKeys)
 		}
@@ -1322,5 +1324,270 @@ func TestInstanceSurfaceBadBase(t *testing.T) {
 	}
 	if seen := s.Requests(); len(seen) != 0 {
 		t.Fatalf("hostless base: %d requests recorded, want none", len(seen))
+	}
+}
+
+// Cases pinned by job 0212 from architect job 0173 task 6 (D10/D11): the
+// envelope's result set is exactly six keys — score is deleted, not
+// renamed, the array position is the rank — and a result whose url is not
+// a parseable http(s) URL with a non-empty host is dropped before limit
+// slicing, so a drop never consumes the limit (DESIGN §6, DECISIONS
+// 2026-11-27).
+
+// hostlessResult is one canned result whose upstream url is set verbatim:
+// the fake passes the url through, exactly as a real instance sends the
+// brave-shell class.
+func hostlessResult(url string) testutil.Result {
+	return testutil.Result{Title: "shell", URL: url, Content: "hostless shell", Engines: []string{"brave"}}
+}
+
+func TestHostlessResultsEmptyEnvelope(t *testing.T) {
+	s := testutil.Start(t)
+	// Ten results, every url outside the rule: the brave-shell class, the
+	// empty url, a host under a non-http(s) scheme, a relative path and a
+	// protocol-relative url. The exit-3 half of the case is the CLI's — it
+	// already exits 3 when the envelope carries no results — so this pins
+	// the empty envelope.
+	shells := []string{
+		"http:///go/v1/dest?x=1",
+		"http:///go/v1/dest?x=2",
+		"https:///go/v1/dest?x=3",
+		"http://",
+		"https://",
+		"",
+		"ftp://example.com/x",
+		"/path",
+		"//example.com/x",
+		"mailto:agent@example.com",
+	}
+	rs := make([]testutil.Result, len(shells))
+	for i, u := range shells {
+		rs[i] = hostlessResult(u)
+	}
+	s.RespondSearch("!brave nerdctl", rs, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "!brave nerdctl"})
+
+	if env.Results == nil {
+		t.Fatal("every result dropped: results is nil, want an empty (non-nil) slice")
+	}
+	if len(env.Results) != 0 {
+		t.Fatalf("%d results survived, want all 10 hostless shells dropped", len(env.Results))
+	}
+
+	blob, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(blob, &out); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	res, ok := out["results"].([]any)
+	if !ok || len(res) != 0 {
+		t.Fatalf("results marshalled as %#v, want an empty array", out["results"])
+	}
+	if !strings.Contains(string(blob), `"results":[]`) {
+		t.Fatalf("envelope marshals %s, want results:[]", blob)
+	}
+}
+
+func TestHostlessResultDroppedAmongGood(t *testing.T) {
+	s := testutil.Start(t)
+	good := testutil.Fill(3)
+	s.RespondSearch("nerdctl", []testutil.Result{
+		good[0],
+		hostlessResult("http:///go/v1/dest?x=1"),
+		good[1],
+		good[2],
+	}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "nerdctl"})
+
+	if len(env.Results) != len(good) {
+		t.Fatalf("%d results, want the %d good ones (the hostless shell dropped)", len(env.Results), len(good))
+	}
+	for i, want := range good {
+		if env.Results[i].URL != want.URL || env.Results[i].Title != want.Title {
+			t.Fatalf("result %d = {%q, %q}, want the good result {%q, %q} in upstream order", i,
+				env.Results[i].Title, env.Results[i].URL, want.Title, want.URL)
+		}
+	}
+}
+
+func TestDropDoesNotConsumeLimit(t *testing.T) {
+	s := testutil.Start(t)
+	good := testutil.Fill(4)
+	// The hostless shell is first upstream: without the pre-limit drop it
+	// would take one of the three slots.
+	rs := append([]testutil.Result{hostlessResult("http:///go/v1/dest?x=1")}, good...)
+	s.RespondSearch("nerdctl", rs, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "nerdctl", Limit: 3})
+
+	want := good[:3]
+	if len(env.Results) != len(want) {
+		t.Fatalf("--limit 3 with one dropped among four good: %d results, want exactly %d (a drop never consumes the limit)", len(env.Results), len(want))
+	}
+	for i, w := range want {
+		if env.Results[i].URL != w.URL || env.Results[i].Title != w.Title {
+			t.Fatalf("--limit 3 result %d = {%q, %q}, want the good result {%q, %q} in upstream order", i,
+				env.Results[i].Title, env.Results[i].URL, w.Title, w.URL)
+		}
+	}
+}
+
+func TestResultKeySetExactlySix(t *testing.T) {
+	s := testutil.Start(t)
+	canned(s)
+
+	env := okDo(t, s.URL, search.Params{Query: "!gh nerdctl"})
+
+	blob, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(blob, &out); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	res, ok := out["results"].([]any)
+	if !ok || len(res) != 3 {
+		t.Fatalf("results in JSON: %#v, want the three canned results", out["results"])
+	}
+	want := []string{"title", "url", "content", "truncated", "engines", "published"}
+	sort.Strings(want)
+	for i, raw := range res {
+		r, ok := raw.(map[string]any)
+		if !ok {
+			t.Fatalf("result %d in JSON: %T, want an object", i, raw)
+		}
+		if _, ok := r["score"]; ok {
+			t.Fatalf("result %d carries a score key (%v); score is deleted, not renamed — the array position is the rank", i, r)
+		}
+		got := make([]string, 0, len(r))
+		for k := range r {
+			got = append(got, k)
+		}
+		sort.Strings(got)
+		if !slices.Equal(got, want) {
+			t.Fatalf("result %d keys = %v, want exactly %v", i, got, want)
+		}
+	}
+}
+
+// Cases pinned by job 0215 from review 0214's uncovered list: the drop and
+// limit rules of job 0212 measured through the cases the suite left out.
+
+func TestDefaultLimitWithPreLimitDrop(t *testing.T) {
+	s := testutil.Start(t)
+	good := testutil.Fill(11)
+	// The hostless shell is first upstream: the default limit's ten slots
+	// are filled from the eleven good results, never by the drop.
+	rs := append([]testutil.Result{hostlessResult("http:///go/v1/dest?x=1")}, good...)
+	s.RespondSearch("nerdctl", rs, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "nerdctl"})
+
+	want := good[:10]
+	if len(env.Results) != len(want) {
+		t.Fatalf("default limit with one drop among eleven good: %d results, want exactly %d", len(env.Results), len(want))
+	}
+	for i, w := range want {
+		if env.Results[i].URL != w.URL || env.Results[i].Title != w.Title {
+			t.Fatalf("result %d = {%q, %q}, want the good result {%q, %q} in upstream order", i,
+				env.Results[i].Title, env.Results[i].URL, w.Title, w.URL)
+		}
+	}
+}
+
+func TestDropPredicateShapes(t *testing.T) {
+	// The three url shapes the hostless shell list misses: userinfo with an
+	// empty host, a port-only authority (Hostname empty), and a url that
+	// does not parse at all. Each is dropped as one result; an unparseable
+	// url is not an unreachable whole search.
+	for _, tt := range []struct {
+		name string
+		url  string
+	}{
+		{"userinfo empty host", "https://user:pw@/go/x"},
+		{"port-only authority", "http://:8080/x"},
+		{"unparseable host", "https://exa mple.com/x"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := testutil.Start(t)
+			good := testutil.Fill(2)
+			s.RespondSearch("nerdctl", []testutil.Result{good[0], hostlessResult(tt.url), good[1]}, nil)
+
+			env := okDo(t, s.URL, search.Params{Query: "nerdctl"})
+
+			if len(env.Results) != len(good) {
+				t.Fatalf("%s among two good: %d results, want the two good ones (one result dropped)", tt.name, len(env.Results))
+			}
+			for i, w := range good {
+				if env.Results[i].URL != w.URL || env.Results[i].Title != w.Title {
+					t.Fatalf("%s: result %d = {%q, %q}, want the good result {%q, %q} in upstream order", tt.name, i,
+						env.Results[i].Title, env.Results[i].URL, w.Title, w.URL)
+				}
+			}
+		})
+	}
+}
+
+func TestStringScoreIsNotASearchFailure(t *testing.T) {
+	s := testutil.Start(t)
+	// The fake's SearchBody renders score as a number, so the body is
+	// hand-written in the same shape; rawResult never decodes score, so a
+	// string there is dropped like every other unknown key.
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"query":"nerdctl","number_of_results":999,"results":[`+
+			`{"title":"good","url":"https://example.com/good","content":"good","engine":"google","engines":["google"],"score":3.2,"positions":[1],"category":"general","template":"default.html","parsed_url":["https","example.com","/good","","",""]},`+
+			`{"title":"odd score","url":"https://example.com/odd","content":"odd","engine":"brave","engines":["brave"],"score":"n/a","positions":[2],"category":"general","template":"default.html","parsed_url":["https","example.com","/odd","","",""]}`+
+			`],"answers":[],"corrections":[],"infoboxes":[],"suggestions":[],"unresponsive_engines":[]}`)
+	})
+
+	env := okDo(t, s.URL, search.Params{Query: "nerdctl"})
+
+	wantURLs := []string{"https://example.com/good", "https://example.com/odd"}
+	if len(env.Results) != len(wantURLs) {
+		t.Fatalf(`a string score: %d results, want both %d (a non-numeric score is not a search failure)`, len(env.Results), len(wantURLs))
+	}
+	for i, want := range wantURLs {
+		if env.Results[i].URL != want {
+			t.Fatalf("result %d url = %q, want %q in upstream order", i, env.Results[i].URL, want)
+		}
+	}
+
+	blob, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(blob, &out); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	res, ok := out["results"].([]any)
+	if !ok || len(res) != len(wantURLs) {
+		t.Fatalf("results in JSON: %#v, want both results", out["results"])
+	}
+	want := []string{"title", "url", "content", "truncated", "engines", "published"}
+	sort.Strings(want)
+	for i, raw := range res {
+		r, ok := raw.(map[string]any)
+		if !ok {
+			t.Fatalf("result %d in JSON: %T, want an object", i, raw)
+		}
+		if _, ok := r["score"]; ok {
+			t.Fatalf("result %d carries a score key (%v); score is deleted from the envelope", i, r)
+		}
+		got := make([]string, 0, len(r))
+		for k := range r {
+			got = append(got, k)
+		}
+		sort.Strings(got)
+		if !slices.Equal(got, want) {
+			t.Fatalf("result %d keys = %v, want exactly %v", i, got, want)
+		}
 	}
 }

@@ -76,9 +76,12 @@ type Params struct {
 	Limit     int
 }
 
-// Result is one sanitised search result: exactly the seven keys of the
-// blip envelope (DESIGN §6). Published is the upstream "publishedDate"
-// passed through as found (string or number), or null when absent.
+// Result is one sanitised search result: exactly the six keys of the blip
+// envelope (DESIGN §6). Published is the upstream "publishedDate" passed
+// through as found (string or number), or null when absent. There is no
+// score key: the array position is the rank, and upstream's score is a
+// 1/n positional artefact, not a confidence. A result whose url is not a
+// usable http(s) URL is dropped before limit slicing (see usableResultURL).
 type Result struct {
 	Title     string   `json:"title"`
 	URL       string   `json:"url"`
@@ -86,7 +89,6 @@ type Result struct {
 	Truncated bool     `json:"truncated"`
 	Engines   []string `json:"engines"`
 	Published any      `json:"published"`
-	Score     float64  `json:"score"`
 }
 
 // Envelope is the blip search output. Query is the query as echoed by the
@@ -112,14 +114,14 @@ type rawEnvelope struct {
 }
 
 // rawResult is one upstream result. SearXNG returns many UI-only keys;
-// only these survive into Result.
+// only these survive into Result. `score` is among the dropped keys: not
+// decoding it is what keeps it out of the envelope.
 type rawResult struct {
 	Title         string   `json:"title"`
 	URL           string   `json:"url"`
 	Content       string   `json:"content"`
 	Engines       []string `json:"engines"`
 	PublishedDate any      `json:"publishedDate"`
-	Score         float64  `json:"score"`
 }
 
 // Do performs one search against the SearXNG instance at base and returns
@@ -202,7 +204,13 @@ func Do(ctx context.Context, base string, p Params) (*Envelope, error) {
 		limit = 0
 	}
 
+	// The drop happens before limit slicing, so a dropped result never
+	// consumes one of the limit's slots. Results is built as a non-nil
+	// empty slice above, so dropping every result leaves `results: []`.
 	for _, r := range results {
+		if !usableResultURL(r.URL) {
+			continue
+		}
 		env.Results = append(env.Results, sanitiseResult(r))
 	}
 	if len(env.Results) > limit {

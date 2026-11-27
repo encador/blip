@@ -2,6 +2,7 @@ package search
 
 import (
 	"html"
+	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
@@ -60,9 +61,26 @@ func sanitiseText(s string) string {
 	}, s)
 }
 
-// sanitiseResult maps one upstream result onto the seven envelope keys,
+// usableResultURL reports whether an upstream result's url is one the
+// envelope can carry: a parseable absolute http(s) URL with a non-empty
+// host (DESIGN §6). The brave-shell class (`http:///go/v1/dest?x=1`),
+// empty and relative urls, protocol-relative urls and other schemes all
+// fail. A result that fails is dropped before limit slicing.
+func usableResultURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return u.Hostname() != ""
+}
+
+// sanitiseResult maps one upstream result onto the six envelope keys,
 // sanitising title and content and applying the content cap. The cap counts
-// runes of the sanitised text, not bytes of the raw field.
+// runes of the sanitised text, not bytes of the raw field. The array
+// position is the rank: there is no score key.
 func sanitiseResult(r rawResult) Result {
 	content := sanitiseText(r.Content)
 	truncated := false
@@ -84,6 +102,5 @@ func sanitiseResult(r rawResult) Result {
 		Truncated: truncated,
 		Engines:   engines,
 		Published: r.PublishedDate,
-		Score:     r.Score,
 	}
 }
