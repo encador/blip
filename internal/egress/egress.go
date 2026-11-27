@@ -117,12 +117,44 @@ func NewWithTimeout(dial, total time.Duration, hosts ...string) *http.Client {
 }
 
 // NewRequest builds a request that carries blip's User-Agent
-// ("blip/<version>").
+// ("blip/<version>"). It is the instance-facing builder: search, doctor
+// and the instance readiness poll identify blip to blip's own destination
+// (DESIGN §7, §11). Reads use NewBrowserRequest instead.
 func NewRequest(ctx context.Context, method, rawURL string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "blip/"+build.Version)
+	return req, nil
+}
+
+// browserHeaders is the DESIGN §7 pinned request shape reads carry on the
+// wire: the Chrome UA and the accept/sec-fetch set, so a read is
+// browser-shaped at the header layer (DECISIONS 2026-11-27).
+// Accept-Encoding is deliberately absent: Go's transport advertises its own
+// gzip, and blip advertises only what it decodes (DESIGN §11).
+var browserHeaders = [][2]string{
+	{"User-Agent", "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"},
+	{"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+	{"Accept-Language", "en-US,en;q=0.9"},
+	{"Sec-Fetch-Dest", "document"},
+	{"Sec-Fetch-Mode", "navigate"},
+	{"Sec-Fetch-Site", "none"},
+	{"Sec-Fetch-User", "?1"},
+	{"Upgrade-Insecure-Requests", "1"},
+}
+
+// NewBrowserRequest builds the GET request a read issues: the pinned
+// browser header set and no blip UA (DESIGN §7, §11). Referer is not part
+// of the set — same-origin only is the fetch loop's decision, set per hop.
+func NewBrowserRequest(ctx context.Context, rawURL string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, kv := range browserHeaders {
+		req.Header.Set(kv[0], kv[1])
+	}
 	return req, nil
 }

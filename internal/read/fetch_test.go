@@ -10,18 +10,19 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
-	"github.com/encador/blip/internal/build"
 	"github.com/encador/blip/internal/read"
 )
 
-// probe records hits, the last User-Agent and the last Referer. When next
-// is non-empty it serves a 302 there instead of a body.
+// probe records hits, the request header set of every hit and the last
+// Referer. When next is non-empty it serves a 302 there instead of a body.
 type probe struct {
 	hits    int64
-	ua      atomic.Value
+	mu      sync.Mutex
+	headers []http.Header
 	referer atomic.Value
 	next    string
 	status  int
@@ -30,7 +31,9 @@ type probe struct {
 
 func (p *probe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	atomic.AddInt64(&p.hits, 1)
-	p.ua.Store(r.UserAgent())
+	p.mu.Lock()
+	p.headers = append(p.headers, r.Header.Clone())
+	p.mu.Unlock()
 	p.referer.Store(r.Referer())
 	if p.next != "" {
 		// Single-use: the hop target serves a body instead of
@@ -48,7 +51,61 @@ func (p *probe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Write(p.body)
 }
 
-func uaOf(p *probe) string { got, _ := p.ua.Load().(string); return got }
+// headersOf returns the header set the probe saw on hit i (0-based); a
+// hit it never recorded fails the test rather than reading a stale one.
+func headersOf(t *testing.T, p *probe, i int) http.Header {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if i >= len(p.headers) {
+		t.Fatalf("probe hit %d was not observed (%d hits)", i+1, len(p.headers))
+	}
+	return p.headers[i]
+}
+
+// pinnedReadHeaders is the browser header set every read request carries,
+// first hop and redirect hop alike (DESIGN §7, DECISIONS 2026-11-27): the
+// pinned Chrome UA and the accept/sec-fetch set. Measured through Fetch:
+// on the wire Go adds its own Accept-Encoding (gzip) and puts Host in
+// r.Host; nothing else appears.
+var pinnedReadHeaders = [][2]string{
+	{"User-Agent", "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"},
+	{"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+	{"Accept-Language", "en-US,en;q=0.9"},
+	{"Sec-Fetch-Dest", "document"},
+	{"Sec-Fetch-Mode", "navigate"},
+	{"Sec-Fetch-Site", "none"},
+	{"Sec-Fetch-User", "?1"},
+	{"Upgrade-Insecure-Requests", "1"},
+}
+
+// assertReadHeaders pins the browser header set on one observed read
+// request: every pinned header at its exact value, the Referer the hop
+// rule calls for ("" when the hop must carry none), and no header beyond
+// the set but Go's own Accept-Encoding and Host.
+func assertReadHeaders(t *testing.T, where string, h http.Header, wantReferer string) {
+	t.Helper()
+	for _, kv := range pinnedReadHeaders {
+		if got := h.Get(kv[0]); got != kv[1] {
+			t.Fatalf("%s: %s = %q, want %q: a read request carries the pinned browser header set, not blip's UA", where, kv[0], got, kv[1])
+		}
+	}
+	if got := h.Get("Referer"); got != wantReferer {
+		t.Fatalf("%s: Referer = %q, want %q", where, got, wantReferer)
+	}
+	pinned := make(map[string]bool, len(pinnedReadHeaders))
+	for _, kv := range pinnedReadHeaders {
+		pinned[kv[0]] = true
+	}
+	for name := range h {
+		// Accept-Encoding is Go's own gzip, never set by hand; Host is
+		// r.Host, not a header; Referer is the hop rule's, checked above.
+		if name == "Accept-Encoding" || name == "Referer" || pinned[name] {
+			continue
+		}
+		t.Fatalf("%s: unexpected header %s = %q beyond the pinned browser set", where, name, h.Get(name))
+	}
+}
 
 // fetchErr asserts err is a *read.Error and returns it.
 func fetchErr(t *testing.T, err error) *read.Error {
@@ -92,10 +149,9 @@ func TestFetchFollowsSameHostRedirect(t *testing.T) {
 	if string(res.Body) != "ok" {
 		t.Fatalf("body %q, want %q", res.Body, "ok")
 	}
-	wantUA := "blip/" + build.Version
-	if uaOf(first) != wantUA || uaOf(second) != wantUA {
-		t.Fatalf("User-Agent must be %q on every request, got %q / %q", wantUA, uaOf(first), uaOf(second))
-	}
+	// The full browser set on the first hop and on the redirect hop.
+	assertReadHeaders(t, "first hop", headersOf(t, first, 0), "")
+	assertReadHeaders(t, "redirect hop", headersOf(t, second, 0), "")
 	// Different port: a different origin, so no Referer on the hop.
 	if ref, _ := second.referer.Load().(string); ref != "" {
 		t.Fatalf("a cross-origin hop must carry no Referer, got %q", ref)
@@ -122,6 +178,10 @@ func TestFetchSendsRefererOnSameOriginHop(t *testing.T) {
 	if atomic.LoadInt64(&p.hits) != 2 {
 		t.Fatalf("hits %d, want 2", p.hits)
 	}
+	// The same full browser set on the first hop and the same-origin hop;
+	// the hop alone carries the Referer.
+	assertReadHeaders(t, "first hop", headersOf(t, p, 0), "")
+	assertReadHeaders(t, "same-origin hop", headersOf(t, p, 1), srv.URL+"/from")
 	if ref, _ := p.referer.Load().(string); ref != srv.URL+"/from" {
 		t.Fatalf("same-origin hop must carry Referer %q, got %q", srv.URL+"/from", ref)
 	}
@@ -957,4 +1017,50 @@ func TestFetchHTTPErrorWithTruncatedBody(t *testing.T) {
 	if rerr.Status != http.StatusNotFound {
 		t.Fatalf("status %d, want 404", rerr.Status)
 	}
+}
+
+// Cases pinned by review 0209 (browser-shaped read requests, DESIGN §7).
+
+func TestFetchNegotiatesHTTP2(t *testing.T) {
+	// The pinned browser shape is HTTP/2 too (DESIGN §7): a custom dialer
+	// otherwise leaves the transport on HTTP/1.1, so the read wire must
+	// negotiate h2 over TLS and carry the pinned set there exactly as
+	// over h1.
+	type wire struct {
+		proto      string
+		protoMajor int
+	}
+	p := &probe{body: []byte("ok")}
+	var seen atomic.Value
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen.Store(wire{proto: r.Proto, protoMajor: r.ProtoMajor})
+		p.ServeHTTP(w, r)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+
+	f, err := read.NewFetcherWithTLSRoot(pool, true, srv.URL+"/x")
+	if err != nil {
+		t.Fatalf("NewFetcherWithTLSRoot: %v", err)
+	}
+	res, ferr := f.Fetch(context.Background(), srv.URL+"/x")
+	if ferr != nil {
+		t.Fatalf("a read over an h2 server must succeed: %v", ferr)
+	}
+	if res.Status != http.StatusOK {
+		t.Fatalf("status %d, want 200", res.Status)
+	}
+	if string(res.Body) != "ok" {
+		t.Fatalf("body %q, want %q", res.Body, "ok")
+	}
+	observed, _ := seen.Load().(wire)
+	if observed.protoMajor != 2 {
+		t.Fatalf("the server saw %q (ProtoMajor %d), want HTTP/2: the read transport must negotiate h2 over TLS", observed.proto, observed.protoMajor)
+	}
+	// The same pinned browser set over h2.
+	assertReadHeaders(t, "h2 request", headersOf(t, p, 0), "")
 }

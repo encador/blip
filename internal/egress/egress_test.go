@@ -15,15 +15,18 @@ import (
 	"github.com/encador/blip/internal/egress"
 )
 
-// recorder counts requests and captures the last User-Agent.
+// recorder counts requests and captures the last User-Agent and header
+// set.
 type recorder struct {
-	hits int64
-	ua   atomic.Value
+	hits    int64
+	ua      atomic.Value
+	headers atomic.Value
 }
 
 func (rec *recorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	atomic.AddInt64(&rec.hits, 1)
 	rec.ua.Store(r.UserAgent())
+	rec.headers.Store(r.Header.Clone())
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -118,6 +121,11 @@ func TestProxyEnvironmentIgnored(t *testing.T) {
 }
 
 func TestUserAgentIsBlipVersion(t *testing.T) {
+	// NewRequest is the instance-facing builder: search, doctor and the
+	// instance readiness poll all call it, so it carries blip's own UA
+	// and no accept headers (DESIGN §7). Read requests are built for the
+	// browser-shaping contract and their header set is pinned on the wire
+	// in internal/read.
 	rec := &recorder{}
 	srv := httptest.NewServer(rec)
 	defer srv.Close()
@@ -138,6 +146,22 @@ func TestUserAgentIsBlipVersion(t *testing.T) {
 	resp.Body.Close()
 	if got, _ := rec.ua.Load().(string); got != "blip/"+build.Version {
 		t.Fatalf("User-Agent %q, want %q", got, "blip/"+build.Version)
+	}
+	// Nothing else blip-shaped: an instance-facing request must not
+	// arrive browser-shaped.
+	h, _ := rec.headers.Load().(http.Header)
+	for _, name := range []string{
+		"Accept",
+		"Accept-Language",
+		"Sec-Fetch-Dest",
+		"Sec-Fetch-Mode",
+		"Sec-Fetch-Site",
+		"Sec-Fetch-User",
+		"Upgrade-Insecure-Requests",
+	} {
+		if got := h.Get(name); got != "" {
+			t.Fatalf("an instance-facing request must not carry %s, got %q", name, got)
+		}
 	}
 }
 

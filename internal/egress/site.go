@@ -99,6 +99,9 @@ func newSiteClient(dial, total time.Duration, rootCAs *x509.CertPool, setRoots, 
 		dialer.Control = guardPrivate
 	}
 	transport := &http.Transport{
+		// HTTP/2 is part of the measured browser shape (DESIGN §7):
+		// a custom dialer otherwise leaves the transport on HTTP/1.1.
+		ForceAttemptHTTP2: true,
 		// No proxy: HTTP(S)_PROXY must not divert or break a request.
 		Proxy: nil,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {

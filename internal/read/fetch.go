@@ -146,7 +146,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 	hops := 0
 	referer := ""
 	for {
-		req, err := egress.NewRequest(ctx, http.MethodGet, u.String())
+		req, err := egress.NewBrowserRequest(ctx, u.String())
 		if err != nil {
 			return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: the request could not be built", targetName(u))}
 		}
