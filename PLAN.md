@@ -13,6 +13,7 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 | M5 | `doctor` | offline diagnosis + `--probe` per DESIGN §8 | done |
 | M6 | `instance up\|down` | runtime backends, settings provisioning, state, lock per DESIGN §9–10 | done |
 | M7 | Single managed runtime | drop docker/podman and `--runtime`; nerdctl-only detection, Fake wire flip per DESIGN §9 (2026-11-27) | done |
+| M8 | measured-defect fixes | absolute `--max-chars` cascade; content-type branch with `unsupported_type`; heading-wrapper unwrap; GFM tables and row chunking; browser-shaped read headers; six-key search envelope with hostless-URL drops; engine pruning to the measured green set per DESIGN §6–§8, §11, §13 (2026-11-27) | open |
 
 ## M1 — Skeleton & configuration
 
@@ -155,3 +156,48 @@ Acceptance: `go build ./...` + `go vet ./...` + `gofmt -l .` +
 `DOCKER_HOST` / `podman.sock` / `--runtime` under `internal/`;
 live smoke on nerdctl with podman's socket deliberately active:
 up → search → doctor → down → idempotent up.
+
+## M8 — measured-defect fixes
+
+The external measurement run (`~/plans/blip/defects.md`, 2026-11-27, every
+row re-verified) diffed blip against `web`'s HTTP path. blip is the
+replacement standing alone: no fix may assume `web` exists, and the
+acceptance runs blip only, against the frozen numbers in the defects file.
+Deliberate, kept (no change): strict cross-domain redirects (the refusal
+names the target); no text view for HTML pages.
+
+Tasks (DESIGN §6–§8, §11, §13, DECISIONS 2026-11-27):
+
+1. the absolute cap (D1, D2) — whole items drop first, then the
+   within-item cascade (paragraphs, lines, runes), mixed markers;
+2. the content-type branch (D4, D5) — passthrough for non-HTML `text/*`
+   and `application/json`, `text/markdown` feeds the section model,
+   `unsupported_type` (exit 5) for everything else, PDFs refused;
+3. the heading-wrapper unwrap (D3) — generic div/section unwrap before
+   readability, no class names, no site list;
+4. tables and row chunking (D6) — stock table plugin, minimal cell
+   padding, `--for` rows as split units;
+5. browser-shaped reads (D8, user decision) — headers only: the pinned
+   Chrome UA and header set on every read hop, blip UA stays on
+   instance-facing requests;
+6. search envelope hygiene (D10, D11) — six-key results, hostless URLs
+   dropped before limit slicing;
+7. engine pruning and the doctor budget (D12, D13) — measurement-first:
+   probe candidates live, prune to the green set, settings bytes
+   re-pinned, §8 budget restated at the fold-in.
+
+Cases: per task in `work/0173-m8-defects.architect/job.md` — every fixture
+measured through the real pipeline before pinning.
+
+Acceptance: the project gate at every task close and at the milestone
+close; my closing run, blip alone, over the defects file's §6 corpus with
+its frozen numbers as the bar: RFC/plain and raw-markdown URLs → newlines
+preserved, no escapes, the markdown outline populated; the headingless
+awesome list at `--max-chars 5000` → chars ≤ cap + marker,
+`truncated:true`; the comparison table at `--max-chars 5000` → chars ≤
+cap + marker (not 60 211); HN → multi-line body, `--for` passages, not
+the page; the GitHub blob URL → `--outline` non-empty; the arXiv PDF →
+exit 5 `unsupported_type`; `golang.org/doc/effective_go` → exit 5
+`redirect_blocked` naming go.dev; npmjs and medium → 200 with content;
+discord → 403 accepted; a search envelope → six-key results, no hostless
+urls; `doctor --probe` live ≤ 25 s.

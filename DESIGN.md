@@ -14,9 +14,11 @@ does not rest on untested assumptions.
 
 **Non-goals, fixed for v1:** no provider registry or fallback chain (exactly
 one search destination; unreachable is a terminal error, never a reroute), no
-detached supervisor or daemon, no cache of any kind, no plain-text body mode
-for `read`, no robots.txt consultation, no external (`!!`) bangs, no
-interactive prompts. Section 11 lists what is deferred rather than rejected.
+detached supervisor or daemon, no cache of any kind, no plain-text view
+flag for `read` (non-HTML media types pass through verbatim by content
+type, §7; HTML pages are markdown only), no robots.txt consultation, no
+external (`!!`) bangs, no interactive prompts. Section 11 lists what is
+deferred rather than rejected.
 
 ---
 
@@ -125,7 +127,7 @@ job (§8).
 | 2 | bad arguments: bad flag or value, query ≥ 500 chars, blocked target, combined `read` view flags, `!!` external bang |
 | 3 | no results / no extractable content (distinct from failure) |
 | 4 | target unavailable: instance unreachable, no URL configured, container failed to start, fetch failed |
-| 5 | upstream or policy error: 403 html-only instance, paywall/too large, blocked cross-site redirect, settings write, state inconsistency |
+| 5 | upstream or policy error: 403 html-only instance, paywall/too large, blocked cross-site redirect, unsupported media type, settings write, state inconsistency |
 | 7 | multi-URL `read` in which no URL produced content (per-URL codes are in the JSON) |
 
 Per command: `search` 0/2/3/4/5 · `read` 0/2/3/4/5/7 · `doctor` 0/4/5 ·
@@ -177,7 +179,7 @@ Envelope:
   "query": "nerdctl",
   "results": [
     {"title": "...", "url": "...", "content": "...", "truncated": false,
-     "engines": ["google cse"], "published": null, "score": 3.2}
+     "engines": ["google cse"], "published": null}
   ],
   "unresponsive_engines": [["brave", "Suspended: too many requests"]],
   "unknown_bangs": []
@@ -185,7 +187,14 @@ Envelope:
 ```
 
 - SearXNG returns ~24 keys per result, many UI-only; emit exactly the set
-  above.
+  above — six keys, no `score`: SearXNG's `score` is a 1/n positional
+  artefact, not a confidence, and the array position is the rank
+  (2026-11-27, DECISIONS).
+- A result whose `url` is not a parseable http(s) URL with a non-empty
+  host is dropped before limit slicing, so a drop never consumes the
+  limit (2026-11-27, DECISIONS; the brave-shell `http:///go/v1/…` class).
+  When every result is dropped, the envelope is `results: []` and the
+  exit is 3 — the zero-results signal, not a failure.
 - Sanitise `title`/`content`: strip HTML entities and tags, strip
   ANSI/control characters, cap each snippet at **500 chars** with
   `truncated: true` (no flag — the full text is what `read` is for).
@@ -201,7 +210,7 @@ blip read <url…>                # 1..N URLs, or - (one URL per line)
 
 | flag | meaning |
 |---|---|
-| `--max-chars` | output cap, default **20000**; truncation is structural — whole sections dropped, marker appended, never a mid-sentence cut |
+| `--max-chars` | output cap, default **20000**; the cap is absolute on every view — whole items drop first, a single remaining item that alone exceeds the cap is cut at its finest internal boundary (paragraphs, then lines, then runes), the marker counting what was omitted |
 | `--outline` | only the heading outline: `[{id, level, title, chars}]` |
 | `--section <id\|heading>` | one section by id or heading text; repeatable |
 | `--for <query>` | rank sections against the query (BM25 over heading+paragraph chunks); top 3 passages |
@@ -232,7 +241,7 @@ JSON form — an array always, one object per URL, whatever the count:
 - **Extraction produces a document model, not a blob**: an ordered list of
   sections (id, level, heading title, char count) plus front matter, links and
   metadata. The view flags are views onto that model; `--max-chars` bounds
-  whatever is returned, by dropping whole sections.
+  whatever is returned (the cap block below).
 - **Section ids** are slugs of the heading with a numeric suffix on
   duplicates (`service`, `service-2`), stable within a run so a follow-up
   `--section` call addresses the same content.
@@ -242,15 +251,52 @@ JSON form — an array always, one object per URL, whatever the count:
 - **Bounded default**: a page larger than `--max-chars` returns its leading
   sections *plus* the outline, so the next call can be targeted instead of
   re-fetching blindly.
-- **Structural truncation marker**: `… 7 sections omitted (14,300 chars)` —
-  a marker, never a split word.
+- **Truncation markers** (2026-11-27, DECISIONS): `… 7 sections omitted
+  (14,300 chars)` — sections, paragraphs, links and passages counted whole;
+  the mixed form `… 2 sections, 3 paragraphs omitted (C chars)` when whole
+  sections were dropped and a kept section was cut inside; and `… C chars
+  omitted` for a tail cut inside a single item. The marker is never charged
+  against the cap (a bounded overshoot), and `chars` never exceeds the cap
+  plus the marker's own length.
 - **Links** are filtered to the main content region.
 
-**View payloads and cap composition** (pinned 2026-11-25, DECISIONS): the
-cap rounds down to whole items on every view — sections, passages, outline
-entries, links — and `truncated: true` plus the M3-style marker in
-`content` always says when the cap fired; one 20000 default serves every
-view. Per view:
+**Content types** (2026-11-27, DECISIONS): the branch keys on the response's
+declared media type — the Content-Type up to `;`, trimmed, lowercased.
+`text/html`, `application/xhtml+xml` and absent or unrecognized types keep
+today's pipeline (parse, readability, markdown). Every other `text/*` and
+`application/json` pass through verbatim: charset-decoded, no start-tag
+guard, no HTML parse, no readability, no escaping, the absolute cap's
+cascade on `--max-chars`, `title` and `lang` empty; `text/markdown` (and
+`text/x-markdown`) additionally feeds its own ATX headings into the section
+model, so `--outline`, `--section` and `--for` work on raw markdown, fences
+atomic as ever. Every other media type is refused `unsupported_type`
+(exit 5, the message naming the media type). The body thresholds do not
+fire in the passthrough branch — no script can exist there; an empty
+passthrough body stays `empty`. The 5 MiB body cap applies upstream of
+the branch.
+
+**Extraction notes** (2026-11-27, DECISIONS): heading-wrapper elements are
+unwrapped before readability — a `div` or `section` whose element children
+are exactly one `h1`–`h6` plus zero or more `a` elements, and whose direct
+text children are all whitespace, is replaced by its children; the
+transform is generic, no class names, no site list (the GitHub
+`div.markdown-heading` shape, measured 27 source headings → 0 surviving,
+restored to 15 by the unwrap). Tables render as GFM markdown tables with
+minimal cell padding, from the stock `plugin/table` of the html-to-markdown
+module (§12's listed packages unchanged).
+
+**View payloads and cap composition** (the absolute cap, 2026-11-27,
+DECISIONS, revising the 2026-11-25 whole-item pin): the cap is absolute on
+every view. Whole items drop from the tail first — sections, passages,
+links; outline entries are never cut, the cap only selects whole entries —
+and when a single remaining item alone exceeds the cap it is cut at its
+finest internal boundary: paragraphs (blank lines, fences atomic), then
+lines, then runes, the marker counting what was omitted; a section is never
+reduced below its heading line, and the headingless default view is
+preamble-only and rides the same cascade. `truncated: true` iff anything
+was dropped or cut, and the marker in `content` always says when the cap
+fired; the marker is never charged against the cap (the 2026-11-25 pin, a
+bounded overshoot). One 20000 default serves every view. Per view:
 
 - `--outline`: `outline` populated, `content` empty (or the marker),
   `sections` and `links` empty; the cap bounds the cumulative section
@@ -261,7 +307,8 @@ view. Per view:
   title match is the exact plain-text heading title, first match on
   duplicates. All-or-nothing per URL: one unmatched value fails the URL
   with `no_section` naming every missing value. The cap drops whole
-  matched sections from the end.
+  matched sections from the end; a single matched section alone over the
+  cap is cut within it by the cascade, never kept whole.
 - `--for`: **positive only** — up to 3 passages that each carry at
   least one query term, in rank order, ties broken by document order;
   zero-score chunks are never filler (DECISIONS 2026-11-25: the model
@@ -273,7 +320,8 @@ view. Per view:
   allowed) — and `content` is the passages in rank order, each under its
   parent heading line. Every score zero — no chunk carries any query term
   — is `no_match`, never a document-order fallback. The cap drops whole
-  passages from the rank tail.
+  passages from the rank tail; a single passage alone over the cap is cut
+  within it by the cascade.
 - `--links`: `links` in document order as `{text, url}`, no dedup;
   fragment-only hrefs, non-http(s) schemes and empty-text anchors are
   skipped; hrefs resolved absolute against the userinfo-stripped
@@ -284,7 +332,8 @@ view. Per view:
   non-http(s) scheme is skipped, and any other control byte before
   the scheme terminator marks a smuggled or corrupt target, skipped
   (DECISIONS 2026-11-25); the cap bounds the cumulative text+url chars,
-  whole trailing links dropped.
+  whole trailing links dropped, and a single link alone over the cap is
+  cut within it by the cascade — the uniform rule's honest corner.
 
 **Redirects stay within the named site.** A hop is followed when its hostname
 shares the registrable domain (eTLD+1) of a URL the caller named in that
@@ -296,8 +345,18 @@ in `final_url`. The private-address guard runs on every hop. With
 `--allow-private` loopback/private/link-local targets are permitted.
 
 **No robots.txt.** `read`'s only requests are the target URL and its
-redirect hops. Every request sends `User-Agent: blip/<version>` — Wikimedia
-answers Go's default UA with 403.
+redirect hops. Read requests (the first hop and every redirect hop) are
+browser-shaped at the header layer for maximum acceptance (user decision
+2026-11-27, reversing §7's earlier honest-UA line): the pinned Chrome UA
+`Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko)
+Chrome/158.0.0.0 Safari/537.36` with `Accept:
+text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8`,
+`Accept-Language: en-US,en;q=0.9`, `Sec-Fetch-Dest: document`,
+`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Site: none`, `Sec-Fetch-User: ?1`
+and `Upgrade-Insecure-Requests: 1`, on a transport with HTTP/2; `Referer`
+same-origin stays as ever. Instance-facing requests — search, doctor, the
+instance readiness poll — keep `User-Agent: blip/<version>` and nothing
+else: blip identifies itself to blip's own destination (§11).
 
 **Multiple URLs.** Every URL is processed even if some fail. A failed entry
 is `{url, error: {code, message}}`. Exit `0` if at least one URL produced
@@ -319,6 +378,7 @@ instead of guessing):
 | `no_section` | a `--section` value matched no section of the page (DECISIONS 2026-11-25); per-URL, all-or-nothing per URL | 3 |
 | `no_match` | a `--for` query matched no passage — every BM25 chunk scored zero (DECISIONS 2026-11-25) | 3 |
 | `blocked_target` | private/refused address without `--allow-private` | 2 |
+| `unsupported_type` | a media type `read` does not extract, led by `application/pdf` and covering images, video and octet-stream; the message names the media type. PDF text extraction is deferred (§13) | 5 |
 
 ## 8. `blip doctor`
 
@@ -344,8 +404,9 @@ exit `4` with the `no_url` hint on stderr, no payload.
 `ok` is `reachable ∧ problems empty ∧ (with --probe) every probed engine
 ok`. Exit: `0` healthy; `4` unreachable — it wins over problems, and the
 payload carries both; `5` problems found or a probed engine failed; `2`
-argument errors, which win over resolution as ever. `--probe` over ~9
-engines costs 10–25 s.
+argument errors, which win over resolution as ever. `--probe` over the
+pruned enabled set costs 10–25 s (the set and the budget restated with the
+measured list at the M8 fold-in; 2026-11-27, DECISIONS).
 
 **Problems carry call-level findings, from a closed registry** (pinned
 2026-11-25, DECISIONS): `state.invalid` — offline, the state file exists but
@@ -416,7 +477,10 @@ every query, engines returning 0 results silently) are reported by
 `doctor --probe`, and the fix is to prune engines in `settings.yml`
 (`use_default_settings: {engines: {remove|keep_only}}`) on an instance you
 run yourself. The managed instance ships a fixed embedded engine set and is
-not user-configurable. No health.json, no `--engine-health`, no hysteresis.
+not user-configurable — the embedded settings prune to a measured working
+set, every kept engine probed green live on this machine (2026-11-27,
+DECISIONS; the exact list pinned at the M8 fold-in). No health.json, no
+`--engine-health`, no hysteresis.
 
 ## 9. `blip instance up|down`
 
@@ -600,6 +664,20 @@ never rewritten under a running container.
    and `settings.yml`, both only via `instance up`, neither holding query
    data.
 
+**Fingerprint** (2026-11-27, DECISIONS): read requests are Chrome-shaped
+at the header layer and nothing blip-specific remains on the wire (§7);
+below it the TLS and h2 fingerprints are Go's own — classifiable as a
+non-browser client, never as blip. `Accept-Encoding` stays Go's own
+`gzip`: advertise only what is decoded. Composite fake-browser walls exist
+— discord.com, measured 2026-11-27: the honest blip UA passes (200), the
+Chrome-claimed header set is refused (403, deterministic over three runs),
+and uTLS does not unblock it because the tell is the h2 layer — and they
+sit at the browser boundary §7 already draws: closing h2 means replacing
+`net/http` (§12's explicit rejection) and still leaves cookies,
+subresources and h3. No corpus site gates on the TLS ClientHello (probe:
+8 sites × three request shapes — today's blip, the §7 header set over
+Go's TLS, uTLS's Chrome ClientHello); mimicry is deferred (§13).
+
 Honest ceiling: SearXNG hides *who*, not *what* — engines still receive the
 query from the instance's IP. Query-level privacy needs own-index engines; a
 documented trade, not a default.
@@ -650,5 +728,6 @@ readability) is the least-maintained piece, a pure transform over
 | engine health tracking / scheduled probing | static pruning (§8) gets the win without client state |
 | auto-start / idle-stop of the container | needs a long-lived owner (IPC, spawn races, adoption, timers); `instance up` is explicit instead |
 | persistent browser navigation | needs an owner process; per-invocation read covers most flows |
-| typed engine pruning for the managed instance | until measurements show the embedded set is the bottleneck |
 | Windows instance management | untested there; Linux-only in v1 |
+| PDF text extraction | v1 refuses `application/pdf` `unsupported_type` (§7); the fork to settle when taken: poppler `pdftotext` via os/exec (§9's nerdctl is the precedent) vs a pure-Go extractor, weaker on real papers |
+| TLS ClientHello mimicry | uTLS Chrome preset for reads; deferred until a measured corpus site gates on it — none does (2026-11-27, 8-site probe); the h2 layer it does not close needs a `net/http` replacement, which §12 rejects |
