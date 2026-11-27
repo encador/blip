@@ -4184,3 +4184,780 @@ func TestExtractContentTypeMarkdownSectionHeadingOverCap(t *testing.T) {
 		t.Fatalf("content %s carries heading text: an oversize heading drops with its section, never cut", shortContent(doc.Content))
 	}
 }
+
+// --- D3 heading-wrapper unwrap (job 0173 task 3; DESIGN §7 extraction
+// notes, DECISIONS 2026-11-27): before readability, a div or section whose
+// element children are exactly one h1-h6 plus zero or more a elements, and
+// whose direct text children are all whitespace, is replaced by its
+// children. The transform is generic - no class names, no site list. Every
+// fixture below was measured through the real pipeline before pinning; the
+// measured sizes sit on each fixture and on each case. ---
+
+// The prose of the config-page fixtures, shared so the wrapped and the bare
+// pages differ in exactly one thing - the heading wrappers.
+const (
+	configLoaderProse = "The loader reads every setting from the configuration file at start up and applies the defaults it finds there, then logs the effective values so an operator can compare them with what the deployment manifest claims to set."
+	configEnvProse    = "Environment variables take precedence over the file for the handful of keys the service documents as overridable, and the precedence order is stable across restarts so a rollout never changes behaviour by accident."
+	configDaemonProse = "A restart picks up the new values within one health poll, and the daemon drains in flight requests first so no caller observes a half applied configuration while the new process starts."
+	configLinksProse  = `See the <a href="https://example.org/docs/config-reference">configuration reference</a> for the full key list and the <a href="https://example.org/docs/runbook">runbook</a> for the restart procedure.`
+	// nestedKeptOuterNoteProse is the kept outer div's own paragraph in the
+	// nestedKeptOuter fixture. It is distinct from the shared prose so the
+	// content pin shows the kept div's paragraph on its own.
+	nestedKeptOuterNoteProse = "The note paragraph sits outside the heading shape, so the outer div is not a wrapper and keeps its paragraph in the body."
+)
+
+// githubHeadingWrapper renders GitHub's div.markdown-heading shape: a div
+// whose element children are exactly one h2 and one fragment anchor, the
+// anchor carrying only an svg permalink icon and no text, with whitespace
+// text children between the elements as the pretty-printed page carries
+// them.
+func githubHeadingWrapper(heading, slug string) string {
+	return `<div class="markdown-heading">` + "\n" +
+		`<h2 class="heading-element">` + heading + `</h2>` + "\n" +
+		`<a id="user-content-` + slug + `" class="anchor" aria-label="Permalink: ` + heading + `" href="#` + slug + `">` +
+		`<svg class="octicon octicon-link" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="m7.775 3.275 1.25-1.25a3.5 3.5 0 1 1 4.95 4.95"></path></svg>` +
+		`</a>` + "\n" +
+		`</div>`
+}
+
+// bareHeadingAnchor is the same heading and permalink anchor with the
+// wrapper already gone: the post-unwrap shape the transform must produce,
+// written out by hand. Measured through today's pipeline it keeps its
+// heading, and its textless svg anchor renders as an empty link in content
+// but never reaches the links list: no text, so no link.
+func bareHeadingAnchor(heading, slug string) string {
+	return `<h2>` + heading + `</h2>` + "\n" +
+		`<a class="anchor" aria-label="Permalink: ` + heading + `" href="#` + slug + `">` +
+		`<svg class="octicon octicon-link" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="m7.775 3.275 1.25-1.25"></path></svg>` +
+		`</a>`
+}
+
+// pageShell wraps a body in the minimal page the fixtures share; title is
+// deliberately dissimilar to every heading text (go-readability strips
+// headings similar to the page title).
+func pageShell(title, body string) string {
+	return `<!doctype html>` + "\n" +
+		`<html lang="en">` + "\n" +
+		`<head><meta charset="utf-8"><title>` + title + `</title></head>` + "\n" +
+		`<body>` + "\n" +
+		`<article>` + "\n" + body + "\n" +
+		`</article>` + "\n" +
+		`</body>` + "\n" +
+		`</html>`
+}
+
+// headingWrapperPage is case 1's measured GitHub shape: three sections, each
+// a div.markdown-heading wrapper round its h2 and fragment anchor, each
+// followed by prose, with two real content links at the end. Measured
+// through today's pipeline: outline empty, headings absent from the content
+// (806 runes), only the two real links collected.
+func headingWrapperPage() string {
+	body := githubHeadingWrapper("Loading the configuration", "loading-the-configuration") + "\n" +
+		`<p>` + configLoaderProse + `</p>` + "\n" +
+		githubHeadingWrapper("Setting the environment", "setting-the-environment") + "\n" +
+		`<p>` + configEnvProse + `</p>` + "\n" +
+		githubHeadingWrapper("Restarting the daemon", "restarting-the-daemon") + "\n" +
+		`<p>` + configDaemonProse + `</p>` + "\n" +
+		`<p>` + configLinksProse + `</p>`
+	return pageShell("Config notes for the service", body)
+}
+
+// bareHeadingsPage is case 2's regression fixture: the same page with the
+// headings already bare children of the article, no wrappers anywhere.
+// Measured through today's pipeline: outline 3 entries (253, 242 and 390
+// runes) and 890 runes of content - the frozen expectation below.
+func bareHeadingsPage() string {
+	body := `<h2>Loading the configuration</h2>` + "\n" +
+		`<p>` + configLoaderProse + `</p>` + "\n" +
+		`<h2>Setting the environment</h2>` + "\n" +
+		`<p>` + configEnvProse + `</p>` + "\n" +
+		`<h2>Restarting the daemon</h2>` + "\n" +
+		`<p>` + configDaemonProse + `</p>` + "\n" +
+		`<p>` + configLinksProse + `</p>`
+	return pageShell("Config notes for the service", body)
+}
+
+// proseChildPage is case 3's fixture: a div wrapping a heading and prose
+// paragraphs - element children beyond the one heading, so the transform's
+// shape does not match and the div is untouched. Measured through today's
+// pipeline: outline 2 entries and content carrying both paragraphs and
+// both heading lines.
+func proseChildPage() string {
+	body := `<div class="markdown-heading">` + "\n" +
+		`<h2>Loading the configuration</h2>` + "\n" +
+		`<p>` + configLoaderProse + `</p>` + "\n" +
+		`<p>` + configEnvProse + `</p>` + "\n" +
+		`</div>` + "\n" +
+		`<div class="markdown-heading">` + "\n" +
+		`<h2>Restarting the daemon</h2>` + "\n" +
+		`<p>` + configDaemonProse + `</p>` + "\n" +
+		`<p>` + configLinksProse + `</p>` + "\n" +
+		`</div>`
+	return pageShell("Config notes for the service", body)
+}
+
+// githubShapeLinksPage is case 4's fixture: the GitHub shape (one wrapped
+// section) plus one section already carrying the post-unwrap shape (a bare
+// h2, then the textless svg permalink anchor), a fragment anchor with text
+// in the prose, and the two real content links. Measured through today's
+// pipeline: the links list is exactly the two real links - the textless svg
+// anchor is dropped for having no text, the text fragment anchor by the
+// fragment-only skip, and the wrapped section's anchor dies with its div.
+// The unwrap must not add any of them back.
+func githubShapeLinksPage() string {
+	body := bareHeadingAnchor("Loading the configuration", "loading-the-configuration") + "\n" +
+		`<p>` + configLoaderProse + `</p>` + "\n" +
+		githubHeadingWrapper("Setting the environment", "setting-the-environment") + "\n" +
+		`<p>` + configEnvProse + `</p>` + "\n" +
+		`<p>` + configLinksProse + `</p>` + "\n" +
+		`<p>Jump to the <a href="#fragment-with-text">earlier step</a> for the short version, and this paragraph keeps the body over the threshold on its own.</p>`
+	return pageShell("Config notes for the service", body)
+}
+
+// bareHeadingsContent is case 2's frozen expectation: the exact output
+// measured through today's pipeline for bareHeadingsPage() - 890 runes, no
+// marker, no truncation. Nothing wraps a heading on that page, so the
+// unwrap is a no-op and the output must not move a byte.
+const bareHeadingsContent = `## Loading the configuration
+
+The loader reads every setting from the configuration file at start up and applies the defaults it finds there, then logs the effective values so an operator can compare them with what the deployment manifest claims to set.
+
+## Setting the environment
+
+Environment variables take precedence over the file for the handful of keys the service documents as overridable, and the precedence order is stable across restarts so a rollout never changes behaviour by accident.
+
+## Restarting the daemon
+
+A restart picks up the new values within one health poll, and the daemon drains in flight requests first so no caller observes a half applied configuration while the new process starts.
+
+See the [configuration reference](https://example.org/docs/config-reference) for the full key list and the [runbook](https://example.org/docs/runbook) for the restart procedure.
+`
+
+// proseChildContent is case 3's frozen expectation: the exact output
+// measured through today's pipeline for proseChildPage() - 862 runes. The
+// divs carry prose children, so the unwrap's shape does not match them:
+// both heading lines and both paragraphs of the first div stay, unchanged.
+const proseChildContent = `## Loading the configuration
+
+The loader reads every setting from the configuration file at start up and applies the defaults it finds there, then logs the effective values so an operator can compare them with what the deployment manifest claims to set.
+
+Environment variables take precedence over the file for the handful of keys the service documents as overridable, and the precedence order is stable across restarts so a rollout never changes behaviour by accident.
+
+## Restarting the daemon
+
+A restart picks up the new values within one health poll, and the daemon drains in flight requests first so no caller observes a half applied configuration while the new process starts.
+
+See the [configuration reference](https://example.org/docs/config-reference) for the full key list and the [runbook](https://example.org/docs/runbook) for the restart procedure.
+`
+
+// setupPermalinkAnchor is the fragment-anchor half of the GitHub shape the
+// nested and comment fixtures share: an a carrying only the svg permalink
+// icon and no text, its raw href left as written.
+func setupPermalinkAnchor() string {
+	return `<a id="user-content-setup" class="anchor" aria-label="Permalink: Setup" href="#setup">` +
+		`<svg class="octicon octicon-link" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="m7.775 3.275 1.25-1.25"></path></svg>` +
+		`</a>`
+}
+
+// setupProse is the prose body the unwrap corner fixtures share. Measured
+// through today's pipeline it renders 627 runes of plain paragraphs, so each
+// fixture clears the 500-rune body threshold on its own.
+func setupProse() string {
+	return `<p>` + configLoaderProse + `</p>` + "\n" +
+		`<p>` + configEnvProse + `</p>` + "\n" +
+		`<p>` + configDaemonProse + `</p>`
+}
+
+// linkDenseList is ten short anchors in a ul: the extra element child that
+// keeps a heading div out of the unwrap's shape.
+func linkDenseList() string {
+	return `<ul>` +
+		`<li><a href="https://example.org/a">alpha</a></li>` +
+		`<li><a href="https://example.org/b">bravo</a></li>` +
+		`<li><a href="https://example.org/c">charlie</a></li>` +
+		`<li><a href="https://example.org/d">delta</a></li>` +
+		`<li><a href="https://example.org/e">echo</a></li>` +
+		`<li><a href="https://example.org/f">foxtrot</a></li>` +
+		`<li><a href="https://example.org/g">golf</a></li>` +
+		`<li><a href="https://example.org/h">hotel</a></li>` +
+		`<li><a href="https://example.org/i">india</a></li>` +
+		`<li><a href="https://example.org/j">juliet</a></li>` +
+		`</ul>`
+}
+
+// nestedWrapperPage is the nested-wrapper corner: an outer div whose only
+// element child is the GitHub-shape inner wrapper, followed by the shared
+// prose. Measured through today's pipeline: outline empty and the heading
+// absent from the 627-rune content - the outer div is judged before the inner
+// splice and never re-judged, so readability drops it with its heading. The
+// same page with both wrappers gone measures outline setup level 2 and 649
+// runes, the fixpoint reading's output.
+func nestedWrapperPage() string {
+	body := `<div>` + "\n" +
+		githubHeadingWrapper("Setup", "setup") + "\n" +
+		`</div>` + "\n" +
+		setupProse()
+	return pageShell("Config notes for the service", body)
+}
+
+// nestedSectionChainPage is the mixed-wrapper corner: a section round a div
+// round the GitHub-shape heading and its fragment anchor, followed by the
+// shared prose. Both wrappers match the shape once the inner splice has
+// hoisted the heading and the anchor into the section.
+func nestedSectionChainPage() string {
+	body := `<section>` + "\n" +
+		`<div>` + "\n" +
+		`<h2>Setup</h2>` + "\n" +
+		setupPermalinkAnchor() + "\n" +
+		`</div>` + "\n" +
+		`</section>` + "\n" +
+		setupProse()
+	return pageShell("Config notes for the service", body)
+}
+
+// deepChainPage is the three-deep corner: three nested divs round the same
+// heading and anchor, followed by the shared prose.
+func deepChainPage() string {
+	body := `<div>` + "\n" +
+		`<div>` + "\n" +
+		`<div>` + "\n" +
+		`<h2>Setup</h2>` + "\n" +
+		setupPermalinkAnchor() + "\n" +
+		`</div>` + "\n" +
+		`</div>` + "\n" +
+		`</div>` + "\n" +
+		setupProse()
+	return pageShell("Config notes for the service", body)
+}
+
+// nestedKeptOuterPage is the kept-outer corner: an inner wrapper round the
+// heading and its anchor, and an outer div that also carries a note
+// paragraph. The outer div keeps an element child outside the shape, so only
+// the inner div is spliced.
+func nestedKeptOuterPage() string {
+	body := `<div>` + "\n" +
+		`<div>` + "\n" +
+		`<h2>Setup</h2>` + "\n" +
+		setupPermalinkAnchor() + "\n" +
+		`</div>` + "\n" +
+		`<p>` + nestedKeptOuterNoteProse + `</p>` + "\n" +
+		`</div>` + "\n" +
+		setupProse()
+	return pageShell("Config notes for the service", body)
+}
+
+// scriptInAnchorPage is the script-in-anchor corner: a wrapper whose fragment
+// anchor carries a script, with no prose anywhere on the page.
+func scriptInAnchorPage() string {
+	body := `<div>` + "\n" +
+		`<h2>Setup</h2>` + "\n" +
+		`<a href="#s"><script src="/app.js"></script></a>` + "\n" +
+		`</div>`
+	return pageShell("Config notes for the service", body)
+}
+
+// wrapperInMovedAnchorPage is the moved-subtree corner: a wrapper div inside
+// the anchor of an outer wrapper. The inner div is visited while it is still
+// a descendant, so it is spliced before the outer splice moves the anchor.
+// The inner wrapper carries no anchor of its own: two nested a elements are
+// not representable in the parsed tree (the parser closes the outer one), and
+// an inner a would leave the div without a direct heading child, so the
+// corner would not be measured at all.
+func wrapperInMovedAnchorPage() string {
+	body := `<div>` + "\n" +
+		`<h2>Setup</h2>` + "\n" +
+		`<a href="#setup"><div><h3>Deep</h3></div></a>` + "\n" +
+		`</div>` + "\n" +
+		setupProse()
+	return pageShell("Config notes for the service", body)
+}
+
+// commentIgnoredPage is the comment-ignored corner: a div with a comment
+// between the h2 and its anchor. Measured through today's pipeline: unwrapped,
+// outline setup level 2 at 648 runes of chunk, content 649 runes carrying the
+// heading line - a comment is neither an element nor a text child, so it does
+// not disqualify the wrapper.
+func commentIgnoredPage() string {
+	body := `<div>` + "\n" +
+		`<!-- permalink -->` + "\n" +
+		`<h2>Setup</h2>` + "\n" +
+		setupPermalinkAnchor() + "\n" +
+		`</div>` + "\n" +
+		setupProse()
+	return pageShell("Config notes for the service", body)
+}
+
+// textChildGuardPage is the direct-text corner: a div carrying non-whitespace
+// text ("Intro") beside its h2. Measured through today's pipeline: the div is
+// kept, outline setup level 2 at 636 runes of chunk, content 644 runes opening
+// with the bare Intro line and then the heading line.
+func textChildGuardPage() string {
+	body := `<div>Intro<h2>Setup</h2></div>` + "\n" + setupProse()
+	return pageShell("Config notes for the service", body)
+}
+
+// sectionNoAnchorPage is the section corner: a section wrapping one heading
+// and no anchor at all. Measured through today's pipeline: unwrapped, outline
+// setup level 2 at 636 runes of chunk, content 637 runes carrying the heading
+// line.
+func sectionNoAnchorPage() string {
+	body := `<section>` + "\n" +
+		`<h2>Setup</h2>` + "\n" +
+		`</section>` + "\n" +
+		setupProse()
+	return pageShell("Config notes for the service", body)
+}
+
+// linkDenseGuardPage is the link-dense corner: a div wrapping one h2 and a ul
+// of ten short anchors. Measured through today's pipeline: the ul is an
+// element child beyond the heading, so the div is kept and readability then
+// drops it whole - outline empty, content 627 runes of prose only, no heading
+// and none of the ten anchors.
+func linkDenseGuardPage() string {
+	body := `<div>` + "\n" +
+		`<h2>Setup</h2>` + "\n" +
+		linkDenseList() + "\n" +
+		`</div>` + "\n" +
+		setupProse()
+	return pageShell("Config notes for the service", body)
+}
+
+func TestExtractHeadingWrapperUnwrap(t *testing.T) {
+	// Case 1's wrapped headings, in document order, as the outline must
+	// carry them once the wrappers are gone.
+	wrappedHeadings := []struct {
+		id    string
+		title string
+	}{
+		{"loading-the-configuration", "Loading the configuration"},
+		{"setting-the-environment", "Setting the environment"},
+		{"restarting-the-daemon", "Restarting the daemon"},
+	}
+
+	// The page's real content links, in document order: both survive every
+	// view of every fixture below.
+	realLinks := []read.Link{
+		{Text: "configuration reference", URL: "https://example.org/docs/config-reference"},
+		{Text: "runbook", URL: "https://example.org/docs/runbook"},
+	}
+
+	cases := []struct {
+		name  string
+		page  string
+		view  read.View
+		check func(t *testing.T, doc *read.Document)
+	}{
+		{
+			// Case 1: the measured GitHub shape. go-readability's
+			// cleanConditionally drops a div whose only text sits inside a
+			// heading, so today the three wrappers die with their headings:
+			// measured outline empty, no heading line in the 806-rune
+			// content. The unwrap runs before ParseDocument, so the
+			// headings reach readability and the outline carries them.
+			name: "githubWrapper",
+			page: headingWrapperPage(),
+			view: read.View{Kind: read.ViewDefault},
+			check: func(t *testing.T, doc *read.Document) {
+				if len(doc.Outline) != len(wrappedHeadings) {
+					t.Fatalf("outline %+v, want the %d wrapped headings: the wrapper div must be unwrapped before readability, or the headings die with it", doc.Outline, len(wrappedHeadings))
+				}
+				for i, want := range wrappedHeadings {
+					s := doc.Outline[i]
+					if s.ID != want.id || s.Level != 2 || s.Title != want.title {
+						t.Fatalf("outline[%d] is %+v, want id %q, level 2, title %q", i, s, want.id, want.title)
+					}
+					heading := "## " + want.title
+					if !strings.Contains(doc.Content, heading) {
+						t.Fatalf("content %s must carry the heading line %q", shortContent(doc.Content), heading)
+					}
+				}
+				if doc.Truncated {
+					t.Fatal("a page this small is not truncated: the headings must come back, not a cap marker")
+				}
+			},
+		},
+		{
+			// Case 2: the regression page, headings already bare children of
+			// the article. Measured through today's pipeline: outline
+			// loading-the-configuration / setting-the-environment /
+			// restarting-the-daemon at 253, 242 and 390 runes, content 890
+			// runes. The unwrap has nothing to match here, so every number
+			// and the exact content stay as measured.
+			name: "noWrapperRegression",
+			page: bareHeadingsPage(),
+			view: read.View{Kind: read.ViewDefault},
+			check: func(t *testing.T, doc *read.Document) {
+				wantOutline := []read.Section{
+					{ID: "loading-the-configuration", Level: 2, Title: "Loading the configuration", Chars: 253},
+					{ID: "setting-the-environment", Level: 2, Title: "Setting the environment", Chars: 242},
+					{ID: "restarting-the-daemon", Level: 2, Title: "Restarting the daemon", Chars: 390},
+				}
+				if len(doc.Outline) != len(wantOutline) {
+					t.Fatalf("outline %+v, want today's %d entries unchanged", doc.Outline, len(wantOutline))
+				}
+				for i, want := range wantOutline {
+					if doc.Outline[i] != want {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged", i, doc.Outline[i], want)
+					}
+				}
+				if doc.Content != bareHeadingsContent {
+					t.Fatalf("content %s, want today's measured output byte for byte %s: the unwrap is a no-op on a page without wrappers", shortContent(doc.Content), shortContent(bareHeadingsContent))
+				}
+				if doc.Chars != 890 {
+					t.Fatalf("chars %d, want today's measured 890", doc.Chars)
+				}
+				if doc.Truncated {
+					t.Fatal("the page is under the cap and unmarked today; the unwrap must not change that")
+				}
+			},
+		},
+		{
+			// Case 3: the prose-child guard. Each div wraps a heading AND
+			// prose paragraphs, so its element children are neither one
+			// heading plus a anchors nor anything else the transform
+			// matches. Measured through today's pipeline: outline 469 and 390
+			// runes, content 862 runes carrying both heading lines, both
+			// paragraphs of the first div and the shared closing paragraph.
+			name: "proseChildGuard",
+			page: proseChildPage(),
+			view: read.View{Kind: read.ViewDefault},
+			check: func(t *testing.T, doc *read.Document) {
+				wantOutline := []read.Section{
+					{ID: "loading-the-configuration", Level: 2, Title: "Loading the configuration", Chars: 469},
+					{ID: "restarting-the-daemon", Level: 2, Title: "Restarting the daemon", Chars: 390},
+				}
+				if len(doc.Outline) != len(wantOutline) {
+					t.Fatalf("outline %+v, want today's %d entries unchanged", doc.Outline, len(wantOutline))
+				}
+				for i, want := range wantOutline {
+					if doc.Outline[i] != want {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged", i, doc.Outline[i], want)
+					}
+				}
+				if doc.Content != proseChildContent {
+					t.Fatalf("content %s, want today's measured output byte for byte %s: a div carrying prose is untouched", shortContent(doc.Content), shortContent(proseChildContent))
+				}
+				if doc.Chars != 862 {
+					t.Fatalf("chars %d, want today's measured 862", doc.Chars)
+				}
+				for _, kept := range []string{configLoaderProse, configEnvProse} {
+					if !strings.Contains(doc.Content, kept) {
+						t.Fatalf("content %s must keep the prose paragraph %s: the wrapping div is left alone", shortContent(doc.Content), shortContent(kept))
+					}
+				}
+				if !strings.Contains(doc.Content, "## Loading the configuration") || !strings.Contains(doc.Content, "## Restarting the daemon") {
+					t.Fatalf("content %s must keep both heading lines", shortContent(doc.Content))
+				}
+			},
+		},
+		{
+			// Case 4: the links view on the GitHub shape. Measured through
+			// today's pipeline: exactly the two real content links. The
+			// textless svg permalink anchor (the a>svg the unwrap will hoist
+			// into the article) is dropped for having no text, the text
+			// fragment anchor by the fragment-only skip on the raw href, and
+			// the wrapped section's anchor dies with its div.
+			name: "linksFragmentSkip",
+			page: githubShapeLinksPage(),
+			view: read.View{Kind: read.ViewLinks},
+			check: func(t *testing.T, doc *read.Document) {
+				if len(doc.Links) != len(realLinks) {
+					t.Fatalf("links %+v, want exactly the %d real content links", doc.Links, len(realLinks))
+				}
+				for i, want := range realLinks {
+					if doc.Links[i] != want {
+						t.Fatalf("links[%d] is %+v, want the real content link %+v", i, doc.Links[i], want)
+					}
+				}
+				for _, l := range doc.Links {
+					if strings.HasPrefix(l.URL, "#") || strings.Contains(l.URL, "#fragment-with-text") {
+						t.Fatalf("links %+v carry the fragment-only anchor %+v: fragment anchors are skipped, they never become links", doc.Links, l)
+					}
+					if strings.TrimSpace(l.Text) == "" {
+						t.Fatalf("links %+v carry the textless svg permalink anchor %+v: it was dropped for having no text today, and the unwrap must not add it back", doc.Links, l)
+					}
+				}
+			},
+		},
+		{
+			// Nested wrapper: an outer div whose only element child is the
+			// GitHub-shape inner wrapper. Measured through today's pipeline:
+			// outline empty, content 627 runes with no heading line - the
+			// outer div is judged before the inner splice and never re-judged,
+			// so readability drops it with its heading. Under the fixpoint
+			// reading both wrappers are spliced and the same page with the
+			// wrappers gone measures outline setup level 2 and 649 runes.
+			name: "nestedWrapper",
+			page: nestedWrapperPage(),
+			view: read.View{Kind: read.ViewDefault},
+			check: func(t *testing.T, doc *read.Document) {
+				if len(doc.Outline) != 1 {
+					t.Fatalf("outline %+v, want the one setup heading: the outer wrapper must be unwrapped after the inner splice, or the heading dies with it", doc.Outline)
+				}
+				s := doc.Outline[0]
+				if s.ID != "setup" || s.Level != 2 || s.Title != "Setup" {
+					t.Fatalf("outline[0] is %+v, want id %q, level 2, title %q", s, "setup", "Setup")
+				}
+				if !strings.Contains(doc.Content, "## Setup") {
+					t.Fatalf("content %s must carry the heading line %q: the nested wrapper must not cost it", shortContent(doc.Content), "## Setup")
+				}
+			},
+		},
+		{
+			// Case 1 of the five composed corners: a section round a div round
+			// the heading and its anchor. The post-order walk splices the div
+			// first, which leaves the section carrying exactly one h2 and one
+			// a, so the section is spliced too. Measured through today's
+			// pipeline: outline setup level 2 at 648 runes of chunk, content
+			// 649 runes opening with the heading line and the hoisted anchor
+			// ([](#setup)), then the shared prose.
+			name: "nestedSectionChain",
+			page: nestedSectionChainPage(),
+			view: read.View{Kind: read.ViewDefault},
+			check: func(t *testing.T, doc *read.Document) {
+				want := []read.Section{{ID: "setup", Level: 2, Title: "Setup", Chars: 648}}
+				if len(doc.Outline) != len(want) {
+					t.Fatalf("outline %+v, want today's %d entry unchanged", doc.Outline, len(want))
+				}
+				for i, w := range want {
+					if doc.Outline[i] != w {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: the section and the div must both be spliced, not dropped with the heading", i, doc.Outline[i], w)
+					}
+				}
+				if doc.Chars != 649 {
+					t.Fatalf("chars %d, want today's measured 649", doc.Chars)
+				}
+				if !strings.HasPrefix(doc.Content, "## Setup\n\n[](#setup)\n\n") {
+					t.Fatalf("content %s must open with the heading line and the hoisted anchor line: both wrappers are gone", shortContent(doc.Content))
+				}
+				if doc.Truncated {
+					t.Fatal("a page this small is not truncated")
+				}
+			},
+		},
+		{
+			// Case 2 of the five composed corners: three nested divs round the
+			// heading and its anchor. Each splice hands the next level the
+			// shape it judges, so the chain unwraps through. Measured through
+			// today's pipeline: outline setup level 2 at 648 runes of chunk,
+			// content 649 runes opening with the heading line and the hoisted
+			// anchor line.
+			name: "deepChain",
+			page: deepChainPage(),
+			view: read.View{Kind: read.ViewDefault},
+			check: func(t *testing.T, doc *read.Document) {
+				want := []read.Section{{ID: "setup", Level: 2, Title: "Setup", Chars: 648}}
+				if len(doc.Outline) != len(want) {
+					t.Fatalf("outline %+v, want today's %d entry unchanged", doc.Outline, len(want))
+				}
+				for i, w := range want {
+					if doc.Outline[i] != w {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: three levels of wrapper must unwrap through", i, doc.Outline[i], w)
+					}
+				}
+				if doc.Chars != 649 {
+					t.Fatalf("chars %d, want today's measured 649", doc.Chars)
+				}
+				if !strings.HasPrefix(doc.Content, "## Setup\n\n[](#setup)\n\n") {
+					t.Fatalf("content %s must open with the heading line and the hoisted anchor line: all three divs are gone", shortContent(doc.Content))
+				}
+				if doc.Truncated {
+					t.Fatal("a page this small is not truncated")
+				}
+			},
+		},
+		{
+			// Case 3 of the five composed corners: the inner wrapper is spliced,
+			// and the outer div keeps its note paragraph - an element child
+			// outside the shape - so the outer is left alone. Measured through
+			// today's pipeline: outline setup level 2 at 759 runes of chunk,
+			// content 760 runes carrying the heading line, the outer div's note
+			// paragraph and the shared prose.
+			name: "nestedKeptOuter",
+			page: nestedKeptOuterPage(),
+			view: read.View{Kind: read.ViewDefault},
+			check: func(t *testing.T, doc *read.Document) {
+				want := []read.Section{{ID: "setup", Level: 2, Title: "Setup", Chars: 759}}
+				if len(doc.Outline) != len(want) {
+					t.Fatalf("outline %+v, want today's %d entry unchanged", doc.Outline, len(want))
+				}
+				for i, w := range want {
+					if doc.Outline[i] != w {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: the inner wrapper is spliced and the outer kept", i, doc.Outline[i], w)
+					}
+				}
+				if doc.Chars != 760 {
+					t.Fatalf("chars %d, want today's measured 760", doc.Chars)
+				}
+				wantOpen := "## Setup\n\n" + nestedKeptOuterNoteProse + "\n\n"
+				if !strings.HasPrefix(doc.Content, wantOpen) {
+					t.Fatalf("content %s must open with the heading line and then the outer div's kept note paragraph %s", shortContent(doc.Content), shortContent(nestedKeptOuterNoteProse))
+				}
+				for _, kept := range []string{configLoaderProse, configEnvProse, configDaemonProse} {
+					if !strings.Contains(doc.Content, kept) {
+						t.Fatalf("content %s must keep the prose paragraph %s", shortContent(doc.Content), shortContent(kept))
+					}
+				}
+			},
+		},
+		{
+			// Case 5 of the five composed corners: a wrapper div inside the
+			// anchor of an outer wrapper. The inner div was visited while it
+			// was still a descendant, so it is spliced out of the anchor
+			// before the outer splice moves the anchor up. Measured through
+			// today's pipeline: outline setup level 2 (8 runes) then deep
+			// level 3 (646 runes), content 657 runes; a heading inside an
+			// anchor renders as a heading whose text is a link to the enclosing
+			// anchor's raw href - "### [Deep](#setup)".
+			name: "wrapperInMovedAnchor",
+			page: wrapperInMovedAnchorPage(),
+			view: read.View{Kind: read.ViewDefault},
+			check: func(t *testing.T, doc *read.Document) {
+				want := []read.Section{
+					{ID: "setup", Level: 2, Title: "Setup", Chars: 8},
+					{ID: "deep", Level: 3, Title: "Deep", Chars: 646},
+				}
+				if len(doc.Outline) != len(want) {
+					t.Fatalf("outline %+v, want today's %d entries unchanged", doc.Outline, len(want))
+				}
+				for i, w := range want {
+					if doc.Outline[i] != w {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: the wrapper inside the moved anchor is spliced too", i, doc.Outline[i], w)
+					}
+				}
+				if doc.Chars != 657 {
+					t.Fatalf("chars %d, want today's measured 657", doc.Chars)
+				}
+				if !strings.HasPrefix(doc.Content, "## Setup\n\n### [Deep](#setup)\n\n") {
+					t.Fatalf("content %s must open with both heading lines and the moved heading rendered as a link to the outer anchor's href", shortContent(doc.Content))
+				}
+			},
+		},
+		{
+			// Comment between the heading and the anchor: comments are
+			// neither element nor text children, so the wrapper still matches.
+			// Measured through today's pipeline: unwrapped, outline setup
+			// level 2 at 648 runes of chunk, content 649 runes carrying the
+			// heading line.
+			name: "commentIgnored",
+			page: commentIgnoredPage(),
+			view: read.View{Kind: read.ViewDefault},
+			check: func(t *testing.T, doc *read.Document) {
+				want := []read.Section{{ID: "setup", Level: 2, Title: "Setup", Chars: 648}}
+				if len(doc.Outline) != len(want) {
+					t.Fatalf("outline %+v, want today's %d entry unchanged", doc.Outline, len(want))
+				}
+				for i, w := range want {
+					if doc.Outline[i] != w {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: a comment between the heading and its anchor does not disqualify the wrapper", i, doc.Outline[i], w)
+					}
+				}
+				if doc.Chars != 649 {
+					t.Fatalf("chars %d, want today's measured 649", doc.Chars)
+				}
+				if !strings.Contains(doc.Content, "## Setup") {
+					t.Fatalf("content %s must carry the heading line %q: the wrapper is unwrapped despite the comment", shortContent(doc.Content), "## Setup")
+				}
+			},
+		},
+		{
+			// Direct non-whitespace text beside the heading: the wrapper's
+			// text rule keeps the div. Measured through today's pipeline: the
+			// div is kept, outline setup level 2 at 636 runes of chunk, content
+			// 644 runes opening with the bare Intro line and then the heading
+			// line.
+			name: "textChildGuard",
+			page: textChildGuardPage(),
+			view: read.View{Kind: read.ViewDefault},
+			check: func(t *testing.T, doc *read.Document) {
+				want := []read.Section{{ID: "setup", Level: 2, Title: "Setup", Chars: 636}}
+				if len(doc.Outline) != len(want) {
+					t.Fatalf("outline %+v, want today's %d entry unchanged", doc.Outline, len(want))
+				}
+				for i, w := range want {
+					if doc.Outline[i] != w {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: a direct text child keeps the div", i, doc.Outline[i], w)
+					}
+				}
+				if doc.Chars != 644 {
+					t.Fatalf("chars %d, want today's measured 644", doc.Chars)
+				}
+				if !strings.HasPrefix(doc.Content, "Intro\n\n## Setup") {
+					t.Fatalf("content %s must open with the kept div's Intro line and then its heading line", shortContent(doc.Content))
+				}
+			},
+		},
+		{
+			// A section, no anchor at all: the shape accepts zero anchors.
+			// Measured through today's pipeline: unwrapped, outline setup
+			// level 2 at 636 runes of chunk, content 637 runes carrying the
+			// heading line.
+			name: "sectionNoAnchor",
+			page: sectionNoAnchorPage(),
+			view: read.View{Kind: read.ViewDefault},
+			check: func(t *testing.T, doc *read.Document) {
+				want := []read.Section{{ID: "setup", Level: 2, Title: "Setup", Chars: 636}}
+				if len(doc.Outline) != len(want) {
+					t.Fatalf("outline %+v, want today's %d entry unchanged", doc.Outline, len(want))
+				}
+				for i, w := range want {
+					if doc.Outline[i] != w {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: a section with one heading and no anchor is a wrapper", i, doc.Outline[i], w)
+					}
+				}
+				if doc.Chars != 637 {
+					t.Fatalf("chars %d, want today's measured 637", doc.Chars)
+				}
+				if !strings.HasPrefix(doc.Content, "## Setup\n") {
+					t.Fatalf("content %s must carry the heading line %q", shortContent(doc.Content), "## Setup")
+				}
+			},
+		},
+		{
+			// Link-dense element child: the ul keeps the div out of the shape.
+			// Measured through today's pipeline: outline empty and 627 runes of
+			// prose only - readability drops the kept div whole. A guard-free
+			// mutant that ignored the ul and spliced the div measures outline
+			// setup level 2, 971 runes and the ten anchors, so the pin
+			// discriminates.
+			name: "linkDenseGuard",
+			page: linkDenseGuardPage(),
+			view: read.View{Kind: read.ViewDefault},
+			check: func(t *testing.T, doc *read.Document) {
+				if len(doc.Outline) != 0 {
+					t.Fatalf("outline %+v, want today's empty outline: a div carrying a ul is not a wrapper, and readability drops it with its heading", doc.Outline)
+				}
+				wantContent := configLoaderProse + "\n\n" + configEnvProse + "\n\n" + configDaemonProse + "\n"
+				if doc.Content != wantContent {
+					t.Fatalf("content %s, want today's measured prose-only output %s: the div is kept and dies whole", shortContent(doc.Content), shortContent(wantContent))
+				}
+				if doc.Chars != 627 {
+					t.Fatalf("chars %d, want today's measured 627", doc.Chars)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := read.ExtractView("http://example.org/page", pageResult(tc.page, "text/html; charset=utf-8"), tc.view, 0)
+			if err != nil {
+				t.Fatalf("the %s fixture must extract: %v", tc.name, err)
+			}
+			tc.check(t, doc)
+		})
+	}
+}
+
+// TestExtractHeadingWrapperScriptInAnchor pins case 4 of the five composed
+// corners: a wrapper's anchor carrying a script and no prose anywhere on the
+// page. readPageMeta walks the whole tree after the unwrap, so the script the
+// splice hoists with the anchor still counts: the page is needs_js, never
+// empty. Measured through today's pipeline: needs_js.
+func TestExtractHeadingWrapperScriptInAnchor(t *testing.T) {
+	_, err := read.ExtractView("http://example.org/page", pageResult(scriptInAnchorPage(), "text/html; charset=utf-8"), read.View{Kind: read.ViewDefault}, 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNeedsJS {
+		t.Fatalf("code %q, want needs_js: the wrapper's anchor carries the script and the splice must keep it, or the page falls to empty", rerr.Code)
+	}
+}

@@ -87,6 +87,16 @@ func buildExtraction(fr *FetchResult) (*extraction, error) {
 		return nil, extractionFailure(pageInfo{}, "extraction: the page could not be parsed")
 	}
 
+	// Heading-wrapper unwrap (DESIGN §7 extraction notes): a generic DOM
+	// pass before readability. It runs ahead of readPageMeta because the
+	// transform only hoists nodes out of a wrapper - it drops no element
+	// and edits none - so every meta fact reads identically either way:
+	// readPageMeta walks the whole tree, and the splice keeps preorder, so
+	// the same nodes are visited in the same order. The shape rule is not
+	// the reason a title, meta or script survives: an a accepts any
+	// content, so a wrapper's anchor can carry a script like any subtree.
+	unwrapHeadingWrappers(doc)
+
 	meta := readPageMeta(doc)
 
 	// Readability resolves relative hrefs against this base, so the base
@@ -127,6 +137,131 @@ func buildExtraction(fr *FetchResult) (*extraction, error) {
 		outline:  sections,
 		links:    articleLinks(article.Node, pageURL),
 	}, nil
+}
+
+// unwrapHeadingWrappers replaces every heading-wrapper element in the tree
+// with its children (DESIGN §7 extraction notes, DECISIONS 2026-11-27).
+// go-readability's cleanConditionally removes any div whose only text sits
+// inside a heading, so GitHub's div.markdown-heading (an h2 plus a
+// fragment-anchor a) dies with its heading; hoisting the heading to the
+// wrapper's level lets it reach readability. The shape is generic - no
+// class name, no site list, no per-view variant: a div or section whose
+// element children are exactly one h1-h6 plus zero or more a elements and
+// whose direct text children are all whitespace. Any other element child
+// (prose, an svg wrapper outside an a, a list) is no match. Comments and
+// doctype nodes are neither element nor text children, so they are ignored
+// rather than disqualifying - the contract names elements and text only.
+// The walk covers the whole tree and is not one-per-document; sibling
+// iteration uses a snapshot because splicing rewrites the child list.
+//
+// The traversal is post-order: every child subtree is transformed before
+// its parent is judged, and the judgment sees the child list as the
+// splices left it. One pass is enough to reach the fixpoint, with no
+// re-judging step: a node is judged only after all of its descendants, so
+// the shape it is judged on is final, and a splice moves out children
+// that were already transformed themselves. That also reaches a wrapper
+// nested inside a moved subtree - it was visited while it was still a
+// descendant, before the move.
+func unwrapHeadingWrappers(doc *html.Node) {
+	var visit func(*html.Node)
+	visit = func(n *html.Node) {
+		kids := make([]*html.Node, 0, 4)
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			kids = append(kids, c)
+		}
+		for _, c := range kids {
+			visit(c)
+		}
+		// Judge n last, on the children its descendants' splices left: a
+		// wrapper whose only non-matching child was another wrapper now
+		// carries just that wrapper's children, so the shape matches and
+		// the outer wrapper is spliced too rather than dying with its
+		// heading in readability.
+		if isHeadingWrapper(n) {
+			spliceChildren(n)
+		}
+	}
+	visit(doc)
+}
+
+// isHeadingWrapper reports whether n carries the heading-wrapper shape: a
+// div or section whose element children are exactly one h1-h6 plus zero or
+// more a elements, with every direct text child whitespace. Anchors are
+// accepted uncounted - the GitHub shape carries one, a page may carry none.
+func isHeadingWrapper(n *html.Node) bool {
+	if n.Type != html.ElementNode || (n.Data != "div" && n.Data != "section") {
+		return false
+	}
+	headings := 0
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		switch c.Type {
+		case html.ElementNode:
+			switch c.Data {
+			case "h1", "h2", "h3", "h4", "h5", "h6":
+				headings++
+			case "a":
+			default:
+				return false
+			}
+		case html.TextNode:
+			if strings.TrimSpace(c.Data) != "" {
+				return false
+			}
+		}
+	}
+	return headings == 1
+}
+
+// spliceChildren replaces n with its children in n's parent, keeping their
+// order, then detaches n. A node with no parent is left alone.
+func spliceChildren(n *html.Node) {
+	parent := n.Parent
+	if parent == nil {
+		return
+	}
+	first := n.FirstChild
+	n.FirstChild = nil
+	n.LastChild = nil
+	for c := first; c != nil; {
+		next := c.NextSibling
+		c.Parent = nil
+		c.PrevSibling = nil
+		c.NextSibling = nil
+		insertBefore(parent, c, n)
+		c = next
+	}
+	removeNode(n)
+}
+
+// insertBefore links newChild into parent's child list immediately before
+// ref.
+func insertBefore(parent, newChild, ref *html.Node) {
+	newChild.Parent = parent
+	newChild.PrevSibling = ref.PrevSibling
+	newChild.NextSibling = ref
+	if ref.PrevSibling != nil {
+		ref.PrevSibling.NextSibling = newChild
+	} else {
+		parent.FirstChild = newChild
+	}
+	ref.PrevSibling = newChild
+}
+
+// removeNode unlinks n from its parent and clears its sibling pointers.
+func removeNode(n *html.Node) {
+	if n.PrevSibling != nil {
+		n.PrevSibling.NextSibling = n.NextSibling
+	} else if n.Parent != nil {
+		n.Parent.FirstChild = n.NextSibling
+	}
+	if n.NextSibling != nil {
+		n.NextSibling.PrevSibling = n.PrevSibling
+	} else if n.Parent != nil {
+		n.Parent.LastChild = n.PrevSibling
+	}
+	n.Parent = nil
+	n.PrevSibling = nil
+	n.NextSibling = nil
 }
 
 // declaredMediaType returns the media type the response declares: the
