@@ -44,7 +44,7 @@ agent ──exec──> blip (one short-lived process)
 | `internal/cli` | argv, flags, dispatch, rendering, error → exit code; the only writer of stdout |
 | `internal/search` | SearXNG client: `/search`, `/config`, `/healthz`; param mapping, response verification, sanitising |
 | `internal/read` | one-shot page fetch + extraction; document model and views; no store |
-| `internal/runtime` | container backends: Docker Engine API (docker and podman-compat), nerdctl CLI, detection, fake for tests |
+| `internal/runtime` | the nerdctl container backend, detection, fake for tests |
 | `internal/instance` | `up`/`down`: settings provisioning, port, readiness, labels, lock |
 | `internal/config` | precedence: flag → env → state → error |
 | `internal/state` | `instance.json` read/write (atomic, 0600) |
@@ -52,8 +52,8 @@ agent ──exec──> blip (one short-lived process)
 | `internal/build` | version/commit/date from ldflags |
 | `internal/testutil` | test-only fake SearXNG (`/search`, `/config`, `/healthz`) |
 
-Docker and podman are spoken to directly over the Docker Engine API
-(`net/http` + `net.Dial("unix", …)`); no Docker client library (§9).
+The nerdctl CLI is spoken to directly via `os/exec`; there is no
+Docker client library and no Engine API client (§9, 2026-11-27).
 
 ## 3. Command surface
 
@@ -421,9 +421,18 @@ not user-configurable. No health.json, no `--engine-health`, no hysteresis.
 ## 9. `blip instance up|down`
 
 ```
-blip instance up   [--runtime auto|docker|podman|nerdctl] [--image TAG]
+blip instance up   [--image TAG]
 blip instance down
 ```
+
+nerdctl is the **only managed runtime** (2026-11-27, DECISIONS):
+detection is always `nerdctl` in PATH, there is no `--runtime` flag
+on either command — a passed `--runtime` is an unknown flag under
+§3's ordinary rules — and any other setup points `--url` at an
+instance its user runs themselves. (docker and podman backends
+shipped in M6 and were removed unmeasured-green only on nerdctl;
+podman additionally failed live: socket off by default, then the
+settings bind unreadable under SELinux — see DECISIONS.)
 
 `up` is idempotent, synchronous and single-run:
 
@@ -462,10 +471,11 @@ failure reported once after everything has been tried — one backend
 hiccup never strands the state record or a leftover behind it.
 Exit `0`; `4` no runtime / backend failure.
 
-**Error codes, outputs and pins** (added 2026-11-26, DECISIONS): the
+**Error codes, outputs and pins** (added 2026-11-26, DECISIONS;
+`no_runtime` narrowed 2026-11-27): the
 instance commands speak the §3 stderr object with a closed registry —
-`no_runtime` (exit 4: detection found nothing, or a named `--runtime` is
-not detected; the message suggests `--url`), `pull_failed` (4),
+`no_runtime` (exit 4: detection found no nerdctl in PATH; the message
+names nerdctl and suggests `--url`), `pull_failed` (4),
 `start_failed` (4: create or start error, or the readiness ceiling),
 `runtime_error` (4: a backend operation failing mid-flow — list,
 inspect, stop, remove), `adopt_refused` (5), `state_mismatch` (5: every
@@ -480,15 +490,11 @@ URL line**, `down` prints nothing; stderr: pull progress forwarded
 verbatim, one plain-text line per mutation action, errors the
 single-line JSON object as ever.
 
-Pins, same date: the lock is a **blocking** `flock` — no timeout, flock
+Pins, same date (the runtime-flag pins withdrawn 2026-11-27): the
+lock is a **blocking** `flock` — no timeout, flock
 releases on process death, so no stale-lock case exists — held by both
 commands for the whole flow, so a second `up` serialises and then
-re-runs the decision table; a detection candidate counts when its
-socket **dials** (the podman socket-activated service starts on dial),
-and an undialable `DOCKER_HOST` falls through to the next candidate;
-an explicit `--runtime` filters detection and a named-but-missing
-backend is exit 4 `no_runtime` naming it, `auto` is the default and any
-other value is `invalid_flag` 2; `--image` takes any non-empty ref and
+re-runs the decision table; `--image` takes any non-empty ref and
 an empty one is `invalid_flag` 2; the default image is pinned
 `docker.io/searxng/searxng:2026.11.23-a7163d091` (dated tags carry
 commit suffixes, measured on the registry; the pin moves by job, not
@@ -505,17 +511,16 @@ the leftover on stderr after the error object.
 Doctor is unchanged: container-vs-state checks are `up`'s decision
 table (DECISIONS 2026-11-25 stands).
 
-Runtime detection order:
+Runtime detection:
 
-| order | backend | detection / notes |
-|---|---|---|
-| 1 | Docker Engine API | `DOCKER_HOST`, `/var/run/docker.sock`, `~/.docker/run/docker.sock` |
-| 2 | podman compat socket | `$XDG_RUNTIME_DIR/podman/podman.sock`; `podman system service` on demand |
-| 3 | nerdctl CLI | `nerdctl` in PATH — see caveats below |
-| 4 | none | exit `4`, suggest `--url` |
+| backend | detection / notes |
+|---|---|
+| nerdctl CLI | `nerdctl` in PATH — see caveats below |
+| none | exit `4`, suggest `--url` |
 
-- Docker/podman: `PortBindings` with `{"HostIp":"127.0.0.1","HostPort":""}`
-  lets the daemon pick the port, returned via inspect.
+Detection dials nothing and reads no `DOCKER_HOST`: a docker or podman
+socket on the machine is invisible to blip.
+
 - nerdctl (rootless): allocate the port in Go (`net.Listen("127.0.0.1:0")`,
   close, retry on bind failure) because rootless auto-allocation is not
   implemented; no `--rm`; inject settings by read-only **file** bind mount
@@ -618,7 +623,8 @@ Direct modules:
 | `github.com/gofrs/flock` | `flock` | crash-safe `instance.lock`, Unix and Windows |
 
 Rejected, with reasons: Docker client libraries (19–21 modules incl.
-OpenTelemetry for eight endpoints — speak the Engine API directly);
+OpenTelemetry for eight endpoints — and since 2026-11-27 there is no
+Engine API client at all, §9's nerdctl-only decision);
 cobra/kong/urfave (pflag plus ~30 lines of dispatch suffice); goquery (neither
 extraction library imports it); bbolt (no cache); robotstxt (robots.txt not
 consulted); yaml libraries (settings are embedded and written, never

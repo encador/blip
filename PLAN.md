@@ -12,6 +12,7 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 | M4 | `read` views | `--outline`, `--section`, `--for`, `--links` per DESIGN §7 | done |
 | M5 | `doctor` | offline diagnosis + `--probe` per DESIGN §8 | done |
 | M6 | `instance up\|down` | runtime backends, settings provisioning, state, lock per DESIGN §9–10 | done |
+| M7 | Single managed runtime | drop docker/podman and `--runtime`; nerdctl-only detection, Fake wire flip per DESIGN §9 (2026-11-27) | open |
 
 ## M1 — Skeleton & configuration
 
@@ -131,3 +132,26 @@ file bind mount not directory).
 Acceptance: `go test ./...` with the fake runtime; live smoke on this machine
 against nerdctl or podman: `up` → URL, `search` against it green, `down`
 clean, `up` again idempotent.
+
+## M7 — single managed runtime
+
+nerdctl-only per DESIGN §9 (2026-11-27): `internal/runtime` loses
+docker.go and the socket-detection machinery; `Detect` is a
+parameterless PATH lookup; the `--runtime` flag is removed from
+`up`/`down` (any value is an unknown flag, exit 2); the Fake's
+default listing becomes nerdctl's short-id wire.
+
+Cases: Detect PATH-stripped → `no_runtime` naming nerdctl and
+suggesting `--url`; a planted nerdctl shim is detected and never
+executed, `DOCKER_HOST` with a live listener ignored; `--runtime`
+unknown-flag refusal on both commands; every existing instance flow
+pin re-measured with the Fake's short-id default (full recorded /
+short listed → 0; short recorded of a stored full id → 0; a
+non-prefix short id → 5 stands); help texts carry no `--runtime`.
+
+Acceptance: `go build ./...` + `go vet ./...` + `gofmt -l .` +
+`go test ./... -count=1`; greps: no `newEngineClient` /
+`PortBindings` / `dockerCandidates` / `podmanCandidates` /
+`DOCKER_HOST` / `podman.sock` / `--runtime` under `internal/`;
+live smoke on nerdctl with podman's socket deliberately active:
+up → search → doctor → down → idempotent up.
