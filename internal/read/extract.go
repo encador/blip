@@ -22,8 +22,10 @@ const (
 )
 
 // Extract builds the document model and markdown body from one fetched
-// page. maxChars of 0 means the default 20000; truncation is structural
-// (whole sections dropped, marker appended, never a mid-sentence cut).
+// page. maxChars of 0 means the default 20000; the cap is absolute by the
+// shared cascade: whole sections drop from the tail, then the first kept
+// section is cut within at its paragraph, line or rune boundary, its
+// heading line never cut, with the marker counting what was omitted.
 func Extract(rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 	if maxChars == 0 {
 		maxChars = defaultMaxChars

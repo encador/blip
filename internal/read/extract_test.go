@@ -3,6 +3,7 @@ package read_test
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -258,21 +259,31 @@ func TestExtractStructuralTruncationSmallCap(t *testing.T) {
 }
 
 func TestExtractSingleOversizeSection(t *testing.T) {
+	// bigPage(1, 25000) is one section whose chunk is 25006 runes
+	// (measured, probe 0175): the heading line plus one paragraph of one
+	// 24999-rune line. Under the 20000 default nothing is droppable above
+	// the paragraph, so the section is cut within it - the heading line
+	// stays, the paragraph's tail is cut at runes and counted.
 	page := bigPage(1, 25000)
 
 	doc, err := read.Extract("http://example.org/huge", pageResult(page, "text/html; charset=utf-8"), 0)
 	if err != nil {
-		t.Fatalf("a single oversize section is kept whole: %v", err)
+		t.Fatalf("a single oversize section is cut within: %v", err)
 	}
 	if !doc.Truncated {
 		t.Fatal("the page exceeds the cap and must be marked truncated")
 	}
-	if !strings.Contains(doc.Content, "end1") {
-		t.Fatal("the only section must be kept whole, never cut mid-sentence")
+	if len(doc.Outline) != 1 || doc.Outline[0].Chars != 25006 {
+		t.Fatalf("outline %v, want the one measured 25006-rune section", doc.Outline)
 	}
-	if strings.Contains(doc.Content, "omitted") {
-		t.Fatalf("nothing was droppable, so no marker: %q", doc.Content)
+	if !strings.HasPrefix(doc.Content, "## S1\n\n") {
+		t.Fatalf("content %s, want the section's heading line kept first", shortContent(doc.Content))
 	}
+	if strings.Contains(doc.Content, "end1") {
+		t.Fatal("the paragraph tail must be cut, not kept whole")
+	}
+	markerMatch(t, reTailCutMarker, doc.Content, "tail-cut marker for the omitted paragraph tail")
+	checkCapBound(t, doc, 20000)
 }
 
 func TestExtractMetadataAbsent(t *testing.T) {
@@ -327,18 +338,30 @@ func TestExtractIDCollisionSuffixing(t *testing.T) {
 	}
 }
 
+// oversizeFirstSectionPage is the D2 shape at the 20000 default: a
+// 200-rune preamble, then a first section ("Big") of three paragraphs
+// measured 18005, 18005 and 5005 runes, then one short tail section whose
+// chunk is 30 runes (measured, probe 0175). The tail section drops whole,
+// then the first section's trailing two paragraphs drop whole, so both
+// the section count and the paragraph count are real.
+func oversizeFirstSectionPage() string {
+	var b strings.Builder
+	b.WriteString(`<p>` + strings.Repeat("i", 200) + `</p>`)
+	b.WriteString(`<h2>Big</h2>`)
+	b.WriteString(`<p>` + strings.Repeat("a", 18000) + " end1</p>")
+	b.WriteString(`<p>` + strings.Repeat("b", 18000) + " end2</p>")
+	b.WriteString(`<p>` + strings.Repeat("c", 5000) + " end3</p>")
+	b.WriteString(`<h2>Tail</h2><p>A short tail section.</p>`)
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Mix</title></head><body><article>` +
+		b.String() + `</article></body></html>`
+}
+
 func TestExtractOversizeFirstSectionMarker(t *testing.T) {
 	// The preamble plus the first section exceed the cap and more
-	// sections follow: the first section is kept whole and the dropped
-	// rest is counted in a marker.
-	first := strings.Repeat("a", 24900) + " end1"
-	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mix</title></head><body><article>" +
-		"<p>" + strings.Repeat("i", 200) + "</p>" +
-		"<h2>Big</h2><p>" + first + "</p>" +
-		"<h2>Tail</h2><p>A short tail section.</p>" +
-		"</article></body></html>"
-
-	doc, err := read.Extract("http://example.org/mix", pageResult(page, "text/html; charset=utf-8"), 0)
+	// sections follow: the tail section drops whole and the first
+	// section is cut inside - its trailing two paragraphs drop whole -
+	// so the marker is the mixed form counting both.
+	doc, err := read.Extract("http://example.org/mix", pageResult(oversizeFirstSectionPage(), "text/html; charset=utf-8"), 0)
 	if err != nil {
 		t.Fatalf("extraction must succeed: %v", err)
 	}
@@ -346,14 +369,21 @@ func TestExtractOversizeFirstSectionMarker(t *testing.T) {
 		t.Fatal("the page exceeds the cap and must be marked truncated")
 	}
 	if !strings.Contains(doc.Content, "end1") {
-		t.Fatal("the first section must be kept whole")
+		t.Fatalf("content %s, want the first paragraph of the first section kept", shortContent(doc.Content))
 	}
-	if !strings.Contains(doc.Content, "1 sections omitted (") {
-		t.Fatalf("the dropped tail section must be counted in a marker: %q", doc.Content)
+	for _, dropped := range []string{"end2", "end3", "## Tail", "A short tail section."} {
+		if strings.Contains(doc.Content, dropped) {
+			t.Fatalf("content %s must drop %q whole", shortContent(doc.Content), dropped)
+		}
+	}
+	m := markerMatch(t, reMixedMarker, doc.Content, "mixed sections-plus-paragraphs marker")
+	if m[1] != "1" || m[2] != "2" {
+		t.Fatalf("marker counts %s sections and %s paragraphs, want 1 and 2", m[1], m[2])
 	}
 	if len(doc.Outline) != 2 {
 		t.Fatalf("outline has %d entries, want 2", len(doc.Outline))
 	}
+	checkCapBound(t, doc, 20000)
 }
 
 func TestExtractHeadingTitlesParseCorrectly(t *testing.T) {
@@ -403,8 +433,11 @@ func TestExtractCJKSlug(t *testing.T) {
 }
 
 func TestExtractHeadinglessOversizePage(t *testing.T) {
-	// No headings: no structural boundary exists, and a mid-sentence
-	// cut is forbidden, so the body is returned whole and unmarked.
+	// No headings: no structural boundary sits above the paragraph, so a
+	// headingless body rides the same cascade. The body is one paragraph
+	// of one 30000-rune line (measured, probe 0175): at the 20000 default
+	// the cut lands at runes, exactly at the cap, and the tail 10000
+	// runes are counted in the marker.
 	body := strings.Repeat("w", 30000)
 	page := "<!doctype html><html><head><meta charset=\"utf-8\"><title>Plain</title></head><body><article><p>" +
 		body + "</p></article></body></html>"
@@ -413,15 +446,19 @@ func TestExtractHeadinglessOversizePage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a headingless page must extract: %v", err)
 	}
-	if doc.Truncated {
-		t.Fatal("nothing was droppable, so the page is not marked truncated")
+	if !doc.Truncated {
+		t.Fatal("the body exceeds the cap and must be marked truncated")
 	}
-	if strings.Contains(doc.Content, "omitted") {
-		t.Fatalf("no marker without dropped sections: %q", doc.Content)
+	if !strings.HasPrefix(doc.Content, strings.Repeat("w", 20000)) {
+		t.Fatalf("content must keep the first 20000 runes of the body: %d runes", len([]rune(doc.Content)))
 	}
-	if len([]rune(doc.Content)) < 30000 {
-		t.Fatal("the body must be returned whole - never a mid-sentence cut")
+	if rest := strings.TrimPrefix(doc.Content, strings.Repeat("w", 20000)); !strings.HasPrefix(rest, "\n") {
+		t.Fatal("the rune cut must land exactly at the 20000-char cap, never past it")
 	}
+	if !strings.Contains(doc.Content, "… 10000 chars omitted") {
+		t.Fatalf("content %s, want the tail-cut marker for the 10000 omitted runes", shortContent(doc.Content))
+	}
+	checkCapBound(t, doc, 20000)
 }
 
 func TestExtractCharsetDefaultUTF8(t *testing.T) {
@@ -532,9 +569,11 @@ func TestExtractMetaContentTrimmed(t *testing.T) {
 }
 
 func TestExtractOversizePreambleOneSection(t *testing.T) {
-	// An undroppable oversize preamble with a real section after it:
-	// the content comes back whole, truncated is true (the page exceeds
-	// the cap and sections exist), and nothing is counted as dropped.
+	// An oversize preamble (one paragraph of one 25000-rune line,
+	// measured) with a real section after it (its chunk is 14 runes):
+	// the section drops whole and is counted, and the preamble is cut by
+	// the cascade - one line, so at runes, exactly at the 20000 default -
+	// with its tail counted too.
 	preamble := strings.Repeat("i", 25000)
 	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mix</title></head><body><article>" +
 		"<p>" + preamble + "</p>" +
@@ -548,12 +587,22 @@ func TestExtractOversizePreambleOneSection(t *testing.T) {
 	if !doc.Truncated {
 		t.Fatal("the page exceeds the cap and has sections: truncated is true")
 	}
-	if strings.Contains(doc.Content, "omitted") {
-		t.Fatalf("nothing was dropped, so no marker: %q", doc.Content)
+	if !strings.HasPrefix(doc.Content, strings.Repeat("i", 20000)) {
+		t.Fatalf("content must keep the first 20000 runes of the preamble: %d runes", len([]rune(doc.Content)))
 	}
-	if !strings.Contains(doc.Content, "## Only") || !strings.Contains(doc.Content, "short") {
-		t.Fatal("the section must be present whole")
+	if rest := strings.TrimPrefix(doc.Content, strings.Repeat("i", 20000)); !strings.HasPrefix(rest, "\n") {
+		t.Fatal("the rune cut must land exactly at the 20000-char cap, never past it")
 	}
+	if strings.Contains(doc.Content, "## Only") || strings.Contains(doc.Content, "short") {
+		t.Fatalf("content %s must drop the short section whole", shortContent(doc.Content))
+	}
+	if !strings.Contains(doc.Content, "… 1 sections omitted (14 chars)") {
+		t.Fatalf("content %s, want the dropped section counted", shortContent(doc.Content))
+	}
+	if !strings.Contains(doc.Content, "… 5000 chars omitted") {
+		t.Fatalf("content %s, want the preamble's omitted 5000 runes counted", shortContent(doc.Content))
+	}
+	checkCapBound(t, doc, 20000)
 }
 
 func TestExtractLinkHeavyProsePasses(t *testing.T) {
@@ -942,35 +991,46 @@ func TestExtractViewDefaultMatchesExtract(t *testing.T) {
 // --- task 1 review pins (job 0066's uncovered cases) ---
 
 func TestExtractOutlineViewFirstItemExceeds(t *testing.T) {
-	// The first entry alone exceeds the cap: it is kept whole, the rest
-	// dropped with the marker (M3's first-section-exceeds rule).
+	// Outline entries are never cut: bigPage(3, 3000) has three entries of
+	// 3006 runes each (measured, probe 0175), so under a 1000-char cap not
+	// even the first entry fits and every entry drops whole, all three
+	// counted in the marker.
 	doc := outlineView(t, bigPage(3, 3000), 1000)
 
-	if len(doc.Outline) != 1 || doc.Outline[0].ID != "s1" {
-		t.Fatalf("outline %v, want only the first section kept whole", doc.Outline)
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want every entry dropped under a cap that fits no entry", doc.Outline)
 	}
 	if !doc.Truncated {
 		t.Fatal("the cap fired; truncated must be true")
 	}
-	if !strings.HasPrefix(doc.Content, "… 2 sections omitted (") || !strings.HasSuffix(doc.Content, " chars)\n") {
-		t.Fatalf("content %q, want the marker over the two dropped entries", doc.Content)
+	if doc.Content != "… 3 sections omitted (9018 chars)\n" {
+		t.Fatalf("content %q, want the exact whole-item marker over all three entries", doc.Content)
 	}
 }
 
 func TestExtractLinksViewFirstItemExceeds(t *testing.T) {
-	// 41 chars per link against a 30-char cap: the first link is kept
-	// whole, the other four dropped with the marker.
+	// 41 runes per link (20 text + the 21-rune url, measured, probe
+	// 0175) against a 30-char cap: the first link alone exceeds the cap,
+	// so it is cut within - the text first, the URL kept whole - to
+	// 9 + 21 = 30 runes, and the other four drop whole.
 	doc := linksView(t, linksCapPage, 30)
 
 	if len(doc.Links) != 1 || doc.Links[0].URL != "http://example.org/l1" {
-		t.Fatalf("links %v, want only the first link kept whole", doc.Links)
+		t.Fatalf("links %v, want only the first link with its URL intact", doc.Links)
+	}
+	if doc.Links[0].Text != "bbbbbbbbb" {
+		t.Fatalf("text %q, want the first 9 of the measured 20 text runes (9 + 21 = the 30-char cap)", doc.Links[0].Text)
 	}
 	if !doc.Truncated {
 		t.Fatal("the cap fired; truncated must be true")
 	}
-	if !strings.HasPrefix(doc.Content, "… 4 links omitted (") || !strings.HasSuffix(doc.Content, " chars)\n") {
+	if !strings.Contains(doc.Content, "… 4 links omitted (164 chars)") {
 		t.Fatalf("content %q, want the marker over the four dropped links", doc.Content)
 	}
+	if !strings.Contains(doc.Content, "… 11 chars omitted") {
+		t.Fatalf("content %q, want the tail-cut marker for the 11 cut text runes", doc.Content)
+	}
+	checkCapBound(t, doc, 30)
 }
 
 func TestExtractLinksViewCapBoundary(t *testing.T) {
@@ -1707,19 +1767,29 @@ func TestExtractSectionCapChargesJoins(t *testing.T) {
 }
 
 func TestExtractSectionFirstItemExceeds(t *testing.T) {
-	// The first match alone exceeds the cap: kept whole, the rest
-	// dropped with the marker (M3's first-section-exceeds rule).
+	// The first match in document order, service, is 90 runes alone
+	// (measured, probe 0175) against a 50-char cap: its one paragraph is
+	// cut within - the heading line stays - never kept whole, while the
+	// setup match (79 runes) drops and is counted.
 	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 50)
 
 	if len(doc.Sections) != 1 || doc.Sections[0].ID != "service" {
-		t.Fatalf("sections %v, want the first match kept whole", doc.Sections)
+		t.Fatalf("sections %v, want only the service match", doc.Sections)
 	}
+	if !strings.Contains(doc.Content, "## Service") {
+		t.Fatalf("content %q, want the heading line kept", doc.Content)
+	}
+	if strings.Contains(doc.Content, "every single time.") {
+		t.Fatalf("content %q, the service section must be cut within, never kept whole", doc.Content)
+	}
+	if !strings.Contains(doc.Content, "… 1 sections omitted (79 chars)") {
+		t.Fatalf("content %q, want the dropped setup match counted", doc.Content)
+	}
+	markerMatch(t, reTailCutMarker, doc.Content, "tail-cut marker for the within-section cut")
 	if !doc.Truncated {
 		t.Fatal("the cap fired; truncated must be true")
 	}
-	if !strings.Contains(doc.Content, "… 1 sections omitted (79 chars)") {
-		t.Fatalf("content %q, want the marker over the dropped match", doc.Content)
-	}
+	checkCapBound(t, doc, 50)
 }
 
 func TestExtractSectionRepeatedValueOnce(t *testing.T) {
@@ -2334,5 +2404,922 @@ func TestExtractForEncodedParensDestination(t *testing.T) {
 	doc := forView(t, page, "label", 0)
 	if len(doc.Sections) != 1 || doc.Sections[0].ID != "reference-shapes" {
 		t.Fatalf("sections %v, want the label match", doc.Sections)
+	}
+}
+
+// --- the absolute cap (job 0175; DESIGN §7 view-payload block, DECISIONS
+// 2026-11-27): whole items drop from the tail first, and a single
+// remaining item that alone exceeds the cap is cut at its finest internal
+// boundary - paragraphs (blank lines, fences atomic), then lines, then
+// runes - with the marker counting what was omitted. Every fixture below
+// was measured through the real pipeline before pinning; the measured
+// sizes sit in each fixture's comment. ---
+
+// The truncation marker forms of DESIGN §7 (2026-11-27).
+var (
+	reMixedMarker   = regexp.MustCompile(`… (\d+) sections, (\d+) paragraphs omitted \((\d+) chars\)`)
+	reItemsMarker   = regexp.MustCompile(`… (\d+) (sections|paragraphs|links|passages) omitted \((\d+) chars\)`)
+	reTailCutMarker = regexp.MustCompile(`… (\d+) chars omitted`)
+)
+
+// markerMatch returns the submatches of the first marker matching re in
+// content, failing the test when there is none.
+func markerMatch(t *testing.T, re *regexp.Regexp, content, want string) []string {
+	t.Helper()
+	m := re.FindStringSubmatch(content)
+	if m == nil {
+		t.Fatalf("content %s carries no %s", shortContent(content), want)
+	}
+	return m
+}
+
+// markerRegion is the truncation marker region of a content payload: the
+// trailing lines opening with the ellipsis lead, trimmed and joined, so
+// the whole-item marker and the composed whole-item-plus-tail-cut forms
+// both count as the marker.
+func markerRegion(content string) string {
+	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+	start := len(lines)
+	for start > 0 && strings.HasPrefix(strings.TrimSpace(lines[start-1]), "… ") {
+		start--
+	}
+	marker := make([]string, 0, len(lines)-start)
+	for _, line := range lines[start:] {
+		marker = append(marker, strings.TrimSpace(line))
+	}
+	return strings.Join(marker, "\n")
+}
+
+// checkCapBound pins DESIGN §7's bound: chars never exceeds the cap plus
+// the marker's own length (the marker is a bounded overshoot); the joining
+// blank line is allowed for, as the M3 pins do.
+func checkCapBound(t *testing.T, doc *read.Document, maxChars int) {
+	t.Helper()
+	marker := markerRegion(doc.Content)
+	if marker == "" {
+		t.Fatalf("content %s carries no marker to charge against the cap", shortContent(doc.Content))
+	}
+	if doc.Chars > maxChars+len([]rune(marker))+8 {
+		t.Fatalf("chars %d must respect the %d-char cap plus the marker %q", doc.Chars, maxChars, marker)
+	}
+}
+
+// shortContent trims a payload for a failure message.
+func shortContent(s string) string {
+	r := []rune(s)
+	if len(r) <= 200 {
+		return fmt.Sprintf("%q", s)
+	}
+	return fmt.Sprintf("%q…%q", string(r[:120]), string(r[len(r)-60:]))
+}
+
+// headinglessNotesPage is five headingless paragraphs - measured 163, 147,
+// 167, 149 and 134 runes, 769 joined (probe 0175). At a 400-char cap the
+// first two fit (312 joined) and the trailing three (450) drop whole.
+func headinglessNotesPage() string {
+	para := func(lead, word, close string) string {
+		return `<p>` + lead + strings.Repeat(word, 20) + close + `</p>`
+	}
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Plain Notes</title></head><body><article>` +
+		para("Alpha opens the notes with ", "words ", "and closes here.") +
+		para("Bravo continues the notes with ", "more ", "and closes here.") +
+		para("Charlie adds to the notes with ", "again ", "and closes here.") +
+		para("Delta keeps the notes going with ", "text ", "and closes here.") +
+		para("Echo ends the notes with ", "last ", "and done.") +
+		`</article></body></html>`
+}
+
+// multiLineParagraphPage is ONE headingless paragraph of six lines, the
+// <br> breaks arriving as markdown hard breaks: measured line lengths 68,
+// 64, 65, 65, 64 and 61 runes (the first five carry the two-space hard
+// break), 392 runes in all (probe 0175). The first three lines are 199
+// runes, so a 199-char cap cuts at that line boundary.
+func multiLineParagraphPage() string {
+	lines := []string{
+		"Lorem one carrying the first line of a single long paragraph here.",
+		"Lorem two carrying the second line of the very same paragraph.",
+		"Lorem three carrying the third line of the very same paragraph.",
+		"Lorem four carrying the fourth line of the very same paragraph.",
+		"Lorem five carrying the fifth line of the very same paragraph.",
+		"Lorem six carrying the sixth line of the very same paragraph.",
+	}
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Line Breaks</title></head><body><article>` +
+		`<p>` + strings.Join(lines, "<br>") + `</p></article></body></html>`
+}
+
+// mixedFirstSectionPage is the D2 shape at a small cap: a 152-rune
+// preamble, then "Volume One" (485) of four 116-rune paragraphs tagged
+// V1P1 to V1P4, then "Tail Section" (69) and "Last Section" (75) -
+// measured, 788 runes joined (probe 0175). At a 450-char cap the two
+// later sections drop whole and the first section's V1P3 and V1P4 drop
+// whole, leaving the preamble, the heading line and V1P1/V1P2.
+func mixedFirstSectionPage() string {
+	var b strings.Builder
+	b.WriteString(`<p>Preamble carries ` + strings.Repeat("intro ", 20) + `and stops here.</p>`)
+	b.WriteString(`<h2>Volume One</h2>`)
+	for _, sentinel := range []string{"V1P1", "V1P2", "V1P3", "V1P4"} {
+		b.WriteString(`<p>` + sentinel + ` carries ` + strings.Repeat("vol ", 22) + `and stops here.</p>`)
+	}
+	b.WriteString(`<h2>Tail Section</h2><p>Tailsection body with a distinct sentence inside it.</p>`)
+	b.WriteString(`<h2>Last Section</h2><p>Lastsection body with another distinct sentence inside it.</p>`)
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Mixed Report</title></head><body><article>` +
+		b.String() + `</article></body></html>`
+}
+
+// oversizeHeading is the one section's heading text of
+// oversizeHeadingPage; the heading line `## ` + it is 138 runes, measured
+// (probe 0175).
+var oversizeHeading = "Overflow notice " + strings.Repeat("descriptively ", 8) + "closing"
+
+// oversizeHeadingPage is a page whose one section is that heading line
+// alone - no paragraph under it.
+func oversizeHeadingPage() string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Notice Page</title></head><body><article>` +
+		`<h2>` + oversizeHeading + `</h2></article></body></html>`
+}
+
+// narrowSectionPage: a preamble, then the "Cut Here" section (chunk 276
+// runes measured) of three paragraphs - 89, 89 and 81 runes - then
+// another section. A 120-char cap keeps the heading line (11) and the
+// first paragraph (89, 102 joined) and drops the trailing two.
+func narrowSectionPage() string {
+	var b strings.Builder
+	b.WriteString(`<p>Preamble prose for the narrow page with enough words in it.</p>`)
+	b.WriteString(`<h2>Cut Here</h2>`)
+	b.WriteString(`<p>NarrowP1 carries ` + strings.Repeat("narrow ", 8) + `and closes here.</p>`)
+	b.WriteString(`<p>NarrowP2 carries ` + strings.Repeat("second ", 8) + `and closes here.</p>`)
+	b.WriteString(`<p>NarrowP3 carries ` + strings.Repeat("third ", 8) + `and closes here.</p>`)
+	b.WriteString(`<h2>Other</h2><p>Otherprose lives here in a separate section of the page.</p>`)
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Lateral Page</title></head><body><article>` +
+		b.String() + `</article></body></html>`
+}
+
+// longTextLinkPage carries one link whose text alone (60 runes) exceeds a
+// 30-char cap, over the 23-rune url http://example.org/kept (measured,
+// probe 0175).
+func longTextLinkPage() string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Link Page</title></head><body><article>` +
+		`<h2>Pointer</h2><p>Follow the <a href="/kept">` + strings.Repeat("x", 60) +
+		`</a> pointer with enough surrounding prose to keep the paragraph healthy and readable.</p></article></body></html>`
+}
+
+// exactFitPage is a headingless body of three paragraphs - 63, 69 and 69
+// runes - whose joined content is exactly 206 runes, trailing newline
+// included (measured, probe 0175).
+func exactFitPage() string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Exact Fit</title></head><body><article>` +
+		`<p>First paragraph of the exact fit body carries plain words here.</p>` +
+		`<p>Second paragraph of the exact fit body carries more plain words here.</p>` +
+		`<p>Third paragraph of the exact fit body carries the closing words here.</p>` +
+		`</article></body></html>`
+}
+
+func TestExtractHeadinglessMultiParagraphOverCap(t *testing.T) {
+	// Case 1: a headingless body of five paragraphs (769 runes joined,
+	// measured) under a 400-char cap. No structural boundary sits above
+	// the paragraph, so the cascade drops whole trailing paragraphs: the
+	// three trailing ones are counted in the marker, the leading two
+	// kept.
+	doc, err := read.Extract("http://example.org/notes", pageResult(headinglessNotesPage(), "text/html; charset=utf-8"), 400)
+	if err != nil {
+		t.Fatalf("a headingless over-cap body must extract: %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatal("the body exceeds the cap and must be marked truncated")
+	}
+	for _, kept := range []string{"Alpha opens the notes", "Bravo continues the notes"} {
+		if !strings.Contains(doc.Content, kept) {
+			t.Fatalf("content %s must keep the leading paragraph %q", shortContent(doc.Content), kept)
+		}
+	}
+	for _, dropped := range []string{"Charlie adds to the notes", "Delta keeps the notes going", "Echo ends the notes"} {
+		if strings.Contains(doc.Content, dropped) {
+			t.Fatalf("content %s must drop the trailing paragraph %q whole", shortContent(doc.Content), dropped)
+		}
+	}
+	m := markerMatch(t, reItemsMarker, doc.Content, "whole-paragraph marker")
+	if m[1] != "3" || m[2] != "paragraphs" {
+		t.Fatalf("marker counts %s %s, want 3 paragraphs", m[1], m[2])
+	}
+	if !strings.HasSuffix(doc.Content, " chars)\n") {
+		t.Fatalf("content %s must end with the marker", shortContent(doc.Content))
+	}
+	checkCapBound(t, doc, 400)
+}
+
+func TestExtractHeadinglessSingleParagraphOverCap(t *testing.T) {
+	// Case 2: a headingless body of ONE paragraph of six lines (392
+	// runes measured) against a 199-char cap: no whole paragraph can
+	// drop, so the paragraph is cut at its last line boundary that fits -
+	// the first three lines, 199 runes - and the tail is counted.
+	doc, err := read.Extract("http://example.org/lines", pageResult(multiLineParagraphPage(), "text/html; charset=utf-8"), 199)
+	if err != nil {
+		t.Fatalf("a headingless over-cap body must extract: %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatal("the paragraph exceeds the cap and must be marked truncated")
+	}
+	if !strings.Contains(doc.Content, "Lorem three carrying the third line of the very same paragraph.") {
+		t.Fatalf("content %s must keep the third line whole: the cut lands at a line boundary", shortContent(doc.Content))
+	}
+	if strings.Contains(doc.Content, "Lorem four") {
+		t.Fatalf("content %s must cut at the last line boundary that fits, not keep the fourth line", shortContent(doc.Content))
+	}
+	markerMatch(t, reTailCutMarker, doc.Content, "tail-cut marker for the omitted lines")
+	checkCapBound(t, doc, 199)
+}
+
+func TestExtractSingleLineOverCap(t *testing.T) {
+	// Case 3: a headingless body of one 1500-rune line against a
+	// 1000-char cap: the cut descends to runes and lands exactly at the
+	// cap, the tail 500 runes counted.
+	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>One Line</title></head><body><article><p>" +
+		strings.Repeat("w", 1500) + "</p></article></body></html>"
+
+	doc, err := read.Extract("http://example.org/line", pageResult(page, "text/html; charset=utf-8"), 1000)
+	if err != nil {
+		t.Fatalf("a headingless over-cap body must extract: %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatal("the body exceeds the cap and must be marked truncated")
+	}
+	if !strings.HasPrefix(doc.Content, strings.Repeat("w", 1000)) {
+		t.Fatalf("content must keep the first 1000 runes of the body: %d runes", len([]rune(doc.Content)))
+	}
+	if rest := strings.TrimPrefix(doc.Content, strings.Repeat("w", 1000)); !strings.HasPrefix(rest, "\n") {
+		t.Fatal("the rune cut must land exactly at the 1000-char cap, never past it")
+	}
+	if !strings.Contains(doc.Content, "… 500 chars omitted") {
+		t.Fatalf("content %s, want the tail-cut marker for the 500 omitted runes", shortContent(doc.Content))
+	}
+	checkCapBound(t, doc, 1000)
+}
+
+func TestExtractOversizeFirstSectionMixed(t *testing.T) {
+	// Case 4 (the D2 shape): a 152-rune preamble, a first section of four
+	// 116-rune paragraphs (485-rune chunk) and two later sections (69 and
+	// 75-rune chunks), all measured. At a 450-char cap the later sections
+	// drop whole, then the first section's trailing paragraphs drop
+	// whole: the heading line and the first paragraphs stay and the
+	// marker is the mixed sections-plus-paragraphs form.
+	doc, err := read.Extract("http://example.org/mixed", pageResult(mixedFirstSectionPage(), "text/html; charset=utf-8"), 450)
+	if err != nil {
+		t.Fatalf("an over-cap page must extract: %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatal("the page exceeds the cap and must be marked truncated")
+	}
+	if len(doc.Outline) != 3 {
+		t.Fatalf("outline has %d entries, want all three sections listed", len(doc.Outline))
+	}
+	for _, kept := range []string{"Preamble carries intro", "## Volume One", "V1P1 carries", "V1P2 carries"} {
+		if !strings.Contains(doc.Content, kept) {
+			t.Fatalf("content %s must keep %q", shortContent(doc.Content), kept)
+		}
+	}
+	for _, dropped := range []string{"V1P3", "V1P4", "## Tail Section", "## Last Section", "Tailsection body", "Lastsection body"} {
+		if strings.Contains(doc.Content, dropped) {
+			t.Fatalf("content %s must drop %q whole", shortContent(doc.Content), dropped)
+		}
+	}
+	m := markerMatch(t, reMixedMarker, doc.Content, "mixed sections-plus-paragraphs marker")
+	if m[1] != "2" || m[2] != "2" {
+		t.Fatalf("marker counts %s sections and %s paragraphs, want 2 and 2", m[1], m[2])
+	}
+	checkCapBound(t, doc, 450)
+}
+
+func TestExtractHeadingLineAloneOverCap(t *testing.T) {
+	// Case 5: the one section's heading line is 138 runes (measured)
+	// against a 50-char cap. A section is never reduced below its
+	// heading line, so it drops entirely: the content is just the marker
+	// counting it, and the outline still lists the section.
+	doc, err := read.Extract("http://example.org/notice", pageResult(oversizeHeadingPage(), "text/html; charset=utf-8"), 50)
+	if err != nil {
+		t.Fatalf("an over-cap page must extract: %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatal("the section exceeds the cap and must be marked truncated")
+	}
+	if doc.Content != "… 1 sections omitted (138 chars)\n" {
+		t.Fatalf("content %q, want just the marker counting the dropped section", doc.Content)
+	}
+	if len(doc.Outline) != 1 || doc.Outline[0].Title != oversizeHeading || doc.Outline[0].Chars != 138 {
+		t.Fatalf("outline %v, want the dropped section still listed with its 138 runes", doc.Outline)
+	}
+}
+
+func TestExtractSectionViewOversizeMatchCut(t *testing.T) {
+	// Case 6: --section with exactly one matched section ("Cut Here",
+	// 276 runes alone) against a 120-char cap: it is never kept whole -
+	// the heading line and the first paragraph (89 runes, 102 joined)
+	// stay and the trailing two paragraphs drop, counted.
+	doc := sectionView(t, narrowSectionPage(), []string{"cut-here"}, 120)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "cut-here" {
+		t.Fatalf("sections %v, want the one matched section", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "## Cut Here") || !strings.Contains(doc.Content, "NarrowP1 carries") {
+		t.Fatalf("content %s must keep the heading line and the first paragraph", shortContent(doc.Content))
+	}
+	for _, dropped := range []string{"NarrowP2", "NarrowP3"} {
+		if strings.Contains(doc.Content, dropped) {
+			t.Fatalf("content %s must drop the trailing paragraph %q whole", shortContent(doc.Content), dropped)
+		}
+	}
+	m := markerMatch(t, reItemsMarker, doc.Content, "whole-paragraph marker")
+	if m[1] != "2" || m[2] != "paragraphs" {
+		t.Fatalf("marker counts %s %s, want 2 paragraphs", m[1], m[2])
+	}
+	if !doc.Truncated {
+		t.Fatal("the cap fired; truncated must be true")
+	}
+	checkCapBound(t, doc, 120)
+}
+
+func TestExtractLinksViewSingleLinkOverCap(t *testing.T) {
+	// Case 7: --links with one link whose text alone exceeds the cap -
+	// 60 text runes over the 23-rune url http://example.org/kept, cap 30.
+	// The URL survives whole and the text is rune-cut to 7, so the kept
+	// entry's text+url is exactly the cap; the 53 cut runes are counted.
+	doc := linksView(t, longTextLinkPage(), 30)
+
+	if len(doc.Links) != 1 {
+		t.Fatalf("links %v, want the one link", doc.Links)
+	}
+	link := doc.Links[0]
+	if link.URL != "http://example.org/kept" {
+		t.Fatalf("url %q, want the URL kept whole", link.URL)
+	}
+	if link.Text != "xxxxxxx" {
+		t.Fatalf("text %q, want the first 7 of the measured 60 text runes", link.Text)
+	}
+	if n := len([]rune(link.Text)) + len([]rune(link.URL)); n != 30 {
+		t.Fatalf("entry is %d runes, want the 30-char cap", n)
+	}
+	if !doc.Truncated {
+		t.Fatal("the cap fired; truncated must be true")
+	}
+	if doc.Content != "… 53 chars omitted\n" {
+		t.Fatalf("content %q, want the tail-cut marker counting the 53 cut runes", doc.Content)
+	}
+}
+
+func TestExtractExactlyAtCap(t *testing.T) {
+	// Case 8 (regression): the three-paragraph body's joined content is
+	// exactly 206 runes at the measured cap. Nothing was dropped or cut,
+	// so truncated is false, the content is whole and no marker appears.
+	doc, err := read.Extract("http://example.org/exact", pageResult(exactFitPage(), "text/html; charset=utf-8"), 206)
+	if err != nil {
+		t.Fatalf("an at-cap body must extract: %v", err)
+	}
+	if doc.Truncated {
+		t.Fatal("the body lands exactly at the cap: nothing was dropped or cut")
+	}
+	if doc.Chars != 206 {
+		t.Fatalf("chars %d, want the measured 206 runes of the whole joined body", doc.Chars)
+	}
+	if strings.Contains(doc.Content, "…") {
+		t.Fatalf("content %s, want no truncation marker at the cap", shortContent(doc.Content))
+	}
+	for _, para := range []string{
+		"First paragraph of the exact fit body carries plain words here.",
+		"Second paragraph of the exact fit body carries more plain words here.",
+		"Third paragraph of the exact fit body carries the closing words here.",
+	} {
+		if !strings.Contains(doc.Content, para) {
+			t.Fatalf("content %s must carry the whole paragraph %q", shortContent(doc.Content), para)
+		}
+	}
+}
+
+// --- the absolute cap, review pins (job 0178): the four findings and the
+// five uncovered corners of job 0177's review, appended to the job-0175
+// pins in their idioms. Cases 4, 5, 6, 7 and 8 were measured green against
+// their expected outcome and are regression pins; cases 1, 2 and 3 pin
+// behaviour the cascade does not have yet and fail for their intended
+// reason. Every size in a comment below is measured through the real
+// pipeline. ---
+
+// atCapWordPage is a headingless body of exactly 400 runes - one
+// paragraph of 400 w runes - whose joined content is 401 runes with the
+// body's terminating newline (measured).
+func atCapWordPage() string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Full Width</title></head><body><article><p>` +
+		strings.Repeat("w", 400) + `</p></article></body></html>`
+}
+
+// oversizeCodeText is the fenced probe body: 30 lines of 60 runes with a
+// blank line after every fifth, 1806 runes in all (measured). Between its
+// fence lines the markdown block is 1813 runes.
+func oversizeCodeText() string {
+	var b strings.Builder
+	for i := 0; i < 30; i++ {
+		fmt.Fprintf(&b, "line-%02d carries placeholder words of the fenced probe body.\n", i)
+		if i%5 == 4 {
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
+// oversizeFencePage is a headingless body that is ONE fenced code block
+// alone: the 1813-rune block, nothing else (measured).
+func oversizeFencePage() string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Fenced Probe</title></head><body><article><pre><code>` +
+		oversizeCodeText() + `</code></pre></article></body></html>`
+}
+
+// oversizeFenceSectionPage is a 64-rune preamble paragraph, then the
+// "Fenced Body" section whose chunk is its 14-rune heading line and that
+// one 1813-rune fence - 1829 runes measured.
+func oversizeFenceSectionPage() string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Fenced Report</title></head><body><article>` +
+		`<p>Preamble prose for the fenced report with ordinary words in it.</p>` +
+		`<h2>Fenced Body</h2><pre><code>` + oversizeCodeText() + `</code></pre></article></body></html>`
+}
+
+// fourBacktickCodeText carries an inner ``` pair around a blank line, so
+// html2md answers with the longer outer run (the project's AGENTS.md
+// fence trap): 1768 runes measured, 1777 between the ```` lines.
+func fourBacktickCodeText() string {
+	var b strings.Builder
+	b.WriteString("outer fence probe opens here.\n\n")
+	b.WriteString("```\n")
+	b.WriteString("inner-fenced line stays inside the outer block.\n")
+	b.WriteString("```\n\n")
+	for i := 0; i < 28; i++ {
+		fmt.Fprintf(&b, "tail-%02d carries placeholder words of the longer probe body.\n", i)
+	}
+	return b.String()
+}
+
+// fourBacktickFencePage is one section, "Nested Block", whose chunk is its
+// 15-rune heading line and a 1777-rune four-backtick fence - 1794 runes
+// measured, and the pipeline really emits the ```` run (measured).
+func fourBacktickFencePage() string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Nested Fence</title></head><body><article>` +
+		`<h2>Nested Block</h2><pre><code>` + fourBacktickCodeText() + `</code></pre></article></body></html>`
+}
+
+// preambleOversizeHeadingPreamble is the 100-rune preamble paragraph of
+// preambleOversizeHeadingPage (measured).
+var preambleOversizeHeadingPreamble = strings.Repeat("preamble ", 11) + "w"
+
+// preambleOversizeHeadingPage is that 100-rune preamble, then one section
+// whose heading line alone is the 138-rune oversizeHeading - preamble and
+// heading joined are 240 runes (measured).
+func preambleOversizeHeadingPage() string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Notice Page</title></head><body><article>` +
+		`<p>` + preambleOversizeHeadingPreamble + `</p><h2>` + oversizeHeading + `</h2></article></body></html>`
+}
+
+// lineCutSectionPage is one section, "Broken Lines": its 15-rune heading
+// line, a first paragraph of three hard-broken lines of 63, 64 and 65
+// runes (198 with the two hard-break pairs), then a 66-rune second
+// paragraph (measured).
+func lineCutSectionPage() string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Cut Lines</title></head><body><article>` +
+		`<h2>Broken Lines</h2>` +
+		`<p>` + strings.Join([]string{
+		"Broken one carries the first hard-broken line of the paragraph.",
+		"Broken two carries the second hard-broken line of the paragraph.",
+		"Broken three carries the third hard-broken line of the paragraph.",
+	}, "<br>") + `</p>` +
+		`<p>Trailing paragraph of the broken-line section carries plain words.</p>` +
+		`</article></body></html>`
+}
+
+func TestExtractExactAtJoinedWidthCap(t *testing.T) {
+	// Case 1 (finding: assemble reports truncated whenever the cascade
+	// ran). A headingless body of exactly 400 runes against a 400-char
+	// cap: its joined content is 401 runes with its terminator, so the
+	// cascade runs but nothing is dropped or cut. The one-newline
+	// overshoot is the accepted exception - truncated stays false, no
+	// marker appears, and the body is emitted whole.
+	doc, err := read.Extract("http://example.org/full", pageResult(atCapWordPage(), "text/html; charset=utf-8"), 400)
+	if err != nil {
+		t.Fatalf("a headingless body of exactly the cap must extract: %v", err)
+	}
+	if doc.Truncated {
+		t.Fatalf("content is %d runes of a %d-char cap: nothing was dropped or cut, truncated must be false", doc.Chars, 400)
+	}
+	if strings.Contains(doc.Content, "…") {
+		t.Fatalf("content %s, want no truncation marker: nothing was dropped or cut", shortContent(doc.Content))
+	}
+	if !strings.HasPrefix(doc.Content, strings.Repeat("w", 400)) {
+		t.Fatalf("content must start with the 400-rune body emitted whole: %d runes", doc.Chars)
+	}
+	if doc.Chars != 401 {
+		t.Fatalf("chars %d, want the measured 401 runes of the body and its terminator", doc.Chars)
+	}
+}
+
+func TestExtractOversizeFenceAtomic(t *testing.T) {
+	// Case 2 (finding: the line/rune cut takes blocks[0] even when it is a
+	// fenced block, so an oversize fence is cut inside and emitted without
+	// its closing fence). A fence is atomic - never cut inside - so an
+	// oversize one drops whole and is counted.
+	//
+	// Variant 1: a headingless body that is one 1813-rune fence (measured)
+	// against a 400-char cap. The whole block drops and the content is
+	// just the marker counting it, with no fence line at all.
+	doc, err := read.Extract("http://example.org/fence", pageResult(oversizeFencePage(), "text/html; charset=utf-8"), 400)
+	if err != nil {
+		t.Fatalf("a headingless over-cap fence must extract: %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatal("the fence exceeds the cap; truncated must be true")
+	}
+	if doc.Content != "… 1 paragraphs omitted (1813 chars)\n" {
+		t.Fatalf("content %s, want just the marker counting the measured 1813-rune block", shortContent(doc.Content))
+	}
+	if strings.Contains(doc.Content, "```") {
+		t.Fatalf("content %s carries a fence line: the block is atomic and must never be emitted cut", shortContent(doc.Content))
+	}
+
+	// Variant 2: a 64-rune preamble, then a section whose body is that same
+	// oversize fence. The preamble and the heading line are kept, the
+	// fence drops whole and is counted, and no fence line is emitted.
+	doc, err = read.Extract("http://example.org/fenced", pageResult(oversizeFenceSectionPage(), "text/html; charset=utf-8"), 400)
+	if err != nil {
+		t.Fatalf("a page whose section is one over-cap fence must extract: %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatal("the fence exceeds the cap; truncated must be true")
+	}
+	if !strings.HasPrefix(doc.Content, "Preamble prose for the fenced report") {
+		t.Fatalf("content %s, want the preamble kept whole", shortContent(doc.Content))
+	}
+	if !strings.Contains(doc.Content, "## Fenced Body") {
+		t.Fatalf("content %s, want the section's heading line kept", shortContent(doc.Content))
+	}
+	if strings.Contains(doc.Content, "```") {
+		t.Fatalf("content %s carries a fence line: the block is atomic and must never be emitted cut", shortContent(doc.Content))
+	}
+	m := markerMatch(t, reItemsMarker, doc.Content, "whole-fence marker")
+	if m[1] != "1" || m[2] != "paragraphs" || m[3] != "1813" {
+		t.Fatalf("marker counts %s %s of %s chars, want the one measured 1813-rune fence", m[1], m[2], m[3])
+	}
+}
+
+func TestExtractFourBacktickFenceAtomic(t *testing.T) {
+	// Case 3 (finding: capCutOne takes paragraphs from splitParagraphs,
+	// whose fence toggle closes a four-backtick fence at an inner ```
+	// line, so a blank line after it splits the block and the cascade can
+	// drop the block's tail and leave it unbalanced - the AGENTS.md
+	// html2md trap). The whole ````…```` block is one atomic paragraph:
+	// the emitted content carries the complete outer fence or none of it,
+	// never an unbalanced or split one.
+	//
+	// Measured: the "Nested Block" chunk is 1794 runes - the 15-rune
+	// heading line and a 1777-rune four-backtick fence. At a 400-char cap
+	// the fence alone is over the cap, so the atomic block drops whole:
+	// none of it survives and the marker counts the one paragraph.
+	doc, err := read.Extract("http://example.org/nested", pageResult(fourBacktickFencePage(), "text/html; charset=utf-8"), 400)
+	if err != nil {
+		t.Fatalf("a page whose section is one over-cap four-backtick fence must extract: %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatal("the fence exceeds the cap; truncated must be true")
+	}
+	if !strings.HasPrefix(doc.Content, "## Nested Block\n") {
+		t.Fatalf("content %s, want the section's heading line kept", shortContent(doc.Content))
+	}
+	if strings.Contains(doc.Content, "```") {
+		t.Fatalf("content %s carries a partial outer fence: the ````…```` block is atomic, whole or absent", shortContent(doc.Content))
+	}
+	if strings.Contains(doc.Content, "tail-27") {
+		t.Fatalf("content %s carries the fence's tail: the block is atomic and must never be split", shortContent(doc.Content))
+	}
+	m := markerMatch(t, reItemsMarker, doc.Content, "whole-fence marker")
+	if m[1] != "1" || m[2] != "paragraphs" || m[3] != "1777" {
+		t.Fatalf("marker counts %s %s of %s chars, want the one measured 1777-rune fence", m[1], m[2], m[3])
+	}
+}
+
+func TestExtractLinksURLExactlyAtCap(t *testing.T) {
+	// Case 4 (regression, measured): --links on linksCapPage (five 41-rune
+	// links) with cap 21. The first link's URL is exactly 21 runes, so its
+	// 20 text runes cannot fit: one entry with empty text and the whole
+	// URL, then the marker for the four dropped links and the tail-cut
+	// marker for the 20 cut text runes.
+	doc := linksView(t, linksCapPage, 21)
+
+	if len(doc.Links) != 1 {
+		t.Fatalf("links %v, want the one entry cut at the URL", doc.Links)
+	}
+	link := doc.Links[0]
+	if link.Text != "" {
+		t.Fatalf("text %q, want it emptied: the 21-rune URL alone fills the cap", link.Text)
+	}
+	if link.URL != "http://example.org/l1" {
+		t.Fatalf("url %q, want the first link's 21-rune URL whole", link.URL)
+	}
+	if doc.Content != "… 4 links omitted (164 chars)\n… 20 chars omitted\n" {
+		t.Fatalf("content %q, want the two measured marker lines", doc.Content)
+	}
+	if !doc.Truncated {
+		t.Fatal("the cap fired; truncated must be true")
+	}
+}
+
+func TestExtractPreambleOversizeHeadingSection(t *testing.T) {
+	// Case 5 (regression, measured): the default view with a 100-rune
+	// preamble paragraph and one section whose heading line alone is 138
+	// runes - 240 joined - at a 200-char cap. The preamble fits and is
+	// kept whole; the section is never reduced below its heading line, so
+	// it drops whole and is counted, and no bare heading is emitted.
+	doc, err := read.Extract("http://example.org/notice", pageResult(preambleOversizeHeadingPage(), "text/html; charset=utf-8"), 200)
+	if err != nil {
+		t.Fatalf("a page with an oversize heading section must extract: %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatal("the page exceeds the cap and must be marked truncated")
+	}
+	if doc.Content != preambleOversizeHeadingPreamble+"\n\n… 1 sections omitted (138 chars)\n" {
+		t.Fatalf("content %s, want the 100-rune preamble whole and the dropped section counted", shortContent(doc.Content))
+	}
+	if strings.Contains(doc.Content, "## Overflow notice") {
+		t.Fatalf("content %s must not emit the bare heading line", shortContent(doc.Content))
+	}
+	if len(doc.Outline) != 1 || doc.Outline[0].Chars != 138 {
+		t.Fatalf("outline %v, want the dropped section still listed with its measured 138 runes", doc.Outline)
+	}
+}
+
+func TestExtractSectionViewLineAndParagraphCut(t *testing.T) {
+	// Case 6 (regression, measured): --section with the one matched
+	// section - heading line, a first paragraph of three hard-broken lines
+	// (198 runes), then a 66-rune second paragraph. A 200-char cap admits
+	// exactly the heading plus the first two lines (147 joined): the cut
+	// stops at that line boundary, the second paragraph drops whole and
+	// the third line is the tail cut. The markers are the composed form on
+	// separate trailing lines, the whole-item line first.
+	doc := sectionView(t, lineCutSectionPage(), []string{"broken-lines"}, 200)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "broken-lines" {
+		t.Fatalf("sections %v, want the one matched section", doc.Sections)
+	}
+	if !strings.HasPrefix(doc.Content, "## Broken Lines\n\nBroken one carries the first hard-broken line of the paragraph.  \nBroken two carries the second hard-broken line of the paragraph.\n") {
+		t.Fatalf("content %s, want the heading line and the first two hard-broken lines", shortContent(doc.Content))
+	}
+	if strings.Contains(doc.Content, "Broken three") {
+		t.Fatalf("content %s must cut at the last line boundary that fits, not keep the third line", shortContent(doc.Content))
+	}
+	if strings.Contains(doc.Content, "Trailing paragraph") {
+		t.Fatalf("content %s must drop the trailing paragraph whole", shortContent(doc.Content))
+	}
+	whole := markerMatch(t, reItemsMarker, doc.Content, "whole-paragraph marker")
+	if whole[1] != "1" || whole[2] != "paragraphs" || whole[3] != "66" {
+		t.Fatalf("marker counts %s %s of %s chars, want the measured 66-rune trailing paragraph", whole[1], whole[2], whole[3])
+	}
+	tail := markerMatch(t, reTailCutMarker, doc.Content, "tail-cut marker for the omitted third line")
+	if tail[1] != "68" {
+		t.Fatalf("tail marker counts %s chars, want the measured 68-rune cut", tail[1])
+	}
+	if !strings.HasSuffix(doc.Content, "… 1 paragraphs omitted (66 chars)\n… 68 chars omitted\n") {
+		t.Fatalf("content %s, want the composed marker, the whole-item line first", shortContent(doc.Content))
+	}
+	if !doc.Truncated {
+		t.Fatal("the cap fired; truncated must be true")
+	}
+	checkCapBound(t, doc, 200)
+}
+
+func TestExtractForViewOversizePassageCut(t *testing.T) {
+	// Case 7 (regression, measured): --for on forTiesPage with cap 40. The
+	// top passage is 68 runes, exactly the cap of the dropped tied passage
+	// of the 0175 pin's neighbourhood: it is cut within, never kept whole
+	// - the heading line plus 30 runes of prose is 40 runes, the passage's
+	// own chars. The second tied passage drops whole and is counted; the
+	// cut tail is counted separately.
+	doc := forView(t, forTiesPage, "alpha", 40)
+
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "first" {
+		t.Fatalf("sections %v, want only the top passage under the cap", doc.Sections)
+	}
+	if doc.Sections[0].Chars != 40 {
+		t.Fatalf("sections[0] chars %d, want the measured 40-rune cut length", doc.Sections[0].Chars)
+	}
+	if strings.Contains(doc.Content, "prose of the first section") {
+		t.Fatalf("content %s, the top passage must be cut within, never kept whole", shortContent(doc.Content))
+	}
+	if !strings.HasPrefix(doc.Content, "## First\n\nAlpha appears here once in the\n") {
+		t.Fatalf("content %s, want the heading line plus the measured cut runes", shortContent(doc.Content))
+	}
+	if !strings.HasSuffix(doc.Content, "… 1 passages omitted (68 chars)\n… 28 chars omitted\n") {
+		t.Fatalf("content %s, want the dropped passage and the 28-rune tail cut", shortContent(doc.Content))
+	}
+	if !doc.Truncated {
+		t.Fatal("the cap fired; truncated must be true")
+	}
+}
+
+func TestExtractLinksURLAloneOverCap(t *testing.T) {
+	// Case 8 (regression, measured): --links on longTextLinkPage (60-rune
+	// text over the 23-rune URL) with cap 10. The URL alone exceeds the
+	// cap: the entry keeps an empty text and the URL rune-cut at the cap -
+	// its first 10 runes - and the content is just the tail-cut marker
+	// counting the remaining 73.
+	doc := linksView(t, longTextLinkPage(), 10)
+
+	if len(doc.Links) != 1 {
+		t.Fatalf("links %v, want the one entry cut at the URL", doc.Links)
+	}
+	link := doc.Links[0]
+	if link.Text != "" {
+		t.Fatalf("text %q, want it emptied: the URL alone exceeds the cap", link.Text)
+	}
+	if link.URL != "http://exa" {
+		t.Fatalf("url %q, want the first 10 of the measured 23 url runes", link.URL)
+	}
+	if n := len([]rune(link.URL)); n != 10 {
+		t.Fatalf("url is %d runes, want the 10-char cap", n)
+	}
+	if doc.Content != "… 73 chars omitted\n" {
+		t.Fatalf("content %q, want just the tail-cut marker counting the 73 cut runes", doc.Content)
+	}
+	if !doc.Truncated {
+		t.Fatal("the cap fired; truncated must be true")
+	}
+}
+
+// --- the absolute cap, second review pins (job 0181): the three
+// pin-worthy corners of job 0180's review, in the job-0175/0178 idioms.
+// Cases 1 and 2 were measured green against their expected outcome and
+// are regression pins; case 3 pins behaviour the cascade does not have
+// yet - the one-newline terminator gap of the 0178 pin, one level up in
+// the item-fit measure - and fails for that reason. Every size in a
+// comment below is measured through the real pipeline. ---
+
+// preambleFenceDefaultPage is a headingless preamble that is ONE 1120-rune
+// fenced code block - 21 code lines of 52 runes with their newlines (1113
+// runes) between the fence lines - then one "## Tiny" section whose chunk
+// is its 7-rune heading line and a 29-rune paragraph, 38 runes measured.
+func preambleFenceDefaultPage() string {
+	var b strings.Builder
+	b.WriteString(`<pre><code>`)
+	for i := 0; i < 21; i++ {
+		fmt.Fprintf(&b, "pre-%02d carries placeholder words of the fence block.\n", i)
+	}
+	b.WriteString(`</code></pre><h2>Tiny</h2><p>Tiny section body words here.</p>`)
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Fence Preamble</title></head><body><article>` +
+		b.String() + `</article></body></html>`
+}
+
+// linesCutFencePage is one "## Tail" section whose first paragraph is three
+// hard-broken lines of 64, 65 and 66 runes (201 with the two hard-break
+// pairs), then, after a blank line, a small 30-rune fenced code block; the
+// chunk is 242 runes measured. A 100-char cap admits the 7-rune heading
+// line plus the first line only (73 joined).
+func linesCutFencePage() string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Hard Line Notes</title></head><body><article>` +
+		`<h2>Tail</h2><p>` + strings.Join([]string{
+		"Tail line one carries the first hard-broken line of the section.",
+		"Tail line two carries the second hard-broken line of the section.",
+		"Tail line three carries the third hard-broken line of the section.",
+	}, "<br>") + `</p><pre><code>short fence line here.</code></pre>` +
+		`</article></body></html>`
+}
+
+// twoSectionsAtCapPage is two sections with no preamble: "Alpha Section"
+// with a 83-rune paragraph (chunk 101 runes) and "Bravo Section" with a
+// 91-rune paragraph (chunk 109 runes) - both measured. Their joined content
+// is 212 runes (101 + the two-newline join + 109), exactly the cap the test
+// sets, and 213 with the body's terminating newline.
+func twoSectionsAtCapPage() string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Two Sections</title></head><body><article>` +
+		`<h2>Alpha Section</h2><p>Alpha body carries ` + strings.Repeat("first ", 8) + `and closes here.</p>` +
+		`<h2>Bravo Section</h2><p>Bravo body carries ` + strings.Repeat("second ", 8) + `and closes here.</p>` +
+		`</article></body></html>`
+}
+
+func TestExtractPreambleFenceDefaultView(t *testing.T) {
+	// Case 1 (regression, measured): the default view's preamble is one
+	// 1120-rune fenced code block, then one short "## Tiny" section (38
+	// runes), at a 400-char cap. The fence over the cap drops whole and is
+	// counted as a dropped paragraph, the section drops whole behind it:
+	// nothing but the mixed sections-plus-paragraphs marker is emitted,
+	// counting the 1120-rune fence plus the 38-rune section chunk (1158),
+	// with no fence line at all, and the outline still lists the section.
+	doc, err := read.Extract("http://example.org/fence-preamble", pageResult(preambleFenceDefaultPage(), "text/html; charset=utf-8"), 400)
+	if err != nil {
+		t.Fatalf("a page whose preamble is one over-cap fence must extract: %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatal("the preamble fence exceeds the cap; truncated must be true")
+	}
+	if strings.Contains(doc.Content, "```") {
+		t.Fatalf("content %s carries a fence line: the block is atomic and must never be emitted cut", shortContent(doc.Content))
+	}
+	if strings.Contains(doc.Content, "pre-00") {
+		t.Fatalf("content %s carries the preamble's code text: the fence block must drop whole", shortContent(doc.Content))
+	}
+	if doc.Content != "… 1 sections, 1 paragraphs omitted (1158 chars)\n" {
+		t.Fatalf("content %s, want just the mixed marker counting the measured 1120-rune fence and 38-rune section", shortContent(doc.Content))
+	}
+	m := markerMatch(t, reMixedMarker, doc.Content, "mixed sections-plus-paragraphs marker")
+	if m[1] != "1" || m[2] != "1" || m[3] != "1158" {
+		t.Fatalf("marker counts %s sections, %s paragraphs of %s chars, want 1, 1 and the measured 1158", m[1], m[2], m[3])
+	}
+	if len(doc.Outline) != 1 || doc.Outline[0].ID != "tiny" || doc.Outline[0].Title != "Tiny" || doc.Outline[0].Chars != 38 {
+		t.Fatalf("outline %v, want the dropped section still listed with its measured 38 runes", doc.Outline)
+	}
+}
+
+func TestExtractLinesCutAndFenceDropped(t *testing.T) {
+	// Case 2 (regression, measured): the "## Tail" section's first
+	// paragraph is three hard-broken lines (201 runes), then a blank line
+	// and a 30-rune fenced code block; cap 100 admits the heading line plus
+	// the first line (73 joined) only. The fence block drops whole and is
+	// counted, the trailing two lines are cut, and the marker is the
+	// composed form on two separate trailing lines - the whole-item line
+	// first, counting the measured 30-rune fence, then the 137 cut runes.
+	doc, err := read.Extract("http://example.org/tail", pageResult(linesCutFencePage(), "text/html; charset=utf-8"), 100)
+	if err != nil {
+		t.Fatalf("a page whose section is hard-broken lines and a fence must extract: %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatal("the section exceeds the cap; truncated must be true")
+	}
+	if !strings.HasPrefix(doc.Content, "## Tail\n\nTail line one carries the first hard-broken line of the section.\n") {
+		t.Fatalf("content %s, want the heading line and the first hard-broken line kept whole", shortContent(doc.Content))
+	}
+	for _, cut := range []string{"Tail line two", "Tail line three"} {
+		if strings.Contains(doc.Content, cut) {
+			t.Fatalf("content %s must cut at the last line boundary that fits, not keep %q", shortContent(doc.Content), cut)
+		}
+	}
+	for _, dropped := range []string{"short fence line here", "```"} {
+		if strings.Contains(doc.Content, dropped) {
+			t.Fatalf("content %s must drop the fence block whole, not keep %q", shortContent(doc.Content), dropped)
+		}
+	}
+	whole := markerMatch(t, reItemsMarker, doc.Content, "whole-paragraph marker for the dropped fence")
+	if whole[1] != "1" || whole[2] != "paragraphs" || whole[3] != "30" {
+		t.Fatalf("marker counts %s %s of %s chars, want the measured 30-rune fence block", whole[1], whole[2], whole[3])
+	}
+	tail := markerMatch(t, reTailCutMarker, doc.Content, "tail-cut marker for the cut lines")
+	if tail[1] != "137" {
+		t.Fatalf("tail marker counts %s chars, want the measured 137-rune cut", tail[1])
+	}
+	if !strings.HasSuffix(doc.Content, "… 1 paragraphs omitted (30 chars)\n… 137 chars omitted\n") {
+		t.Fatalf("content %s, want the composed marker as two trailing lines, the whole-item line first", shortContent(doc.Content))
+	}
+	checkCapBound(t, doc, 100)
+}
+
+func TestExtractTwoSectionsExactlyAtCap(t *testing.T) {
+	// Case 3 (measured): the item-fit measure charges the content's
+	// terminator newline, like TestExtractForJoinChargeBoundary's joins.
+	// Two sections whose chunks measure 101 and 109 runes - 212 joined
+	// (101 + the two-newline join + 109) and 213 with the body's
+	// terminating newline, which is the cap that keeps both. One rune
+	// less, cap 212, drops the last section whole and counts its 109
+	// runes in the marker.
+	all, err := read.Extract("http://example.org/two-sections", pageResult(twoSectionsAtCapPage(), "text/html; charset=utf-8"), 213)
+	if err != nil {
+		t.Fatalf("a page landing at the charged cap must extract: %v", err)
+	}
+	if len(all.Outline) != 2 || all.Outline[0].Chars != 101 || all.Outline[1].Chars != 109 {
+		t.Fatalf("outline %v, want the measured 101- and 109-rune chunks: 101 + 2 + 109 is the 212-rune joined width, 213 with the terminator", all.Outline)
+	}
+	if all.Truncated {
+		t.Fatal("the whole content with its terminator lands exactly at the cap: nothing was dropped or cut, truncated must be false")
+	}
+	if strings.Contains(all.Content, "…") {
+		t.Fatalf("content %s, want no truncation marker: nothing was dropped or cut", shortContent(all.Content))
+	}
+	for _, kept := range []string{"## Alpha Section", "Alpha body carries", "## Bravo Section", "Bravo body carries"} {
+		if !strings.Contains(all.Content, kept) {
+			t.Fatalf("content %s must keep %q whole", shortContent(all.Content), kept)
+		}
+	}
+	if all.Chars != 213 {
+		t.Fatalf("chars %d, want the measured whole content: the 212-rune joined width plus the terminating newline", all.Chars)
+	}
+
+	// One rune short of the charged width: the second section drops whole.
+	one, err := read.Extract("http://example.org/two-sections", pageResult(twoSectionsAtCapPage(), "text/html; charset=utf-8"), 212)
+	if err != nil {
+		t.Fatalf("a page one rune over the cap must extract: %v", err)
+	}
+	if !one.Truncated {
+		t.Fatal("the charged content exceeds the 212-rune cap: truncated must be true")
+	}
+	for _, kept := range []string{"## Alpha Section", "Alpha body carries"} {
+		if !strings.Contains(one.Content, kept) {
+			t.Fatalf("content %s must keep the first section's %q whole", shortContent(one.Content), kept)
+		}
+	}
+	if strings.Contains(one.Content, "Bravo") {
+		t.Fatalf("content %s must drop the second section whole, not keep its text", shortContent(one.Content))
+	}
+	if !strings.Contains(one.Content, "… 1 sections omitted (109 chars)") {
+		t.Fatalf("content %s, want the exact one-section marker counting the measured 109-rune chunk", shortContent(one.Content))
+	}
+	if one.Chars != 136 {
+		t.Fatalf("chars %d, want the measured 136: the 101-rune kept section, the join and the marker line, respecting cap 212 plus the marker", one.Chars)
 	}
 }
