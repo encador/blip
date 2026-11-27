@@ -75,11 +75,33 @@ const (
 	testOtherFullID = "9a1c5e7b3d0f2468ace13579bdf02468ace13579bdf02468ace13579bdf02468"
 )
 
-// testEmbeddedSettings is the bytes `internal/instance/settings.yml` holds
-// (DESIGN §10 verbatim, one trailing newline, no leading blank line). The
-// settings file on disk, the settings-sha256 label and the "hand edits are
-// overwritten" cases all compare against it.
-var testEmbeddedSettings = []byte(`use_default_settings: true
+// testEmbeddedSettings is the bytes `internal/instance/settings.yml` holds —
+// the pruned working set frozen from live measurement (architect job 0173
+// task 7, D12/D13): a `keep_only` list of the engines that answered green on
+// this machine, with `brave` kept in the list disabled because it defines the
+// network `brave.images` needs. Copied verbatim from the frozen bytes, one
+// trailing newline, no leading blank line. The settings file on disk, the
+// settings-sha256 label and the "hand edits are overwritten" cases all
+// compare against it.
+var testEmbeddedSettings = []byte(`use_default_settings:
+  engines:
+    # pruned to the measured working set (DESIGN §8, DECISIONS
+    # 2026-11-27): every enabled engine probed green live; ` + "`brave`" + `
+    # stays in the list disabled - it defines the network brave.images
+    # needs (upstream KeyError without it)
+    keep_only:
+      - google cse
+      - google cse images
+      - github
+      - stackoverflow
+      - superuser
+      - askubuntu
+      - mdn
+      - mankier
+      - brave
+      - brave.images
+      - pexels
+      - wikicommons.images
 
 general:
   instance_name: "blip"
@@ -1201,6 +1223,199 @@ func TestUpSettingsCompare(t *testing.T) {
 			moved := !testMtime(t, env.settingsPath()).Equal(old)
 			if moved != tc.wantWrite {
 				t.Fatalf("settings rewritten = %v, want %v (testMtime %v, was %v)", moved, tc.wantWrite, testMtime(t, env.settingsPath()), old)
+			}
+		})
+	}
+}
+
+// testLeadingSpaces is the indentation width of a settings line: the frozen
+// file uses spaces only, so a tab counts as zero here and fails the exact
+// depth checks below.
+func testLeadingSpaces(line string) int {
+	return len(line) - len(strings.TrimLeft(line, " "))
+}
+
+// testKeepOnlyEntries returns the engine names under the
+// `use_default_settings > engines > keep_only` block of the given settings
+// bytes, in file order. It is deliberately depth-exact rather than
+// indentation-blind: `use_default_settings:` must be a top-level mapping key at
+// column 0, `engines:` exactly two spaces under it, `keep_only:` exactly four
+// spaces under that, and each `- name` entry exactly six spaces. SearXNG
+// silently ignores a `keep_only` at any other depth and loads every engine, so
+// a wrongly nested list is an error, not a list.
+func testKeepOnlyEntries(settings []byte) ([]string, error) {
+	lines := strings.Split(string(settings), "\n")
+
+	useLine := -1
+	for i, line := range lines {
+		if line == "use_default_settings:" {
+			useLine = i
+			break
+		}
+	}
+	if useLine < 0 {
+		return nil, fmt.Errorf("no `use_default_settings:` mapping key at column 0")
+	}
+
+	enginesLine := -1
+	for i := useLine + 1; i < len(lines); i++ {
+		line := lines[i]
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if trimmed == "engines:" {
+			if want := 2; testLeadingSpaces(line) != want {
+				return nil, fmt.Errorf("`engines:` is indented %d spaces (line %d), want exactly %d under `use_default_settings:`", testLeadingSpaces(line), i+1, want)
+			}
+			enginesLine = i
+			break
+		}
+		if testLeadingSpaces(line) == 0 {
+			break // another top-level key ends the use_default_settings block
+		}
+	}
+	if enginesLine < 0 {
+		return nil, fmt.Errorf("no `engines:` line two spaces under `use_default_settings:`")
+	}
+
+	keepLine := -1
+	for i := enginesLine + 1; i < len(lines); i++ {
+		line := lines[i]
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if trimmed == "keep_only:" {
+			if want := 4; testLeadingSpaces(line) != want {
+				return nil, fmt.Errorf("`keep_only:` is indented %d spaces (line %d), want exactly %d under `engines:`", testLeadingSpaces(line), i+1, want)
+			}
+			keepLine = i
+			break
+		}
+		if testLeadingSpaces(line) <= 2 {
+			break // another key at the engines level or above ends its block
+		}
+	}
+	if keepLine < 0 {
+		return nil, fmt.Errorf("no `keep_only:` line four spaces under `engines:`")
+	}
+
+	var entries []string
+	for i := keepLine + 1; i < len(lines); i++ {
+		line := lines[i]
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			break // the block has no gaps in the frozen file
+		}
+		if !strings.HasPrefix(trimmed, "- ") {
+			break // the next key closes the block
+		}
+		if want := 6; testLeadingSpaces(line) != want {
+			return nil, fmt.Errorf("keep_only entry %q is indented %d spaces (line %d), want exactly %d", trimmed, testLeadingSpaces(line), i+1, want)
+		}
+		entries = append(entries, strings.TrimPrefix(line, "      - "))
+	}
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("`keep_only:` carries no six-space `- name` entries")
+	}
+	return entries, nil
+}
+
+// testMutateSettings builds a wrong-depth variant of the embedded bytes,
+// failing loudly if the anchor is absent so a variant cannot silently become a
+// copy of the real file.
+func testMutateSettings(t *testing.T, src []byte, old, new string) []byte {
+	t.Helper()
+	if !bytes.Contains(src, []byte(old)) {
+		t.Fatalf("fixture anchor %q is absent; cannot build the wrong-depth variant", old)
+	}
+	return bytes.Replace(src, []byte(old), []byte(new), 1)
+}
+
+// Case (architect job 0173 task 7, D12/D13): the embedded settings bytes carry
+// the frozen keep_only working set — all 12 engines measured green live — and
+// `use_default_settings` is no longer the bare `true` that loads every engine.
+func TestEmbeddedSettingsKeepOnly(t *testing.T) {
+	const bareDefault = "use_default_settings: true"
+	if bytes.Contains(settingsBytes, []byte(bareDefault)) {
+		t.Fatalf("the embedded settings still carry %q; the engines must be pruned through use_default_settings.engines.keep_only", bareDefault)
+	}
+	if !bytes.Contains(settingsBytes, []byte("keep_only:")) {
+		t.Fatal("the embedded settings carry no keep_only list")
+	}
+
+	want := []string{
+		"google cse",
+		"google cse images",
+		"github",
+		"stackoverflow",
+		"superuser",
+		"askubuntu",
+		"mdn",
+		"mankier",
+		"brave",
+		"brave.images",
+		"pexels",
+		"wikicommons.images",
+	}
+	got, err := testKeepOnlyEntries(settingsBytes)
+	if err != nil {
+		t.Fatalf("the embedded settings put keep_only at the wrong depth: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("keep_only carries %d engines %v, want the measured %d %v", len(got), got, len(want), want)
+	}
+	carried := make(map[string]bool, len(got))
+	for _, name := range got {
+		carried[name] = true
+	}
+	measured := make(map[string]bool, len(want))
+	for _, name := range want {
+		measured[name] = true
+		if !carried[name] {
+			t.Fatalf("keep_only omits the measured engine %q (carries %v)", name, got)
+		}
+	}
+	for _, name := range got {
+		if !measured[name] {
+			t.Fatalf("keep_only carries %q, which is not in the measured working set %v", name, want)
+		}
+	}
+
+	// The same assertion must reject the list at any other depth: SearXNG
+	// ignores a wrongly nested keep_only and loads every engine again.
+	wrongDepth := []struct {
+		name     string
+		settings []byte
+	}{
+		{
+			name:     "keep_only at top level",
+			settings: testMutateSettings(t, settingsBytes, "\n    keep_only:\n", "\nkeep_only:\n"),
+		},
+		{
+			name: "keep_only directly under use_default_settings with no engines level",
+			settings: testMutateSettings(t,
+				testMutateSettings(t, settingsBytes, "\n  engines:\n", "\n"),
+				"\n    keep_only:\n", "\n  keep_only:\n"),
+		},
+		{
+			name:     "engines at top level",
+			settings: testMutateSettings(t, settingsBytes, "\n  engines:\n", "\nengines:\n"),
+		},
+		{
+			name:     "keep_only only two spaces deep under engines",
+			settings: testMutateSettings(t, settingsBytes, "\n    keep_only:\n", "\n  keep_only:\n"),
+		},
+		{
+			name:     "entries one level short at four spaces",
+			settings: testMutateSettings(t, settingsBytes, "\n      - google cse\n", "\n    - google cse\n"),
+		},
+	}
+	for _, tc := range wrongDepth {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := testKeepOnlyEntries(tc.settings); err == nil {
+				t.Fatalf("wrong-depth settings were accepted: %s yielded %v, want a nesting error", tc.name, got)
 			}
 		})
 	}

@@ -1,4 +1,22 @@
-use_default_settings: true
+use_default_settings:
+  engines:
+    # pruned to the measured working set (DESIGN §8, DECISIONS
+    # 2026-11-27): every enabled engine probed green live; `brave`
+    # stays in the list disabled - it defines the network brave.images
+    # needs (upstream KeyError without it)
+    keep_only:
+      - google cse
+      - google cse images
+      - github
+      - stackoverflow
+      - superuser
+      - askubuntu
+      - mdn
+      - mankier
+      - brave
+      - brave.images
+      - pexels
+      - wikicommons.images
 
 general:
   instance_name: "blip"
