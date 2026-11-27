@@ -461,7 +461,7 @@ func assemble(preamble string, sections []mdSection, maxChars int) (string, bool
 		// The whole body fits the cap: nothing was dropped or cut.
 		return full, false
 	}
-	r := capCascade(preamble, chunks(sections), maxChars)
+	r := capCascade(preamble, chunks(sections), maxChars, true)
 	return r.content("sections"), r.truncated()
 }
 
@@ -526,7 +526,12 @@ func (r capResult) content(noun string) string {
 // still sit after it; when every item drops and the prefix alone exceeds
 // the cap, the prefix is the remaining oversize item and rides the same
 // cascade. Items are the parts the view joins blank-line separated.
-func capCascade(prefix string, items []string, maxChars int) capResult {
+// firstHeaded says the first item is a section chunk or passage, known to
+// start with a heading line: only such an item's heading line is
+// privileged, so a headless passage's "# " first line is data and is cut
+// like any other line. Callers whose items are section chunks pass true;
+// --for passes the top-ranked passage's own nature.
+func capCascade(prefix string, items []string, maxChars int, firstHeaded bool) capResult {
 	r := capResult{prefix: prefix}
 	whole := func(n int) int { return runeCount(joinParts(prefix, items[:n], "")) }
 
@@ -545,7 +550,7 @@ func capCascade(prefix string, items []string, maxChars int) capResult {
 		// The prefix fits but not even the first item does: cut that item
 		// within. When its heading line alone exceeds the cap it drops
 		// whole, its whole chunk counted.
-		cut, paras, paraChars, tailChars, ok := capCutOne(items[0], func(text string) bool {
+		cut, paras, paraChars, tailChars, ok := capCutOne(items[0], firstHeaded, func(text string) bool {
 			return joinedWidth(prefix, []string{text}) <= maxChars
 		})
 		if ok {
@@ -555,8 +560,9 @@ func capCascade(prefix string, items []string, maxChars int) capResult {
 	default:
 		// Every item drops whole; the prefix is the remaining oversize
 		// item - a headingless body, or the preamble left alone - and is
-		// cut within.
-		cut, paras, paraChars, tailChars, _ := capCutOne(prefix, func(text string) bool {
+		// cut within. The preamble privileges no line, so its cut cannot
+		// fail: the rune level always fits, and ok is discarded as true.
+		cut, paras, paraChars, tailChars, _ := capCutOne(prefix, false, func(text string) bool {
 			return joinedWidth("", []string{text}) <= maxChars
 		})
 		r.prefix = cut
@@ -576,13 +582,21 @@ func capCascade(prefix string, items []string, maxChars int) capResult {
 // code block is atomic at every level: it is never cut inside, so a fence
 // that does not fit drops whole and is counted as a dropped paragraph,
 // leaving the heading line (or only the marker for a headingless body).
-// The heading line an item starts with is never cut: an item whose heading
-// line alone exceeds the cap is dropped whole, ok false. fits reports
+// headed says the item is a section chunk or passage, known to start with
+// a heading line: only then is that line privileged and never cut, so an
+// item whose heading line alone exceeds the cap is dropped whole, ok
+// false. A headingless item - the default view's preamble or a --for
+// preamble passage - privileges no line: a first line that looks like a
+// heading is data, cut like any other line, so nothing can vanish. Every
+// item rides the one cascade: paragraphs, then whole lines, then runes,
+// the rune level only when not even one whole line fits. fits reports
 // whether a candidate item text fits the cap.
-func capCutOne(text string, fits func(string) bool) (kept string, paras, paraChars, tailChars int, ok bool) {
+func capCutOne(text string, headed bool, fits func(string) bool) (kept string, paras, paraChars, tailChars int, ok bool) {
 	heading, body := "", text
-	if line, rest, isHeading := splitHeadingLine(text); isHeading {
-		heading, body = line, rest
+	if headed {
+		if line, rest, isHeading := splitHeadingLine(text); isHeading {
+			heading, body = line, rest
+		}
 	}
 	join := func(blocks []string) string {
 		parts := make([]string, 0, len(blocks)+1)

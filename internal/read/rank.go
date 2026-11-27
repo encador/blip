@@ -25,11 +25,14 @@ const (
 
 // passage is one rankable --for chunk: its text (the heading line
 // included when it has a parent) and the parent outline entry the
-// payload reports. Chunks are built in document order, which is the
-// tie-break the rank keeps.
+// payload reports. headed says the text starts with a section's heading
+// line: a section passage carries it, a preamble passage is headless, so
+// its first line is data even when it opens with "# ". Chunks are built
+// in document order, which is the tie-break the rank keeps.
 type passage struct {
 	text   string
 	parent Section
+	headed bool
 }
 
 // passageChunks splits the extraction artifact into rankable passages in
@@ -45,7 +48,7 @@ func passageChunks(ex *extraction) []passage {
 	}
 	for i, s := range ex.sections {
 		for _, text := range sectionPassages(s.chunk) {
-			out = append(out, passage{text: text, parent: ex.outline[i]})
+			out = append(out, passage{text: text, parent: ex.outline[i], headed: true})
 		}
 	}
 	return out

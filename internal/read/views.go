@@ -195,7 +195,7 @@ func sectionPayload(ex *extraction, args []string, rawURL string, fr *FetchResul
 		chosen = append(chosen, i)
 		parts = append(parts, ex.sections[i].chunk)
 	}
-	r := capCascade("", parts, maxChars)
+	r := capCascade("", parts, maxChars, true)
 
 	doc := ex.document(rawURL, fr)
 	sections := make([]Section, len(r.parts))
@@ -244,7 +244,10 @@ func forPayload(ex *extraction, rawURL string, fr *FetchResult, query string, ma
 	for i, p := range ranked {
 		parts[i] = p.text
 	}
-	r := capCascade("", parts, maxChars)
+	// The first item is the one the cascade cuts within, so its nature - a
+	// section passage carries its heading line, a headless preamble passage
+	// does not - decides whether a "# " first line is privileged.
+	r := capCascade("", parts, maxChars, ranked[0].headed)
 
 	doc := ex.document(rawURL, fr)
 	sections := make([]Section, len(r.parts))

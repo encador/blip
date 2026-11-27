@@ -57,10 +57,23 @@ type extraction struct {
 	links    []Link
 }
 
-// buildExtraction runs the fetch-to-model pipeline: decode, the hostile
-// page pre-scan, readability, the body thresholds, then the section split
-// and the main-content links.
+// buildExtraction runs the fetch-to-model pipeline. The branch keys on the
+// response's declared media type before any HTML work (DESIGN §7):
+// text/html, application/xhtml+xml and absent or unrecognized values keep
+// the HTML pipeline below, the remaining text/* types and application/json
+// take the verbatim passthrough, and every other media type is refused.
 func buildExtraction(fr *FetchResult) (*extraction, error) {
+	mediaType := declaredMediaType(fr.ContentType)
+	if !htmlMediaType(mediaType) {
+		if passthroughMediaType(mediaType) {
+			return buildPassthrough(fr, mediaType)
+		}
+		return nil, &Error{
+			Code:    CodeUnsupportedType,
+			Message: fmt.Sprintf("read does not extract the media type %q", mediaType),
+		}
+	}
+
 	decoded := decodeBody(fr)
 
 	// Hostile-page pre-scan: too many start tags is too_large before any
@@ -105,6 +118,82 @@ func buildExtraction(fr *FetchResult) (*extraction, error) {
 	}
 
 	preamble, raw := splitSections(markdown)
+	sections := sectionModel(raw)
+
+	return &extraction{
+		meta:     meta,
+		preamble: preamble,
+		sections: raw,
+		outline:  sections,
+		links:    articleLinks(article.Node, pageURL),
+	}, nil
+}
+
+// declaredMediaType returns the media type the response declares: the
+// Content-Type up to its first parameter separator, trimmed and lowercased
+// (DESIGN §7). A header that is not a media type at all is returned as-is
+// and classified unrecognized by htmlMediaType.
+func declaredMediaType(contentType string) string {
+	if i := strings.IndexByte(contentType, ';'); i >= 0 {
+		contentType = contentType[:i]
+	}
+	return strings.ToLower(strings.TrimSpace(contentType))
+}
+
+// htmlMediaType reports whether the declared media type keeps the HTML
+// pipeline: text/html, application/xhtml+xml, an absent header, and an
+// unrecognized value - one that carries no "/" and so is not a media type
+// (DESIGN §7).
+func htmlMediaType(mediaType string) bool {
+	switch mediaType {
+	case "", "text/html", "application/xhtml+xml":
+		return true
+	}
+	return !strings.Contains(mediaType, "/")
+}
+
+// passthroughMediaType reports whether a media type read emits verbatim:
+// every other text/* type plus application/json (DESIGN §7). Only called
+// with a type htmlMediaType already excluded, so text/html never lands
+// here.
+func passthroughMediaType(mediaType string) bool {
+	return strings.HasPrefix(mediaType, "text/") || mediaType == "application/json"
+}
+
+// buildPassthrough is the verbatim branch (DESIGN §7): the body is
+// charset-decoded and emitted as it arrived - no start-tag guard, no HTML
+// parse, no readability, no html2md escaping - with empty front matter and
+// no links. text/markdown (and text/x-markdown) additionally feeds its own
+// ATX headings into the section model, so --outline and --section work on
+// raw markdown. The body thresholds do not fire here: no script can exist
+// in a non-HTML body, so only a body with no text at all is empty.
+func buildPassthrough(fr *FetchResult, mediaType string) (*extraction, error) {
+	decoded := decodeBody(fr)
+	if strings.TrimSpace(string(decoded)) == "" {
+		return nil, &Error{Code: CodeEmpty, Message: "nothing extractable on the page"}
+	}
+	ex := &extraction{meta: pageInfo{}, links: []Link{}}
+	switch mediaType {
+	case "text/markdown", "text/x-markdown":
+		ex.preamble, ex.sections = splitSections(string(decoded))
+		ex.outline = sectionModel(ex.sections)
+	default:
+		// The body rides the cap cascade as the headingless preamble, as
+		// written but for its terminating newlines: joinParts adds the one
+		// newline every content payload carries, so no line changes.
+		ex.preamble = strings.TrimRight(string(decoded), "\n")
+		// No heading can exist in a non-markdown body, so the outline is
+		// the always-present empty list rather than the nil slice that
+		// would marshal as null (DESIGN §7 document model).
+		ex.outline = []Section{}
+	}
+	return ex, nil
+}
+
+// sectionModel builds the outline entries for the split chunks: ids unique
+// within the run, the heading level and plain-text title, and the chunk's
+// char count.
+func sectionModel(raw []mdSection) []Section {
 	sections := make([]Section, len(raw))
 	ids := newIDSink()
 	for i, s := range raw {
@@ -115,14 +204,7 @@ func buildExtraction(fr *FetchResult) (*extraction, error) {
 			Chars: runeCount(s.chunk),
 		}
 	}
-
-	return &extraction{
-		meta:     meta,
-		preamble: preamble,
-		sections: raw,
-		outline:  sections,
-		links:    articleLinks(article.Node, pageURL),
-	}, nil
+	return sections
 }
 
 // document is the payload shell every view fills in: the metadata, the

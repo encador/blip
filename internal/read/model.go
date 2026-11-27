@@ -43,6 +43,10 @@ type Document struct {
 const (
 	CodeNeedsJS = "needs_js"
 	CodeEmpty   = "empty"
+	// CodeUnsupportedType is a media type read does not extract: led by
+	// application/pdf and covering images, video and octet-stream, exit 5;
+	// the message names the media type and never the body (DESIGN §7).
+	CodeUnsupportedType = "unsupported_type"
 )
 
 // View failure codes (DESIGN §7 taxonomy, DECISIONS 2026-11-25).

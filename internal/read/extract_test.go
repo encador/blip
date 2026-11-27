@@ -3323,3 +3323,864 @@ func TestExtractTwoSectionsExactlyAtCap(t *testing.T) {
 		t.Fatalf("chars %d, want the measured 136: the 101-rune kept section, the join and the marker line, respecting cap 212 plus the marker", one.Chars)
 	}
 }
+
+// --- M8 task 2: the content-type branch (DESIGN §7 content-types block,
+// DECISIONS 2026-11-27; architect job 0173, task 2). The branch keys on
+// the response's declared media type - the Content-Type up to ";",
+// trimmed, lowercased. Every fixture below was measured through the real
+// pipeline (read.Extract / read.ExtractView on a constructed FetchResult)
+// before pinning, and each case comment carries that measurement. Cases 1
+// to 6 pin behaviour the branch does not have yet - today every body goes
+// through the HTML pipeline - and fail for that reason; the HTML
+// regressions (case 7's new explicit branch case), the absent
+// Content-Type case (case 8) and the two body-threshold cases pin
+// behaviour that exists today and must stay green. Two follow-up pins
+// extend the same contract: application/octet-stream joins the refusal
+// class, and a header that is not a syntactically valid media type (no
+// "/") is unrecognized and keeps the HTML pipeline. ---
+
+// unsupportedTypeCode is the DESIGN §7 taxonomy code for a media type read
+// does not extract. It becomes read.CodeUnsupportedType when the writer
+// lands that constant in internal/read/model.go; pinning the taxonomy
+// string keeps this suite compiling and running, so the refusal cases fail
+// on behaviour rather than on a missing identifier. The exit-5 mapping is
+// the CLI's and is not pinned here.
+const unsupportedTypeCode = "unsupported_type"
+
+// checkBodyVerbatim fails unless content carries exactly the body's lines,
+// in order, byte for byte - trailing spaces and blank lines included. The
+// one permitted difference is the body's terminating newline, which every
+// content payload of the pipeline carries (joinParts): a writer that
+// emits the body with or without its own final newline passes either way,
+// one that reflows, escapes or trims a line does not.
+func checkBodyVerbatim(t *testing.T, doc *read.Document, body string) {
+	t.Helper()
+	want := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
+	got := strings.Split(strings.TrimSuffix(doc.Content, "\n"), "\n")
+	if len(got) != len(want) {
+		t.Fatalf("content has %d lines, want the body's %d verbatim: %s", len(got), len(want), shortContent(doc.Content))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("content line %d is %q, want the body's line verbatim %q", i+1, got[i], want[i])
+		}
+	}
+	if doc.Chars != len([]rune(doc.Content)) {
+		t.Fatalf("chars %d, want the rune count of content (%d)", doc.Chars, len([]rune(doc.Content)))
+	}
+}
+
+// plainHardBreakBody is the case 1 fixture: 196 runes over six lines, with
+// hard line breaks, a blank line, a literal "#" line, underscores,
+// brackets and braces, trailing spaces and a backslash plus literal ticks.
+const plainHardBreakBody = "Release notes for the plain endpoint.\n" +
+	"\n" +
+	"# not a heading: this line stays literal\n" +
+	"config_load takes a[b] and c{d} unchanged\n" +
+	"trailing spaces survive here   \n" +
+	"last line with a backslash \\ and a `tick`\n"
+
+func TestExtractContentTypePlainVerbatim(t *testing.T) {
+	// Case 1: a text/plain body with hard line breaks passes through
+	// verbatim. Measured pre-fix through the HTML pipeline, the body is
+	// reflowed into one 197-rune line carrying markdown escapes
+	// ("config\_load takes a\[b]", "a \`tick\`"); the passthrough branch
+	// emits the 196-rune body as written, newlines and escapes untouched,
+	// with title and lang empty and the response's Content-Type echoed.
+	doc, err := read.Extract("http://example.org/plain", pageResult(plainHardBreakBody, "text/plain; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a text/plain body must extract: %v", err)
+	}
+	for _, escaped := range []string{"\\#", "\\[", "\\_", "\\`"} {
+		if strings.Contains(doc.Content, escaped) {
+			t.Fatalf("content %s carries the markdown escape %q: the passthrough branch escapes nothing", shortContent(doc.Content), escaped)
+		}
+	}
+	if doc.Title != "" || doc.Lang != "" {
+		t.Fatalf("title %q / lang %q, want both empty: a passthrough body has no document metadata", doc.Title, doc.Lang)
+	}
+	if doc.ContentType != "text/plain; charset=utf-8" {
+		t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+	}
+	if doc.Truncated {
+		t.Fatalf("a 196-rune body under the 20000 default is not truncated: %d chars", doc.Chars)
+	}
+	// Only text/markdown feeds its own ATX headings into the section model,
+	// so the literal "#" line above never becomes a section.
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: a text/plain body's heading-looking lines are not sections", doc.Outline)
+	}
+	checkBodyVerbatim(t, doc, plainHardBreakBody)
+}
+
+// plainCascadeParagraphs is the case 2 fixture's five blank-line separated
+// paragraphs, measured 159, 160, 202, 160 and 139 runes; joined with four
+// blank-line joins and the terminating newline the body is 829 runes.
+func plainCascadeParagraphs() []string {
+	return []string{
+		"Alfa paragraph carries " + strings.Repeat("alpha ", 20) + "and closes here.",
+		"Bravo paragraph carries " + strings.Repeat("bravo ", 20) + "and closes here.",
+		"Charlie paragraph carries " + strings.Repeat("charlie ", 20) + "and closes here.",
+		"Delta paragraph carries " + strings.Repeat("delta ", 20) + "and closes here.",
+		"Echo paragraph carries " + strings.Repeat("echo ", 20) + "and closes here.",
+	}
+}
+
+// plainCascadeBody is those paragraphs as a text/plain body would carry
+// them: paragraph, blank line, paragraph, ..., terminating newline.
+func plainCascadeBody() string {
+	return strings.Join(plainCascadeParagraphs(), "\n\n") + "\n"
+}
+
+func TestExtractContentTypePlainCapCascade(t *testing.T) {
+	// Case 2: a text/plain body over --max-chars rides the task-1
+	// paragraph cascade. Measured through the pipeline on the same body as
+	// a headingless HTML analogue (its markdown is exactly this body), a
+	// 400-char cap keeps the leading two paragraphs (159 + 2 + 160 = 321
+	// joined), drops the trailing three whole (202 + 160 + 139 = 501
+	// runes) and emits 358 runes counting the join and the marker; the
+	// measured content is pinned exactly below.
+	doc, err := read.Extract("http://example.org/plain-cap", pageResult(plainCascadeBody(), "text/plain; charset=utf-8"), 400)
+	if err != nil {
+		t.Fatalf("an over-cap text/plain body must extract: %v", err)
+	}
+	if !doc.Truncated {
+		t.Fatal("the body exceeds the 400-char cap and must be marked truncated")
+	}
+	for _, kept := range []string{"Alfa paragraph carries", "Bravo paragraph carries"} {
+		if !strings.Contains(doc.Content, kept) {
+			t.Fatalf("content %s must keep the leading paragraph %q", shortContent(doc.Content), kept)
+		}
+	}
+	for _, dropped := range []string{"Charlie paragraph carries", "Delta paragraph carries", "Echo paragraph carries"} {
+		if strings.Contains(doc.Content, dropped) {
+			t.Fatalf("content %s must drop the trailing paragraph %q whole", shortContent(doc.Content), dropped)
+		}
+	}
+	m := markerMatch(t, reItemsMarker, doc.Content, "whole-paragraph marker")
+	if m[1] != "3" || m[2] != "paragraphs" || m[3] != "501" {
+		t.Fatalf("marker counts %s %s of %s chars, want the 3 omitted paragraphs' 501 runes", m[1], m[2], m[3])
+	}
+	checkCapBound(t, doc, 400)
+	want := strings.Join(plainCascadeParagraphs()[:2], "\n\n") + "\n\n… 3 paragraphs omitted (501 chars)\n"
+	if doc.Content != want {
+		t.Fatalf("content %s, want the measured cascade output %s", shortContent(doc.Content), shortContent(want))
+	}
+}
+
+// markdownGuide is the case 3 fixture: ATX headings at two levels, prose
+// with inline code, underscores, brackets and parens, and one fenced code
+// block with a blank line inside it. 201 runes measured.
+const markdownGuide = "# Guide\n\n" +
+	"Intro prose for the guide with `inline code` and a_b underscores.\n\n" +
+	"## Setup\n\n" +
+	"Run handlers[i](request) then pass --max-chars=400 to the tool.\n\n" +
+	"## Fences\n\n" +
+	"```go\n" +
+	"code line one\n" +
+	"\n" +
+	"code line two\n" +
+	"```\n"
+
+// The raw ATX chunks splitSections produces from markdownGuide - each
+// heading line through to the next heading line, trimmed (measured 74, 73
+// and 49 runes).
+const (
+	mdGuideChunk  = "# Guide\n\nIntro prose for the guide with `inline code` and a_b underscores."
+	mdSetupChunk  = "## Setup\n\nRun handlers[i](request) then pass --max-chars=400 to the tool."
+	mdFencesChunk = "## Fences\n\n```go\ncode line one\n\ncode line two\n```"
+)
+
+func TestExtractContentTypeMarkdownModel(t *testing.T) {
+	// Case 3, first half: text/markdown feeds its own ATX headings into the
+	// section model, so the outline is populated from the raw body and the
+	// body itself is emitted verbatim, unescaped. Measured pre-fix through
+	// the HTML pipeline, the outline is empty and the content is one
+	// escaped line ("\# Guide ... \`inline code\` ... a\_b ... ## Setup ...
+	// handlers\[i](request) ...").
+	doc, err := read.Extract("http://example.org/md", pageResult(markdownGuide, "text/markdown; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a text/markdown body must extract: %v", err)
+	}
+	want := []read.Section{
+		{ID: "guide", Level: 1, Title: "Guide", Chars: 74},
+		{ID: "setup", Level: 2, Title: "Setup", Chars: 73},
+		{ID: "fences", Level: 2, Title: "Fences", Chars: 49},
+	}
+	if len(doc.Outline) != len(want) {
+		t.Fatalf("outline %v, want the three raw headings %v", doc.Outline, want)
+	}
+	for i := range want {
+		if doc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		}
+	}
+	// The fence is atomic: its inner blank line splits nothing, both code
+	// lines sit inside the one fences chunk, and the body keeps exactly its
+	// one opening and one closing run.
+	if strings.Count(doc.Content, "```") != 2 {
+		t.Fatalf("content %s carries %d fence runs, want the one opening and one closing run", shortContent(doc.Content), strings.Count(doc.Content, "```"))
+	}
+	if doc.Title != "" || doc.Lang != "" {
+		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
+	}
+	if doc.Truncated {
+		t.Fatalf("a 201-rune body under the default cap is not truncated: %d chars", doc.Chars)
+	}
+	checkBodyVerbatim(t, doc, markdownGuide)
+}
+
+// contentTypedSectionView is sectionView with the fixture's own
+// Content-Type: the markdown passthrough branch keys on it.
+func contentTypedSectionView(t *testing.T, body, contentType string, args []string, maxChars int) *read.Document {
+	t.Helper()
+	doc, err := read.ExtractView("http://example.org/page", pageResult(body, contentType), read.View{Kind: read.ViewSection, Sections: args}, maxChars)
+	if err != nil {
+		t.Fatalf("the section view must succeed on %s: %v", contentType, err)
+	}
+	return doc
+}
+
+func TestExtractContentTypeMarkdownSection(t *testing.T) {
+	// Case 3, second half: --section addresses the raw markdown's headings
+	// and returns that heading's section text verbatim, unescaped - the
+	// fence section whole (its 49-rune chunk plus the payload's newline),
+	// its inner blank line and both code lines intact.
+	doc := contentTypedSectionView(t, markdownGuide, "text/markdown; charset=utf-8", []string{"fences"}, 0)
+
+	if len(doc.Sections) != 1 || doc.Sections[0] != (read.Section{ID: "fences", Level: 2, Title: "Fences", Chars: 49}) {
+		t.Fatalf("sections %v, want the one fences entry with the measured 49-rune chunk", doc.Sections)
+	}
+	if doc.Content != mdFencesChunk+"\n" {
+		t.Fatalf("content %q, want the fence section verbatim %q", doc.Content, mdFencesChunk+"\n")
+	}
+	if doc.Truncated {
+		t.Fatal("a 50-rune section payload is not truncated")
+	}
+
+	// The setup section keeps its brackets and parens as written: the
+	// passthrough branch runs no html2md escaping.
+	setup := contentTypedSectionView(t, markdownGuide, "text/markdown; charset=utf-8", []string{"setup"}, 0)
+	if setup.Content != mdSetupChunk+"\n" {
+		t.Fatalf("content %q, want the setup section verbatim %q", setup.Content, mdSetupChunk+"\n")
+	}
+	if strings.Contains(setup.Content, "\\[") || strings.Contains(setup.Content, "\\(") {
+		t.Fatalf("content %q carries html2md escapes: the markdown branch emits the body unescaped", setup.Content)
+	}
+
+	// The guide chunk is the preamble-free first section, heading included.
+	guide := contentTypedSectionView(t, markdownGuide, "text/markdown; charset=utf-8", []string{"guide"}, 0)
+	if guide.Content != mdGuideChunk+"\n" {
+		t.Fatalf("content %q, want the guide section verbatim %q", guide.Content, mdGuideChunk+"\n")
+	}
+}
+
+// jsonConfigBody is the case 4 fixture: 128 runes over six lines of
+// pretty-printed JSON with underscores, brackets, braces and colons.
+const jsonConfigBody = `{
+  "config_load": ["alpha", "beta"],
+  "max_chars": 400,
+  "nested_value": {"inner_key": true},
+  "snake_case_name": "a_b_c"
+}
+`
+
+func TestExtractContentTypeJSONVerbatim(t *testing.T) {
+	// Case 4: application/json passes through verbatim. Measured pre-fix
+	// through the HTML pipeline, the body is reflowed into one 129-rune line
+	// with every key escaped ("config\_load", "\[\"alpha\", \"beta\"]"); the
+	// passthrough branch emits the 128-rune body as written, underscores,
+	// brackets, braces and newlines untouched.
+	doc, err := read.Extract("http://example.org/config.json", pageResult(jsonConfigBody, "application/json"), 0)
+	if err != nil {
+		t.Fatalf("an application/json body must extract: %v", err)
+	}
+	for _, line := range []string{
+		`  "config_load": ["alpha", "beta"],`,
+		`  "nested_value": {"inner_key": true},`,
+		`  "snake_case_name": "a_b_c"`,
+	} {
+		if !strings.Contains(doc.Content, line) {
+			t.Fatalf("content %s must carry the line %q verbatim", shortContent(doc.Content), line)
+		}
+	}
+	if strings.Contains(doc.Content, `\_`) || strings.Contains(doc.Content, `\[`) {
+		t.Fatalf("content %s carries markdown escapes: JSON keys and arrays are data, not markdown", shortContent(doc.Content))
+	}
+	if doc.Title != "" || doc.Lang != "" {
+		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
+	}
+	if doc.ContentType != "application/json" {
+		t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+	}
+	if doc.Truncated {
+		t.Fatalf("a 128-rune body under the default cap is not truncated: %d chars", doc.Chars)
+	}
+	// The six-line body keeps all six lines: newlines are data here.
+	checkBodyVerbatim(t, doc, jsonConfigBody)
+}
+
+// pdfBody is the case 5 fixture: a minimal PDF header and objects with a
+// sentinel no payload may carry (44 runes).
+const pdfBody = "%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\nPDFBODYSENTINEL\n%%EOF\n"
+
+func TestExtractContentTypePDFRefused(t *testing.T) {
+	// Case 5: application/pdf is refused with the taxonomy's unsupported_type
+	// code (the exit-5 class; the CLI exit map is the writer's). Measured
+	// pre-fix, the HTML pipeline extracts the PDF as prose - 79 runes with
+	// "&lt;&lt; /Type /Catalog &gt;&gt;" - so today the case fails on the
+	// missing refusal, not on a missing identifier.
+	doc, err := read.Extract("http://example.org/paper.pdf", pageResult(pdfBody, "application/pdf"), 0)
+	if err == nil {
+		t.Fatalf("a PDF must be refused, measured payload %s", shortContent(doc.Content))
+	}
+	rerr := fetchErr(t, err)
+	if rerr.Code != unsupportedTypeCode {
+		t.Fatalf("code %q, want the unsupported_type taxonomy code", rerr.Code)
+	}
+	if !strings.Contains(rerr.Message, "application/pdf") {
+		t.Fatalf("message %q, want the media type application/pdf named", rerr.Message)
+	}
+	if doc != nil {
+		t.Fatalf("a refused media type yields no payload, got %s", shortContent(doc.Content))
+	}
+	if strings.Contains(rerr.Message, "PDFBODYSENTINEL") {
+		t.Fatalf("message %q carries body bytes: a refusal reports the media type, never the body", rerr.Message)
+	}
+}
+
+// pngBody is the case 6 fixture: the PNG signature followed by a sentinel
+// no payload may carry.
+var pngBody = []byte("\x89PNG\r\n\x1a\nPNGBODYSENTINEL")
+
+func TestExtractContentTypeImageRefused(t *testing.T) {
+	// Case 6: image/png is refused with the same unsupported_type code.
+	// Measured pre-fix, the HTML pipeline hands back the decoded bytes as
+	// content ("‰PNG \x1a PNGBODYSENTINEL", 23 runes).
+	doc, err := read.Extract("http://example.org/pic.png", &read.FetchResult{
+		FinalURL:    "http://example.org/pic.png",
+		Status:      200,
+		ContentType: "image/png",
+		Body:        pngBody,
+	}, 0)
+	if err == nil {
+		t.Fatalf("an image must be refused, measured payload %s", shortContent(doc.Content))
+	}
+	rerr := fetchErr(t, err)
+	if rerr.Code != unsupportedTypeCode {
+		t.Fatalf("code %q, want the unsupported_type taxonomy code", rerr.Code)
+	}
+	if !strings.Contains(rerr.Message, "image/png") {
+		t.Fatalf("message %q, want the media type image/png named", rerr.Message)
+	}
+	if doc != nil {
+		t.Fatalf("a refused media type yields no payload, got %s", shortContent(doc.Content))
+	}
+	if strings.Contains(rerr.Message, "PNGBODYSENTINEL") {
+		t.Fatalf("message %q carries body bytes: a refusal reports the media type, never the body", rerr.Message)
+	}
+}
+
+// octetStreamBody is the follow-up fixture: opaque bytes with a control
+// prefix and a sentinel no refusal message may echo.
+var octetStreamBody = []byte("\x00\x01\x02OCTETBODYSENTINEL\xff\xfe")
+
+func TestExtractContentTypeOctetStreamRefused(t *testing.T) {
+	// Follow-up pin: DESIGN §7's taxonomy row leads unsupported_type with
+	// application/pdf and covers images, video and octet-stream, so the
+	// generic binary type is in the refusal class even though it is a
+	// syntactically valid media type. Measured pre-fix, the HTML pipeline
+	// extracts it anyway - 22 runes of decoded bytes
+	// ("\x01\x02OCTETBODYSENTINELÿþ") - so today the case fails on the
+	// missing refusal, not on a missing identifier.
+	doc, err := read.Extract("http://example.org/blob", &read.FetchResult{
+		FinalURL:    "http://example.org/blob",
+		Status:      200,
+		ContentType: "application/octet-stream",
+		Body:        octetStreamBody,
+	}, 0)
+	if err == nil {
+		t.Fatalf("an application/octet-stream body must be refused, measured payload %s", shortContent(doc.Content))
+	}
+	rerr := fetchErr(t, err)
+	if rerr.Code != unsupportedTypeCode {
+		t.Fatalf("code %q, want the unsupported_type taxonomy code", rerr.Code)
+	}
+	if !strings.Contains(rerr.Message, "application/octet-stream") {
+		t.Fatalf("message %q, want the media type application/octet-stream named", rerr.Message)
+	}
+	if doc != nil {
+		t.Fatalf("a refused media type yields no payload, got %s", shortContent(doc.Content))
+	}
+	if strings.Contains(rerr.Message, "OCTETBODYSENTINEL") {
+		t.Fatalf("message %q carries body bytes: a refusal reports the media type, never the body", rerr.Message)
+	}
+}
+
+// htmlBranchPage is the case 7 fixture: a heading and a link, so the HTML
+// branch's markdown output differs from its verbatim bytes.
+const htmlBranchPage = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Parsed Page</title></head>
+<body><article><h2>Rendered Heading</h2>
+<p>Read the <a href="http://example.org/docs">docs</a> for the whole story and enough prose to pass the threshold measure.</p>
+</article></body></html>`
+
+func TestExtractContentTypeHTMLBranchParses(t *testing.T) {
+	// Case 7: text/html keeps parsing rather than passing through. Measured
+	// through the pipeline, this body's 130-rune content is the markdown
+	// rendering - the h2 as an ATX heading and the anchor as an inline link
+	// with its resolved target - never the page's verbatim bytes.
+	doc, err := read.Extract("http://example.org/html", pageResult(htmlBranchPage, "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a text/html body must extract: %v", err)
+	}
+	want := "## Rendered Heading\n\nRead the [docs](http://example.org/docs) for the whole story and enough prose to pass the threshold measure.\n"
+	if doc.Content != want {
+		t.Fatalf("content %s, want the HTML branch's markdown rendering %s", shortContent(doc.Content), shortContent(want))
+	}
+	if strings.Contains(doc.Content, "<h2>") || strings.Contains(doc.Content, "<a href") {
+		t.Fatalf("content %s carries raw markup: the HTML branch parses, it does not pass through", shortContent(doc.Content))
+	}
+	if len(doc.Outline) != 1 || doc.Outline[0] != (read.Section{ID: "rendered-heading", Level: 2, Title: "Rendered Heading", Chars: 129}) {
+		t.Fatalf("outline %v, want the parsed heading as a 129-rune section", doc.Outline)
+	}
+	if doc.Title != "Parsed Page" || doc.Lang != "en" {
+		t.Fatalf("title %q / lang %q, want the parsed document metadata", doc.Title, doc.Lang)
+	}
+}
+
+func TestExtractContentTypeAbsentKeepsHTML(t *testing.T) {
+	// Case 8: no Content-Type header. The absent type keeps today's HTML
+	// pipeline: with the echoed header zeroed, the payload is byte-identical
+	// to the same page declared text/html.
+	withType, err := read.Extract("http://example.org/page", pageResult(simplePage, "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("the declared HTML page must extract: %v", err)
+	}
+	absent, err := read.Extract("http://example.org/page", pageResult(simplePage, ""), 0)
+	if err != nil {
+		t.Fatalf("a page with no Content-Type must extract: %v", err)
+	}
+	if absent.ContentType != "" {
+		t.Fatalf("content_type %q, want the empty header echoed as absent", absent.ContentType)
+	}
+	// The one field the two runs cannot share is the echoed header itself.
+	a, b := *withType, *absent
+	a.ContentType, b.ContentType = "", ""
+	ab, merr := json.Marshal(a)
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	bb, merr := json.Marshal(b)
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	if string(ab) != string(bb) {
+		t.Fatalf("the absent type drifted from the HTML pipeline:\n%s\n%s", ab, bb)
+	}
+	if len(absent.Outline) != 2 || absent.Outline[0].ID != "service" || absent.Outline[1].ID != "usage" {
+		t.Fatalf("outline %v, want the page parsed into its two sections", absent.Outline)
+	}
+}
+
+func TestExtractContentTypeUnrecognizedKeepsHTML(t *testing.T) {
+	// Follow-up pin: a Content-Type that is not a syntactically valid media
+	// type (no "/", so the header cannot be parsed as one) is
+	// "unrecognized" in DESIGN §7's sense and keeps today's HTML pipeline
+	// rather than refusing. Measured today, the page declared
+	// "garbageheader" yields the same 182-rune HTML payload as the same
+	// page with no Content-Type - title "Sample Page", lang "en", outline
+	// service/usage - differing only in the echoed header.
+	garbage, err := read.Extract("http://example.org/page", pageResult(simplePage, "garbageheader"), 0)
+	if err != nil {
+		t.Fatalf("a page with an invalid Content-Type must extract, not refuse: %v", err)
+	}
+	absent, err := read.Extract("http://example.org/page", pageResult(simplePage, ""), 0)
+	if err != nil {
+		t.Fatalf("a page with no Content-Type must extract: %v", err)
+	}
+	if garbage.ContentType != "garbageheader" {
+		t.Fatalf("content_type %q, want the declared header echoed as it arrived", garbage.ContentType)
+	}
+	// The one field the two runs cannot share is the echoed header itself.
+	a, b := *garbage, *absent
+	a.ContentType, b.ContentType = "", ""
+	ab, merr := json.Marshal(a)
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	bb, merr := json.Marshal(b)
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	if string(ab) != string(bb) {
+		t.Fatalf("the invalid header drifted from the HTML pipeline:\n%s\n%s", ab, bb)
+	}
+	if len(garbage.Outline) != 2 || garbage.Outline[0].ID != "service" || garbage.Outline[1].ID != "usage" {
+		t.Fatalf("outline %v, want the page parsed into its two sections", garbage.Outline)
+	}
+}
+
+func TestExtractContentTypePlainSkipsBodyThresholds(t *testing.T) {
+	// DESIGN §7: the body thresholds do not fire in the passthrough branch -
+	// no script can exist there - so a 11-rune text/plain body is prose, not
+	// empty, and its title and lang stay empty. (This case passes pre-fix
+	// through the HTML pipeline by coincidence of the fixture's shape; it is
+	// a regression pin on the contract's threshold sentence.)
+	doc, err := read.Extract("http://example.org/short", pageResult("tiny notes\n", "text/plain; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a short text/plain body must not be refused: %v", err)
+	}
+	if doc.Content != "tiny notes\n" {
+		t.Fatalf("content %q, want the short body verbatim", doc.Content)
+	}
+	if doc.Title != "" || doc.Lang != "" {
+		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
+	}
+}
+
+func TestExtractContentTypeEmptyBodyRefused(t *testing.T) {
+	// DESIGN §7: an empty passthrough body stays empty - there is no text to
+	// hand back, and the threshold sentence does not turn it into content.
+	_, err := read.Extract("http://example.org/void", pageResult("", "text/plain; charset=utf-8"), 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeEmpty {
+		t.Fatalf("code %q, want empty for an empty passthrough body", rerr.Code)
+	}
+}
+
+// --- M8 content-type follow-up pins (reviewer audit on the landed branch).
+// Four corners of the verbatim branch measured through the real
+// read.Extract / read.ExtractView: a plain body whose first line opens with
+// "# " must stay data through the cap cascade (twice over), the empty
+// outline must marshal as [] for the non-markdown types, and a header with
+// whitespace, uppercase and a parameter must still select the markdown
+// branch. Cases F1-F3 fail on the branch as landed; F4 is a normalization
+// pin that already passes. ---
+
+// plainHashLineOverCapBody is the F1 fixture: a text/plain body whose first
+// line opens with "# " and is 318 runes long - over the 40-char cap - then
+// a blank line and a 23-rune second paragraph.
+var plainHashLineOverCapBody = "# PLAINHASHPREFIX " + strings.Repeat("data ", 60) + "\n\nshort closing paragraph\n"
+
+func TestExtractContentTypePlainHashLineOverCap(t *testing.T) {
+	// F1: a text/plain first line opening with "# " is data, never a section
+	// heading. Measured on the landed branch at a 40-char cap: content "",
+	// chars 0, truncated false - the whole body vanishes because the
+	// heading line alone exceeds the cap. The contract keeps the first
+	// line's leading bytes, marks the payload truncated and counts the
+	// omission.
+	doc, err := read.Extract("http://example.org/plain-hash", pageResult(plainHashLineOverCapBody, "text/plain; charset=utf-8"), 40)
+	if err != nil {
+		t.Fatalf("a text/plain body must extract, not refuse: %v", err)
+	}
+	if doc.Content == "" {
+		t.Fatal("content is empty: a plain body's \"# \" line is data, so nothing may vanish")
+	}
+	if !doc.Truncated {
+		t.Fatal("the 318-rune first line exceeds the 40-char cap; truncated must be true")
+	}
+	if !strings.HasPrefix(doc.Content, "# PLAINHASHPREFIX") {
+		t.Fatalf("content %s must keep the first line's leading bytes: the line is data, not a section heading", shortContent(doc.Content))
+	}
+	marker := markerRegion(doc.Content)
+	if marker == "" {
+		t.Fatalf("content %s carries no marker counting the omitted chars", shortContent(doc.Content))
+	}
+	if !regexp.MustCompile(`\d+ chars`).MatchString(marker) {
+		t.Fatalf("marker %q carries no omitted-char count", marker)
+	}
+	checkCapBound(t, doc, 40)
+}
+
+// plainHashSingleNewlineBody is the F2 fixture: a text/plain body of three
+// single-newline lines whose first line opens with "# ". The first line is
+// 20 runes, the second 17 and the third 16; the 40-char cap admits the
+// first two joined at their own newline (38 runes).
+const plainHashSingleNewlineBody = "# plain heading line\nsecond plain line\nthird plain line\n"
+
+func TestExtractContentTypePlainHashSingleNewlineCap(t *testing.T) {
+	// F2: the line cut must keep the body's own lines byte for byte. Measured
+	// on the landed branch at a 40-char cap:
+	// "# plain heading line\n\nsecond plain line\n\n… 17 chars omitted\n" -
+	// a blank line is inserted after the "# " line (treated as a heading)
+	// and the following line no longer sits where the body put it. The
+	// contract keeps the first two lines adjacent and counts the omitted
+	// tail.
+	doc, err := read.Extract("http://example.org/plain-single", pageResult(plainHashSingleNewlineBody, "text/plain; charset=utf-8"), 40)
+	if err != nil {
+		t.Fatalf("a text/plain body must extract: %v", err)
+	}
+	bodyLines := strings.Split(strings.TrimSuffix(plainHashSingleNewlineBody, "\n"), "\n")
+	gotLines := strings.Split(strings.TrimSuffix(doc.Content, "\n"), "\n")
+	if len(gotLines) < 2 {
+		t.Fatalf("content %s carries fewer than the body's first two lines", shortContent(doc.Content))
+	}
+	for i := 0; i < 2; i++ {
+		if gotLines[i] != bodyLines[i] {
+			t.Fatalf("content line %d is %q, want the body's own line %q: no blank line may be inserted after a \"# \" line", i+1, gotLines[i], bodyLines[i])
+		}
+	}
+	if !doc.Truncated {
+		t.Fatal("the body exceeds the 40-char cap; truncated must be true")
+	}
+	m := markerMatch(t, reTailCutMarker, doc.Content, "tail-cut marker for the omitted third line")
+	// Omitted are the third line's 16 runes plus (by the cascade's line-tail
+	// measure) the newline before it; either accounting counts the tail.
+	lineOnly := fmt.Sprint(len([]rune(bodyLines[2])))
+	withJoin := fmt.Sprint(len([]rune(strings.TrimSuffix(plainHashSingleNewlineBody, "\n"))) - len([]rune(bodyLines[0]+"\n"+bodyLines[1])))
+	if m[1] != lineOnly && m[1] != withJoin {
+		t.Fatalf("tail marker counts %s chars, want the omitted third line's %s (or %s with its separator)", m[1], lineOnly, withJoin)
+	}
+	checkCapBound(t, doc, 40)
+}
+
+func TestExtractContentTypeOutlineAlwaysArray(t *testing.T) {
+	// F3: the outline is an always-present list, empty by default - for the
+	// non-markdown passthrough types too. Measured on the landed branch, all
+	// three payloads below marshal "outline":null instead of [].
+	jsonDoc, err := read.Extract("http://example.org/config.json", pageResult(jsonConfigBody, "application/json"), 0)
+	if err != nil {
+		t.Fatalf("an application/json body must extract: %v", err)
+	}
+	plainDoc, err := read.Extract("http://example.org/plain", pageResult(plainHardBreakBody, "text/plain; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a text/plain body must extract: %v", err)
+	}
+	plainOutline, err := read.ExtractView("http://example.org/plain", pageResult(plainHardBreakBody, "text/plain; charset=utf-8"), read.View{Kind: read.ViewOutline}, 0)
+	if err != nil {
+		t.Fatalf("the --outline view must succeed on a text/plain body: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		doc  *read.Document
+	}{
+		{"json default", jsonDoc},
+		{"plain default", plainDoc},
+		{"plain outline view", plainOutline},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, merr := json.Marshal(tc.doc)
+			if merr != nil {
+				t.Fatal(merr)
+			}
+			if strings.Contains(string(b), `"outline":null`) {
+				t.Fatalf("outline marshals as null, want the always-present empty array: %s", b)
+			}
+			var m map[string]any
+			if uerr := json.Unmarshal(b, &m); uerr != nil {
+				t.Fatal(uerr)
+			}
+			out, ok := m["outline"].([]any)
+			if !ok {
+				t.Fatalf("outline is %v, want []: the list is always emitted and empty by default", m["outline"])
+			}
+			if len(out) != 0 {
+				t.Fatalf("outline %v, want empty: neither type feeds headings into the section model", out)
+			}
+		})
+	}
+}
+
+func TestExtractContentTypeWhitespaceUppercaseParameter(t *testing.T) {
+	// F4: the branch keys on the trimmed, lowercased media type, so a header
+	// with surrounding whitespace, uppercase and a parameter still selects
+	// text/markdown and feeds its ATX headings into the outline. The echoed
+	// content_type keeps the raw header as it arrived. Measured on the
+	// landed branch this already holds: outline guide/setup/fences at 74, 73
+	// and 49 runes, content the 201-rune body verbatim.
+	const header = "  TEXT/Markdown ;charset=utf-8  "
+	doc, err := read.Extract("http://example.org/md-normalized", pageResult(markdownGuide, header), 0)
+	if err != nil {
+		t.Fatalf("a text/markdown body must extract: %v", err)
+	}
+	if doc.ContentType != header {
+		t.Fatalf("content_type %q, want the raw header echoed as it arrived", doc.ContentType)
+	}
+	want := []read.Section{
+		{ID: "guide", Level: 1, Title: "Guide", Chars: 74},
+		{ID: "setup", Level: 2, Title: "Setup", Chars: 73},
+		{ID: "fences", Level: 2, Title: "Fences", Chars: 49},
+	}
+	if len(doc.Outline) != len(want) {
+		t.Fatalf("outline %v, want the markdown branch's three headings %v", doc.Outline, want)
+	}
+	for i := range want {
+		if doc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		}
+	}
+	checkBodyVerbatim(t, doc, markdownGuide)
+}
+
+// --- M8 content-type follow-up pins, second review slice: the heading guard
+// on the --for view and its --section composition. Each fixture is measured
+// through the real read.ExtractView (read.ViewFor / read.ViewSection on a
+// constructed FetchResult) before it is pinned. Cases 1 and 3 pass on the
+// branch as it stands; case 2 was corrected (see its comment) because the
+// branch's fill is the per-view cut variant the task-1 cascade refuses. ---
+
+// plainForHashLineOverCapBody is case 1: a 99-rune text/plain body over two
+// lines whose first line opens with "# " and is 82 runes long (nine "match "
+// repetitions then the query target text), followed without a blank line by
+// "alpha beta gamma". The query "match" ranks the single headingless
+// passage first; at a 40-char cap that passage's first line alone exceeds the
+// cap. Measured on the branch: the for view drops the passage whole and
+// emits only "… 1 passages omitted (99 chars)\n" (chars 32, sections []).
+var plainForHashLineOverCapBody = "# " + strings.Repeat("match ", 9) + "the query target line here\n" +
+	"alpha beta gamma"
+
+func TestExtractContentTypePlainForHeadlessHashLineOverCap(t *testing.T) {
+	// Case 1: the --for view's passage is headless, so its "# " first line is
+	// data, never a section heading. The passage must be cut within at its
+	// paragraph, line or rune boundaries, keeping the first line's leading
+	// bytes and counting the omitted tail - not dropped whole. The cut
+	// passage's parent entry (the empty parent of a headingless passage)
+	// stays reported.
+	doc, err := read.ExtractView("http://example.org/plain-for-hash", pageResult(plainForHashLineOverCapBody, "text/plain; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "match"}, 40)
+	if err != nil {
+		t.Fatalf("a text/plain --for view must succeed, not refuse: %v", err)
+	}
+	if doc.Content == "" {
+		t.Fatal("content is empty: a headless passage's \"# \" line is data, so the passage may be cut but not vanish")
+	}
+	if !strings.HasPrefix(doc.Content, "# match ") {
+		t.Fatalf("content %s must start with the \"# \" line's leading bytes: the passage is headless, its first line is not a heading", shortContent(doc.Content))
+	}
+	if !doc.Truncated {
+		t.Fatal("the 99-rune passage exceeds the 40-char cap; truncated must be true")
+	}
+	cut := strings.LastIndex(doc.Content, "\n\n… ")
+	if cut < 0 {
+		t.Fatalf("content %s carries no within-passage tail marker: the passage is cut, not dropped whole", shortContent(doc.Content))
+	}
+	kept := doc.Content[:cut]
+	m := markerMatch(t, reTailCutMarker, doc.Content, "tail marker for the omitted passage tail")
+	bodyRunes := len([]rune(plainForHashLineOverCapBody))
+	wantOmitted := fmt.Sprint(bodyRunes - len([]rune(kept)))
+	if m[1] != wantOmitted {
+		t.Fatalf("tail marker counts %s chars, want the %s omitted from the %d-rune passage", m[1], wantOmitted, bodyRunes)
+	}
+	if len(doc.Sections) != 1 {
+		t.Fatalf("sections %v, want the cut passage's parent entry still reported", doc.Sections)
+	}
+	if s := doc.Sections[0]; s.ID != "" || s.Title != "" || s.Level != 0 {
+		t.Fatalf("sections[0] is %+v, want the headless passage's empty parent entry", s)
+	}
+	checkCapBound(t, doc, 40)
+}
+
+// plainForHashSingleNewlineBody is case 2: a 97-rune text/plain body whose
+// first line is the short "# note" (6 runes) and whose second line is 90
+// runes of prose, joined by one newline. The query "bravo" ranks the single
+// headingless passage first; at a 40-char cap the whole body does not fit
+// while the first line fits alone, so the cut stops at that line boundary.
+// Measured on the branch as it stands (the fill has landed): content
+// "# note\nbravo bravo bravo bravo bravo br\n\n… 57 chars omitted\n", chars
+// 61 - the cut continues 33 runes inside the second line.
+var plainForHashSingleNewlineBody = "# note\n" + strings.Repeat("bravo ", 10) + "passage text over the cap mark"
+
+func TestExtractContentTypePlainForHeadlessHashSingleNewlineCap(t *testing.T) {
+	// Case 2, corrected: the cut rides the one frozen task-1 cascade -
+	// paragraphs, then whole lines, then runes, the rune level only when
+	// not even one whole line fits - for every view. An earlier round of
+	// this pin froze a fill instead: the cut continuing inside the next
+	// line at runes when the whole lines left room. That fill is a per-view
+	// cap variant keyed on --for, which the contract refuses: the default
+	// view's headingless body stops at a line boundary (the F2 pin) and the
+	// --for view rides the same cascade, so removing the fill is the
+	// correction.
+	//
+	// Uniform-rule output for this fixture, measured with the fill removed
+	// (the real pipeline's identical no-fill cut of the same 97-rune body -
+	// the default view's headingless preamble at cap 40 - is
+	// "# note\n\n… 91 chars omitted\n", chars 27; the --for view joins its
+	// cut the same way): content "# note\n\n… 91 chars omitted\n" - the
+	// first line kept whole at the body's own newline, the whole 90-rune
+	// second line omitted and counted, no partial second line. The marker's
+	// 91 is the cascade's with-newline tail measure, the 97-rune body minus
+	// the 6-rune kept line - the form the F2 pin accepts as its withJoin
+	// accounting; the uniform rule yields that one, not the 90 line-only
+	// count. The blank line ahead of the marker is capResult.content's
+	// separator between the kept part and the marker (the same separator
+	// the frozen multi-paragraph output carries), not an inserted body line.
+	//
+	// Against the branch as landed the cut fills into the second line, so
+	// this corrected pin is red there for the uniform-rule reason.
+	doc, err := read.ExtractView("http://example.org/plain-for-single", pageResult(plainForHashSingleNewlineBody, "text/plain; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "bravo"}, 40)
+	if err != nil {
+		t.Fatalf("a text/plain --for view must succeed: %v", err)
+	}
+	bodyLines := strings.Split(plainForHashSingleNewlineBody, "\n")
+	if doc.Content == "" {
+		t.Fatal("content is empty: the headless passage's first line fits the cap, so it is kept, not dropped")
+	}
+	want := bodyLines[0] + "\n\n… 91 chars omitted\n"
+	if doc.Content != want {
+		t.Fatalf("content %s, want %s: the cut stops at the body's own first-line boundary and counts the omitted second line", shortContent(doc.Content), shortContent(want))
+	}
+	if !strings.HasPrefix(doc.Content, bodyLines[0]+"\n") {
+		t.Fatalf("content %s must keep the body's first line whole at its own newline", shortContent(doc.Content))
+	}
+	if strings.Contains(doc.Content, "bravo") {
+		t.Fatalf("content %s carries part of the body's second line: at the line boundary that whole line is omitted, never cut into runes", shortContent(doc.Content))
+	}
+	if !doc.Truncated {
+		t.Fatal("the 97-rune body exceeds the 40-char cap; truncated must be true")
+	}
+	m := markerMatch(t, reTailCutMarker, doc.Content, "tail marker for the omitted second line")
+	withNewline := fmt.Sprint(len([]rune(plainForHashSingleNewlineBody)) - len([]rune(bodyLines[0])))
+	if m[1] != withNewline {
+		t.Fatalf("tail marker counts %s chars, want the omitted second line's %s (the %d-rune body minus the %d-rune kept line)", m[1], withNewline, len([]rune(plainForHashSingleNewlineBody)), len([]rune(bodyLines[0])))
+	}
+	if len(doc.Sections) != 1 {
+		t.Fatalf("sections %v, want the cut passage's parent entry still reported", doc.Sections)
+	}
+	if s := doc.Sections[0]; s.ID != "" || s.Title != "" || s.Level != 0 {
+		t.Fatalf("sections[0] is %+v, want the headless passage's empty parent entry", s)
+	}
+	checkCapBound(t, doc, 40)
+}
+
+// markdownHeadingOverCapBody is case 3: a text/markdown body whose matched
+// section heading line (61 runes) alone exceeds the 40-char cap, with a
+// 92-rune section chunk. The heading's slug repeats all ten "big" words:
+// measured "big-big-big-big-big-big-big-big-big-big-title-heading-line" (the
+// job's shorthand "big-title-heading-line" is not the measured slug, so the
+// measured id selects the section).
+var markdownHeadingOverCapBody = "# Guide\n" +
+	"Intro prose under the guide heading.\n\n" +
+	"## " + strings.Repeat("big ", 10) + "title heading line\n" +
+	"Body prose of the big section.\n"
+
+const markdownHeadingOverCapID = "big-big-big-big-big-big-big-big-big-big-title-heading-line"
+
+func TestExtractContentTypeMarkdownSectionHeadingOverCap(t *testing.T) {
+	// Case 3: the composition of the already-pinned --section rules. The
+	// matched section's heading line alone exceeds the cap, so the section
+	// drops whole: sections is empty, content is marker-only and counts the
+	// dropped chunk's 92 chars, truncated is true, and the heading is never
+	// cut. Measured on the branch, this already holds: content
+	// "… 1 sections omitted (92 chars)\n" (chars 32).
+	doc, err := read.ExtractView("http://example.org/md-heading-over-cap", pageResult(markdownHeadingOverCapBody, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewSection, Sections: []string{markdownHeadingOverCapID}}, 40)
+	if err != nil {
+		t.Fatalf("the --section view must match %q: %v", markdownHeadingOverCapID, err)
+	}
+	if !doc.Truncated {
+		t.Fatal("the 61-rune heading alone exceeds the 40-char cap; truncated must be true")
+	}
+	if len(doc.Sections) != 0 {
+		t.Fatalf("sections %v, want empty: the oversize section drops whole, never cut below its heading", doc.Sections)
+	}
+	if marker := markerRegion(doc.Content); marker != strings.TrimSpace(doc.Content) {
+		t.Fatalf("content %s is not marker-only: the dropped section leaves no body text", shortContent(doc.Content))
+	}
+	m := markerMatch(t, reItemsMarker, doc.Content, "whole-section marker for the dropped section")
+	if m[1] != "1" || m[2] != "sections" || m[3] != "92" {
+		t.Fatalf("marker %q, want \"… 1 sections omitted (92 chars)\": it counts the dropped chunk's chars", markerRegion(doc.Content))
+	}
+	if strings.Contains(doc.Content, "big") {
+		t.Fatalf("content %s carries heading text: an oversize heading drops with its section, never cut", shortContent(doc.Content))
+	}
+}
