@@ -405,8 +405,8 @@ exit `4` with the `no_url` hint on stderr, no payload.
 ok`. Exit: `0` healthy; `4` unreachable — it wins over problems, and the
 payload carries both; `5` problems found or a probed engine failed; `2`
 argument errors, which win over resolution as ever. `--probe` over the
-pruned enabled set costs 10–25 s (the set and the budget restated with the
-measured list at the M8 fold-in; 2026-11-27, DECISIONS).
+pruned enabled set costs 4–9 s measured (11 enabled engines; ≤ 25 s
+budget; 2026-11-27, DECISIONS).
 
 **Problems carry call-level findings, from a closed registry** (pinned
 2026-11-25, DECISIONS): `state.invalid` — offline, the state file exists but
@@ -478,8 +478,12 @@ every query, engines returning 0 results silently) are reported by
 (`use_default_settings: {engines: {remove|keep_only}}`) on an instance you
 run yourself. The managed instance ships a fixed embedded engine set and is
 not user-configurable — the embedded settings prune to a measured working
-set, every kept engine probed green live on this machine (2026-11-27,
-DECISIONS; the exact list pinned at the M8 fold-in). No health.json, no
+set, pinned by the file's own `keep_only` (2026-11-27, DECISIONS): 11
+enabled engines, every one probed green live on this machine — google cse
+(the only measured-green general engine), google cse images, github,
+stackoverflow, superuser, askubuntu, mdn, mankier, brave.images, pexels,
+wikicommons.images — plus `brave` kept disabled because it defines the
+network brave.images needs. No health.json, no
 `--engine-health`, no hysteresis.
 
 ## 9. `blip instance up|down`
@@ -600,10 +604,28 @@ Image: `docker.io/searxng/searxng:<dated tag>`, pinned, multi-arch
 ## 10. Settings provisioning
 
 SearXNG's stock `settings.yml` is ~3500 lines / 353 engines. blip embeds a
-small file that merges over the defaults via `use_default_settings: true`:
+small file that merges over the defaults via `use_default_settings`, its
+engine list pruned to the measured working set by `keep_only` (§8):
 
 ```yaml
-use_default_settings: true
+use_default_settings:
+  engines:
+    # pruned to the measured working set (§8): every enabled engine
+    # probed green live; `brave` stays in the list disabled - it
+    # defines the network brave.images needs
+    keep_only:
+      - google cse
+      - google cse images
+      - github
+      - stackoverflow
+      - superuser
+      - askubuntu
+      - mdn
+      - mankier
+      - brave
+      - brave.images
+      - pexels
+      - wikicommons.images
 
 general:
   instance_name: "blip"
