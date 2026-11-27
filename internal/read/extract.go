@@ -9,7 +9,10 @@ import (
 	"strings"
 
 	readability "codeberg.org/readeck/go-readability/v2"
-	html2md "github.com/JohannesKaufmann/html-to-markdown/v2"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/base"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/commonmark"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/table"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
 )
@@ -553,12 +556,24 @@ func guardStartTags(body []byte) error {
 	}
 }
 
+// markdownConverter is the one converter every extraction shares: base,
+// CommonMark and the table plugin at minimal padding, so a <table> renders
+// as a GFM table - a delimiter row, then one row per line with its cells
+// separated - instead of the stock render's single collapsed line. The
+// plugin set is the stock one plus the table plugin, so non-table output
+// stays byte-identical.
+var markdownConverter = converter.NewConverter(converter.WithPlugins(
+	base.NewBasePlugin(),
+	commonmark.NewCommonmarkPlugin(),
+	table.NewTablePlugin(table.WithCellPaddingBehavior(table.CellPaddingBehaviorMinimal)),
+))
+
 // articleMarkdown converts the extracted article subtree to markdown.
 func articleMarkdown(article readability.Article) (string, error) {
 	if article.Node == nil {
 		return "", nil
 	}
-	b, err := html2md.ConvertNode(article.Node)
+	b, err := markdownConverter.ConvertNode(article.Node)
 	if err != nil {
 		return "", err
 	}

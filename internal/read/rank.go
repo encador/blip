@@ -70,9 +70,10 @@ func sectionPassages(chunk string) []string {
 // passageRunes, each passage starting with heading (empty for a
 // heading-less preamble). The first paragraph always joins the heading
 // line even when that alone exceeds the cap; a single paragraph over the
-// cap is one whole passage. Fences are atomic: splitParagraphs never cuts
-// one, so an oversize fenced block stays whole here too. With no
-// paragraphs at all, a heading alone is still a passage.
+// cap is one whole passage. Fences and table rows are atomic:
+// splitParagraphs never cuts one, so an oversize fenced block stays whole
+// here too and a table's rows pack greedily as paragraphs, a row never cut
+// mid-line. With no paragraphs at all, a heading alone is still a passage.
 func packParagraphs(heading, body string) []string {
 	start := func(p string) string {
 		if heading == "" {
@@ -118,15 +119,26 @@ func firstLine(s string) (string, string) {
 	return s, ""
 }
 
-// splitParagraphs splits markdown body text at blank lines (whitespace-
-// only line runs), returning the trimmed blocks in order. A fenced code
-// block is one atomic unit: fences are tracked the way splitSections
-// tracks them, so a blank line inside a fence is content, never a
-// paragraph boundary.
+// splitParagraphs splits markdown body text into the units --for packs,
+// returning the trimmed blocks in order. A blank line (whitespace-only
+// line run) ends a block. Two shapes are atomic:
+//
+//   - A fenced code block is one unit: fences are tracked by length, so an
+//     opener is a run of three or more backticks or tildes (fenceStart) and
+//     only a line carrying a run of the same character at least as long
+//     closes it (fenceEnds). A four-backtick block is atomic like a
+//     three-backtick one, and its inner ``` line and blank lines are
+//     content, never a paragraph boundary.
+//   - A table row line - one whose first non-space character is a pipe -
+//     is one unit of its own: it ends the running paragraph and is emitted
+//     trimmed, so consecutive rows become consecutive units that
+//     packParagraphs then packs greedily. A row line is never cut, because
+//     a unit is never cut, and it never opens or closes a fence (that test
+//     comes first, so a row inside a fence stays content).
 func splitParagraphs(body string) []string {
 	var out []string
 	var cur []string
-	inFence := false
+	fence := "" // the opening run while inside a fence
 	flush := func() {
 		if len(cur) == 0 {
 			return
@@ -137,13 +149,25 @@ func splitParagraphs(body string) []string {
 		cur = cur[:0]
 	}
 	for _, line := range strings.Split(body, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			inFence = !inFence
+		if fence != "" {
+			cur = append(cur, line)
+			if fenceEnds(line, fence) {
+				fence = ""
+			}
+			continue
+		}
+		if run, ok := fenceStart(line); ok {
+			fence = run
 			cur = append(cur, line)
 			continue
 		}
-		if trimmed == "" && !inFence {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "|") {
+			flush()
+			out = append(out, trimmed)
+			continue
+		}
+		if trimmed == "" {
 			flush()
 			continue
 		}

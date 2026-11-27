@@ -4961,3 +4961,527 @@ func TestExtractHeadingWrapperScriptInAnchor(t *testing.T) {
 		t.Fatalf("code %q, want needs_js: the wrapper's anchor carries the script and the splice must keep it, or the page falls to empty", rerr.Code)
 	}
 }
+
+// --- 0201: GFM tables and row chunking (DESIGN §7 extraction notes,
+// DECISIONS 2026-11-27 row 41, defect D6) ---
+//
+// The article converter renders tables through the stock plugin/table of the
+// html-to-markdown module at CellPaddingBehaviorMinimal, and --for treats
+// every row line of a table block as its own split unit, packed greedily
+// under passageRunes (900) and never cut mid-line. Every fixture below was
+// measured through the real pipeline; the pre-fix measurement is recorded on
+// the fixture, and the expected GFM shape is the stock plugin's
+// minimal-padding render of the same readability article.
+
+// tableContentLines returns the content's GFM table lines: the lines whose
+// first non-space character is a pipe, which is the row-block shape the
+// --for splitter sees.
+func tableContentLines(content string) []string {
+	var out []string
+	for _, line := range strings.Split(content, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "|") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// tableContentLine finds the one table line carrying every cell, so a row is
+// pinned as one line with its cells separated rather than as loose texts.
+func tableContentLine(content string, cells ...string) (string, bool) {
+	for _, line := range tableContentLines(content) {
+		whole := true
+		for _, cell := range cells {
+			if !strings.Contains(line, cell) {
+				whole = false
+				break
+			}
+		}
+		if whole {
+			return line, true
+		}
+	}
+	return "", false
+}
+
+// isTableDelimiterRow reports whether a table line is the GFM delimiter row:
+// every cell a run of at least three dashes, optionally alignment-coloned.
+func isTableDelimiterRow(line string) bool {
+	cells := strings.Split(strings.Trim(line, "|"), "|")
+	if len(cells) == 0 {
+		return false
+	}
+	for _, cell := range cells {
+		cell = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(cell), ":"), ":")
+		if len(cell) < 3 || strings.Trim(cell, "-") != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// unescapedPipes counts the pipes on a table line that carry no escaping
+// backslash: a cell's literal bar is rendered \| and is not a column edge.
+func unescapedPipes(line string) int {
+	n := 0
+	for i := 0; i < len(line); i++ {
+		if line[i] != '|' {
+			continue
+		}
+		if i > 0 && line[i-1] == '\\' {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// tableLayoutPage is the HN-style layout table: one heading, one intro
+// paragraph and a table of three rows of three plain <td> cells, no <th>.
+// Measured through today's pipeline: 492 runes in 4 lines, the whole table
+// collapsed into one 264-rune line ("Invoice 1001settled on the first...")
+// with no pipe anywhere. With the stock plugin at minimal padding the same
+// article measures 547 runes: an empty header row, the delimiter row, then
+// one line per body row.
+func tableLayoutPage() string {
+	return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Ledger Layouts</title></head>
+<body><article>
+<h2>Invoices</h2>
+<p>Every invoice the service issues is listed below, with its amount and the working day it fell due on in the ledger.</p>
+<table>
+<tr><td>Invoice 1001</td><td>settled on the first working day of the month</td><td>the annual support contract in full</td></tr>
+<tr><td>Invoice 1002</td><td>settled late after a reminder was sent twice</td><td>the storage overage measured in July</td></tr>
+<tr><td>Invoice 1003</td><td>still open and waiting for approval</td><td>the extra seats added in August</td></tr>
+</table>
+<p>The ledger closes at the end of every quarter and the totals go to the finance team for review.</p>
+</article></body></html>`
+}
+
+// tableLongRowsPage is the layout shape with eight long body rows, so the
+// rows cannot pack into one 900-rune passage. Measured through today's
+// pipeline: content 1600 runes, the table one 1399-rune line; --for returns
+// three passages of 1411, 89 and 119 runes. The cells carry commas on
+// purpose: measured with shorter comma-less cells, readability promotes the
+// intro paragraph, renames the table to a div and the plugin never sees it
+// (a table that is only a sibling of the top candidate is renamed). With
+// the stock plugin at minimal padding this fixture's article measures 1705
+// runes in 10 table lines (empty header row, delimiter row, eight 184-rune
+// rows), and row packing measures two passages of 884 and 817 runes, all
+// eight rows whole.
+func tableLongRowsPage() string {
+	var b strings.Builder
+	b.WriteString(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Ticket Queue Shapes</title></head>
+<body><article>
+<h2>Entries</h2>
+<p>Each widget row below lists one queue entry with its owner, its state and the note the operator left on it.</p>
+<table>
+`)
+	for i := 1; i <= 8; i++ {
+		fmt.Fprintf(&b, "<tr><td>widget entry %02d</td><td>owner team %d keeps the widget moving, reviews it carefully, and files the note</td><td>the widget note records day %02d of the run, the hours it took, and the checks made</td></tr>\n", i, i, i)
+	}
+	b.WriteString(`</table>
+<p>The queue drains overnight and the widget totals are published every morning.</p>
+</article></body></html>`)
+	return b.String()
+}
+
+// tableDataPage is the Wikipedia-style data table: a thead of three <th>
+// cells and four body rows. Measured through today's pipeline: 348 runes,
+// the table one line of concatenated cells. With the stock plugin at
+// minimal padding the same article measures 412 runes in 6 table lines:
+// the header row "| Language | Paradigm | Released |", the delimiter row
+// "|---|---|---|" and one line per body row.
+func tableDataPage() string {
+	return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Language Survey</title></head>
+<body><article>
+<h2>Languages</h2>
+<p>The survey compares the compiled languages in wide use, by their paradigm and the year the first release appeared.</p>
+<table>
+<thead><tr><th>Language</th><th>Paradigm</th><th>Released</th></tr></thead>
+<tbody>
+<tr><td>Go</td><td>compiled and concurrent</td><td>2009</td></tr>
+<tr><td>Rust</td><td>compiled and safe</td><td>2010</td></tr>
+<tr><td>Erlang</td><td>functional and concurrent</td><td>1986</td></tr>
+<tr><td>Haskell</td><td>purely functional</td><td>1990</td></tr>
+</tbody>
+</table>
+<p>The release year is the first public release the survey could confirm.</p>
+</article></body></html>`
+}
+
+// tableProsePage carries prose and a fenced block and no table at all.
+// Measured through today's pipeline: 249 runes, exactly the string pinned
+// in TestExtractTableNoTableProseUnchanged. The table plugin must not touch
+// this output.
+func tableProsePage() string {
+	return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Release Notes</title></head>
+<body><article>
+<h2>Build</h2>
+<p>Run the installer once and read the output it prints on the console before you continue with the next step.</p>
+<pre><code>blip build --release
+blip test ./...</code></pre>
+<p>The build is reproducible and the archive is written beside the binary it packages.</p>
+</article></body></html>`
+}
+
+// tablePipePage carries a literal vertical bar in table cells, written raw
+// and as a character reference. Measured through today's pipeline: 330
+// runes, the table one line carrying the raw bars ("choose alpha | beta").
+// With the stock plugin at minimal padding the same article measures 377
+// runes in 4 table lines: empty header row, delimiter row, then the two
+// rows with each bar rendered as \|.
+func tablePipePage() string {
+	return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Pipe Names</title></head>
+<body><article>
+<h2>Choices</h2>
+<p>The table below names the two pipe forms the parser accepts, so an operator can pick one without guessing.</p>
+<table>
+<tr><td>form raw</td><td>choose alpha | beta</td><td>the raw bar sits in the cell text</td></tr>
+<tr><td>form entity</td><td>choose gamma &#124; delta</td><td>the entity decodes to the same bar</td></tr>
+</table>
+<p>Both forms reach the renderer as one bar and must stay inside their own row line.</p>
+</article></body></html>`
+}
+
+// TestExtractTableMultiline pins case 1: an HN-style layout table renders
+// multi-line, one row per line with its cells separated, not as one line.
+func TestExtractTableMultiline(t *testing.T) {
+	doc, err := read.Extract("http://example.org/page", pageResult(tableLayoutPage(), "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("the layout-table fixture must extract: %v", err)
+	}
+
+	// Three body rows plus the delimiter row fit at four GFM table lines;
+	// today the table is one line and there is none.
+	if lines := tableContentLines(doc.Content); len(lines) < 4 {
+		t.Fatalf("content %s carries %d GFM table lines, want one per row plus the delimiter row: today the layout table collapses to one line", shortContent(doc.Content), len(lines))
+	}
+	for _, row := range [][]string{
+		{"Invoice 1001", "settled on the first working day of the month", "the annual support contract in full"},
+		{"Invoice 1002", "settled late after a reminder was sent twice", "the storage overage measured in July"},
+		{"Invoice 1003", "still open and waiting for approval", "the extra seats added in August"},
+	} {
+		line, ok := tableContentLine(doc.Content, row...)
+		if !ok {
+			t.Fatalf("content %s has no single table line carrying the row %q: each row must render as one line with its cells separated", shortContent(doc.Content), row)
+		}
+		if !strings.HasPrefix(line, "|") || !strings.HasSuffix(line, "|") {
+			t.Fatalf("row line %q, want it to open and close on a pipe", line)
+		}
+	}
+	if strings.Contains(doc.Content, "<table") {
+		t.Fatalf("content %s carries <table markup, want the GFM render", shortContent(doc.Content))
+	}
+	if strings.Contains(doc.Content, "Invoice 1001settled") {
+		t.Fatalf("content %s still carries the collapsed cell run: the cells of a row were concatenated", shortContent(doc.Content))
+	}
+}
+
+// TestExtractTableForRowsChunked pins case 2: --for on the same layout shape
+// with eight long rows returns row-group passages, each at most passageRunes
+// (900), never the whole table as one passage and never a row cut mid-line.
+func TestExtractTableForRowsChunked(t *testing.T) {
+	doc := forView(t, tableLongRowsPage(), "widget", 0)
+
+	if len(doc.Sections) < 2 {
+		t.Fatalf("--for returned %d passage(s) for the eight-row table page, want several row-group passages, never the whole page as one", len(doc.Sections))
+	}
+	for i, s := range doc.Sections {
+		if s.Chars > 900 {
+			t.Fatalf("passage %d is %d runes, want it packed under the 900-rune passage cap: today the whole table is one split unit", i, s.Chars)
+		}
+	}
+	// Every row is its own split unit: all eight row lines survive whole,
+	// each opening and closing on a pipe.
+	for i := 1; i <= 8; i++ {
+		cell := fmt.Sprintf("widget entry %02d", i)
+		line, ok := tableContentLine(doc.Content, cell)
+		if !ok {
+			t.Fatalf("content %s carries no whole table line with %q: a row is never split mid-line", shortContent(doc.Content), cell)
+		}
+		if !strings.HasPrefix(line, "|") || !strings.HasSuffix(line, "|") {
+			t.Fatalf("row line %q, want it whole, opening and closing on a pipe", line)
+		}
+	}
+}
+
+// TestExtractTableGFM pins case 3: a thead/th data table renders as a GFM
+// table - a delimiter row between pipes, one row per line.
+func TestExtractTableGFM(t *testing.T) {
+	doc, err := read.Extract("http://example.org/page", pageResult(tableDataPage(), "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("the data-table fixture must extract: %v", err)
+	}
+
+	lines := tableContentLines(doc.Content)
+	if len(lines) != 6 {
+		t.Fatalf("content %s carries %d GFM table lines, want the stock six: header row, delimiter row and four body rows", shortContent(doc.Content), len(lines))
+	}
+	delimiters := 0
+	for _, line := range lines {
+		if isTableDelimiterRow(line) {
+			delimiters++
+		}
+	}
+	if delimiters != 1 {
+		t.Fatalf("content %s carries %d GFM delimiter rows, want exactly one", shortContent(doc.Content), delimiters)
+	}
+	// The measured minimal-padding render: the header row, the delimiter
+	// row and one line per body row.
+	for _, want := range []string{
+		"| Language | Paradigm | Released |",
+		"|---|---|---|",
+		"| Go | compiled and concurrent | 2009 |",
+		"| Rust | compiled and safe | 2010 |",
+		"| Erlang | functional and concurrent | 1986 |",
+		"| Haskell | purely functional | 1990 |",
+	} {
+		found := false
+		for _, line := range lines {
+			if line == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("content %s carries no table line %q", shortContent(doc.Content), want)
+		}
+	}
+}
+
+// TestExtractTableNoTableProseUnchanged pins case 4: the table plugin must
+// not touch non-table output. The prose and fenced-block fixture is pinned
+// byte for byte to today's measured 249-rune content.
+func TestExtractTableNoTableProseUnchanged(t *testing.T) {
+	doc, err := read.Extract("http://example.org/page", pageResult(tableProsePage(), "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("the prose-and-code fixture must extract: %v", err)
+	}
+
+	want := "## Build\n\n" +
+		"Run the installer once and read the output it prints on the console before you continue with the next step.\n\n" +
+		"```\nblip build --release\nblip test ./...\n```\n\n" +
+		"The build is reproducible and the archive is written beside the binary it packages.\n"
+	if doc.Content != want {
+		t.Fatalf("content %s, want today's measured prose-and-code output %s unchanged: the table plugin must be a no-op without a table", shortContent(doc.Content), shortContent(want))
+	}
+	if doc.Chars != 249 {
+		t.Fatalf("chars %d, want today's measured 249", doc.Chars)
+	}
+}
+
+// TestExtractTableEscapedPipeRow pins case 5: a cell carrying a literal bar
+// renders the bar escaped (\|), and the row-line detection keeps the row on
+// one line - the escaped bar is not a column edge.
+func TestExtractTableEscapedPipeRow(t *testing.T) {
+	doc, err := read.Extract("http://example.org/page", pageResult(tablePipePage(), "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("the pipe-cell fixture must extract: %v", err)
+	}
+
+	lines := tableContentLines(doc.Content)
+	if len(lines) != 4 {
+		t.Fatalf("content %s carries %d GFM table lines, want the stock four: empty header row, delimiter row and the two rows", shortContent(doc.Content), len(lines))
+	}
+	for _, tc := range []struct{ label, escaped string }{
+		{"form raw", `choose alpha \| beta`},
+		{"form entity", `choose gamma \| delta`},
+	} {
+		line, ok := tableContentLine(doc.Content, tc.label, tc.escaped)
+		if !ok {
+			t.Fatalf("content %s has no single row line carrying %q: a literal bar must render escaped as %q inside its own row", shortContent(doc.Content), tc.label, tc.escaped)
+		}
+		if !strings.HasPrefix(line, "|") || !strings.HasSuffix(line, "|") {
+			t.Fatalf("row line %q, want it whole, opening and closing on a pipe", line)
+		}
+		if got := unescapedPipes(line); got != 4 {
+			t.Fatalf("row line %q carries %d unescaped pipes, want the four column edges of a three-cell row: the literal bar split the row", line, got)
+		}
+	}
+}
+
+// --- 0202: a four-backtick fence is one --for split unit (rank.go's
+// splitParagraphs counts fence runs by length, the way the strip does) ---
+//
+// A block opened by ```` closes only on a run at least as long, so its inner
+// ``` line and the blank line after it are content, never paragraph
+// boundaries. The fixture is one heading-less chunk (a heading is carried by
+// every passage its section starts) whose code renders clean as a
+// four-backtick fence, measured 1548 runes, and whose trailing paragraph
+// carries the query term as well as the fence's second half does. Measured
+// pre-fix: --for returns one 806-rune passage,
+// "sentinelword SECONDHALF ...\n````\n\nThe trailing prose ...", which opens
+// on the fence's inner tail with only the closing delimiter line left.
+func TestExtractForFourBacktickFenceAtomic(t *testing.T) {
+	first := "FIRSTHALF " + strings.Repeat("aaa ", 180)
+	second := "sentinelword SECONDHALF " + strings.Repeat("bbb ", 180)
+	trailing := "The trailing prose mentions sentinelword once, briefly."
+	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Fence Sample</title></head><body><article>\n" +
+		"<pre><code>" + first + "\n```\n\n" + second + "\n</code></pre>\n" +
+		"<p>" + trailing + "</p>\n" +
+		"</article></body></html>"
+
+	doc := forView(t, page, "sentinelword", 0)
+
+	// A passage never opens mid-fence: today the split at the inner ``` and
+	// the blank line returns a passage whose first line is the fence's inner
+	// tail, with no opening delimiter above it.
+	firstLine := strings.SplitN(doc.Content, "\n", 2)[0]
+	if strings.HasPrefix(firstLine, "FIRSTHALF ") || strings.HasPrefix(firstLine, "sentinelword SECONDHALF ") {
+		t.Fatalf("the result opens on the fence-body line %s, want the fence's opening delimiter first: today the four-backtick block is split at its inner ``` and its blank line", shortContent(firstLine))
+	}
+
+	// The fence stays one unit even over the 900-rune cap: its opening and
+	// closing delimiter lines, the inert inner ``` line and both halves.
+	if !strings.Contains(doc.Content, "````\nFIRSTHALF ") {
+		t.Fatalf("content %s carries no opening ```` line on the fence body, want the block whole: today the passage keeps only the closing fence and the inner tail", shortContent(doc.Content))
+	}
+	if got := strings.Count(doc.Content, "````"); got != 2 {
+		t.Fatalf("content %s carries %d four-backtick delimiter lines, want the opening and the closing one", shortContent(doc.Content), got)
+	}
+	if !strings.Contains(doc.Content, "```\n\nsentinelword SECONDHALF ") {
+		t.Fatalf("content %s, want the inner ``` line, the blank line and the tail inside the same passage: the inner run is inert, not a close", shortContent(doc.Content))
+	}
+	if got := strings.Count(doc.Content, "```"); got != 3 {
+		t.Fatalf("content %s carries %d backtick runs, want the measured three: the opening ````, the inner ``` and the closing ````", shortContent(doc.Content), got)
+	}
+
+	// The trailing paragraph is its own passage, never packed with the fence:
+	// two passages, the short paragraph and the over-cap fence.
+	if len(doc.Sections) != 2 {
+		t.Fatalf("--for returned %d passage(s), want the fence and the trailing paragraph as two: today the paragraph is packed after the fence's inner tail", len(doc.Sections))
+	}
+	small, large := doc.Sections[0].Chars, doc.Sections[1].Chars
+	if small > large {
+		small, large = large, small
+	}
+	if want := len([]rune(trailing)); small != want {
+		t.Fatalf("the shorter passage is %d runes, want the trailing paragraph's measured %d alone: it stays separate from the fence", small, want)
+	}
+	if large <= 900 {
+		t.Fatalf("the fence passage is %d runes, want the whole fence in one passage even over the 900-rune cap: a fence is atomic", large)
+	}
+}
+
+// --- 0205: the fence check is ordered before the row rule (0204-reviewer
+// finding) - a pipe line inside a fenced block is content, never a row ---
+//
+// splitParagraphs tracks a fence before it tests the row shape, so the row
+// rule can never open or close a fence and a `| a | b |` line inside one is
+// body text. Measured through today's pipeline: the article is one section,
+// its fence block 932 runes (over the 900-rune cap, so without the fence
+// rule its twelve row units would pack into several passages and no passage
+// would carry both delimiter lines), and --for returns two passages of 954
+// (heading line plus the whole block) and 101 (heading line plus the
+// trailing paragraph), 1058 runes joined.
+func TestExtractForPipeRowsInsideFence(t *testing.T) {
+	var fence strings.Builder
+	for i := 1; i <= 12; i++ {
+		if i == 7 {
+			fence.WriteString("\n") // the blank line among the pipe lines
+		}
+		fmt.Fprintf(&fence, "| widget row %02d | the sentinelword note records day %02d and the checks made |\n", i, i)
+	}
+	trailing := "The trailing prose mentions sentinelword once, briefly, and closes the section."
+	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Fence Sample Policy</title></head><body><article>\n" +
+		"<h2>Pipe Rows In Code</h2>\n" +
+		"<pre><code>" + fence.String() + "</code></pre>\n" +
+		"<p>" + trailing + "</p>\n" +
+		"</article></body></html>"
+
+	doc := forView(t, page, "sentinelword", 0)
+
+	// The whole fence is one unit: the opening delimiter line, then the
+	// first pipe line, the last pipe line, then the closing delimiter.
+	if !strings.Contains(doc.Content, "\n```\n| widget row 01 | the sentinelword note records day 01 and the checks made |\n") {
+		t.Fatalf("content %s carries no opening delimiter line on the first pipe line, want the fence whole: a pipe line inside a fence must never be split out as a row unit", shortContent(doc.Content))
+	}
+	if !strings.Contains(doc.Content, "| widget row 12 | the sentinelword note records day 12 and the checks made |\n```\n") {
+		t.Fatalf("content %s carries no closing delimiter line after the last pipe line, want the fence whole: the closing delimiter and the body stay in one passage", shortContent(doc.Content))
+	}
+	if got := strings.Count(doc.Content, "```"); got != 2 {
+		t.Fatalf("content %s carries %d delimiter lines, want the opening and the closing one only: a row line never opens or closes a fence", shortContent(doc.Content), got)
+	}
+
+	// The blank line among the pipe lines is content, inside the same block.
+	if !strings.Contains(doc.Content, "| widget row 06 | the sentinelword note records day 06 and the checks made |\n\n| widget row 07 |") {
+		t.Fatalf("content %s carries no blank line between the sixth and seventh pipe lines: inside a fence the blank line is content, never a paragraph boundary", shortContent(doc.Content))
+	}
+
+	// Every pipe line survives whole, exactly once: none is returned as a row
+	// unit, and none is cut mid-line.
+	for i := 1; i <= 12; i++ {
+		want := fmt.Sprintf("| widget row %02d | the sentinelword note records day %02d and the checks made |", i, i)
+		if got := strings.Count(doc.Content, want); got != 1 {
+			t.Fatalf("content %s carries the pipe line %q %d times, want it once and whole inside the fence", shortContent(doc.Content), want, got)
+		}
+	}
+
+	// No pipe line sits outside a fence: scan the lines with the fence state,
+	// so a pipe line split out as a row unit shows up as a pipe outside.
+	inside := false
+	pipeLines := 0
+	for _, line := range strings.Split(doc.Content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inside = !inside
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "|") {
+			continue
+		}
+		pipeLines++
+		if !inside {
+			t.Fatalf("content %s carries the pipe line %q outside the fence, want it as body content: a pipe line inside a fence is never returned as a row unit", shortContent(doc.Content), line)
+		}
+	}
+	if pipeLines != 12 {
+		t.Fatalf("content %s carries %d pipe lines, want all twelve inside the fence", shortContent(doc.Content), pipeLines)
+	}
+
+	// No passage opens on a pipe line or carries one as its first line: a
+	// section passage opens with its heading line, then a paragraph or the
+	// fence's opening delimiter, never a row line.
+	if firstLine := strings.SplitN(doc.Content, "\n", 2)[0]; strings.HasPrefix(strings.TrimSpace(firstLine), "|") {
+		t.Fatalf("the result opens on the pipe line %s, want a passage opening on its heading line or a delimiter: a row line never starts a passage", shortContent(firstLine))
+	}
+	if strings.Contains(doc.Content, "## Pipe Rows In Code\n\n|") {
+		t.Fatalf("content %s carries a passage whose first body line is a pipe line, want the heading line followed by prose or the fence's opening delimiter", shortContent(doc.Content))
+	}
+
+	// The trailing paragraph is its own passage: two passages, the whole
+	// 932-rune fence with its heading line as the oversize one and the
+	// heading line plus the trailing prose as the short one.
+	if len(doc.Sections) != 2 {
+		t.Fatalf("--for returned %d passage(s), want the fence and the trailing paragraph as two", len(doc.Sections))
+	}
+	if got := len([]rune(doc.Content)); got != 1058 {
+		t.Fatalf("chars %d, want the measured 1058 for the two passages joined", got)
+	}
+	small, large := doc.Sections[0].Chars, doc.Sections[1].Chars
+	if small > large {
+		small, large = large, small
+	}
+	if small != 101 {
+		t.Fatalf("the shorter passage is %d runes, want the measured 101: the heading line plus the 79-rune trailing paragraph alone", small)
+	}
+	if large != 954 {
+		t.Fatalf("the fence passage is %d runes, want the measured 954: the heading line, the two delimiter lines, all twelve pipe lines and the blank line as one unit", large)
+	}
+	if large <= 900 {
+		t.Fatalf("the fence passage is %d runes, want the whole fence in one passage even over the 900-rune cap: a fence is atomic", large)
+	}
+	if !strings.HasSuffix(doc.Content, "\n\n## Pipe Rows In Code\n\n"+trailing+"\n") {
+		t.Fatalf("content %s does not close with the trailing paragraph as its own passage: want the measured heading line plus the paragraph, packed with no fence body", shortContent(doc.Content))
+	}
+}
