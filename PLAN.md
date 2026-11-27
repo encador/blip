@@ -12,7 +12,7 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 | M4 | `read` views | `--outline`, `--section`, `--for`, `--links` per DESIGN §7 | done |
 | M5 | `doctor` | offline diagnosis + `--probe` per DESIGN §8 | done |
 | M6 | `instance up\|down` | runtime backends, settings provisioning, state, lock per DESIGN §9–10 | done |
-| M7 | Single managed runtime | drop docker/podman and `--runtime`; nerdctl-only detection, Fake wire flip per DESIGN §9 (2026-11-27) | open |
+| M7 | Single managed runtime | drop docker/podman and `--runtime`; nerdctl-only detection, Fake wire flip per DESIGN §9 (2026-11-27) | done |
 
 ## M1 — Skeleton & configuration
 
