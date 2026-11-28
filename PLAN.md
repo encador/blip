@@ -14,6 +14,7 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 | M6 | `instance up\|down` | runtime backends, settings provisioning, state, lock per DESIGN §9–10 | done |
 | M7 | Single managed runtime | drop docker/podman and `--runtime`; nerdctl-only detection, Fake wire flip per DESIGN §9 (2026-11-27) | done |
 | M8 | measured-defect fixes | absolute `--max-chars` cascade; content-type branch with `unsupported_type`; heading-wrapper unwrap; GFM tables and row chunking; browser-shaped read headers; six-key search envelope with hostless-URL drops; engine pruning to the measured green set per DESIGN §6–§8, §11, §13 (2026-11-27) | done |
+| M9 | bounded output, truthful signals | the shared payload budget; verbatim passthrough with a markdown sniff; splitter fence truths; `needs_js` returns content; the §11.3 guard set and credential redaction; search/doctor bounds with an honest taxonomy; instance pull-first, backend compare, interruptible lock per the stress-test review and verification runs (2026-11-28, DESIGN §3, §6–§9, §11) | open |
 
 ## M1 — Skeleton & configuration
 
@@ -201,3 +202,41 @@ exit 5 `unsupported_type`; `golang.org/doc/effective_go` → exit 5
 `redirect_blocked` naming go.dev; npmjs and medium → 200 with content;
 discord → 403 accepted; a search envelope → six-key results, no hostless
 urls; `doctor --probe` live ≤ 25 s.
+
+## M9 — bounded output, truthful signals
+
+The design stress test (`~/plans/blip/stress-test.md`, 2026-11-27, every
+row re-verified) and a two-run verification (2026-11-28, fixtures and
+measured numbers frozen into the job) measured blip's contract against
+its own pins: the output budget is not a bound (a 1-char request
+carried 398 KB of arrays), the passthrough branch is not verbatim
+(HTML charset sniffing on non-HTML bodies), the taxonomy guesses
+(a deployment 302 is an "external bang"), the guard dials CGNAT and
+cloud metadata, and the instance commands destroy before the step that
+can fail and ignore SIGTERM on the lock.
+
+Owner decisions (2026-11-28): the budget is **shared** — one number
+for the whole payload, allocated navigation-first (outline first, main
+field from the remainder); `needs_js` **returns content** with a flag,
+the error only for shells (the flag is the escalation hint for the
+planned chromedp browser path, a future version). Deliberate, kept and
+recorded in DESIGN: setext headings, h1→level-2, `<base href>`, no
+total read/probe deadlines.
+
+Cases: per task in `work/0221-m9-bounded-truths.architect/job.md` —
+every fixture measured through the real pipeline before pinning; the
+stress report's reproduction commands and the verification runs'
+measured numbers are the frozen bars.
+
+Acceptance: the project gate at every task close and at the milestone
+close; my closing run over the stress corpus: the 5000-heading fixture
+bounded at `--max-chars 1` with an outline-omitted marker and
+`truncated:true`; the 60-section page's outline whole at the default
+cap; the needs_js A/B both returned, the scripted one flagged; the
+text/plain markdown URL outlined; no fake or hidden sections on the
+fence fixtures; the search mock rows answered by `unexpected_redirect`,
+an honest 403, `invalid_response`, `too_large` with bounded RSS; a
+clean `Referer` and stripped `url` on a credentialed hop; CGNAT and the
+special-purpose ranges refused; the live instance smoke `up` →
+`search` → `down` → idempotent `up`, a typo'd `--image` leaving the
+healthy instance standing.

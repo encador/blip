@@ -79,17 +79,17 @@ isatty check. Exceptions, always text, never JSON:
 stdout carries only the payload. stderr carries hints, warnings and
 errors — errors always as a single-line object of the shape
 `{"error":{"code":"…","message":"…"}}`, warnings always as plain
-text lines; the mode does not exist. Error codes in v1:
+text lines; the mode does not exist. CLI-level error codes in v1:
 `unknown_command`, `invalid_flag` (unknown or malformed flag or value,
-including a bad `--url` value), and `no_url` (nothing configured,
-exit 4). `--version` prints three text lines — `blip <version>`,
+including a bad `--url` value), `usage` (no command given), and `no_url`
+(nothing configured, exit 4). `--version` prints three text lines — `blip <version>`,
 `commit <commit>`, `date <date>`, ldflags-injected with `dev`
 defaults — and is always text.
 
 Nothing ever prompts.
 
-Only `instance up` and `instance down` mutate anything (the container and
-`instance.json`). `search` and `read` are pure request/response: no cache, no
+Only `instance up` and `instance down` mutate anything (the container,
+`instance.json` and `settings.yml`). `search` and `read` are pure request/response: no cache, no
 history, nothing to purge.
 
 ### 3.1 Names
@@ -158,7 +158,11 @@ ones. There are no `--engines`, `--categories`, `--language`, `--safesearch`,
 **`!!` external bangs are refused.** They do not return results: SearXNG
 answers with a 302 whose `Location` points at a third-party engine. Following
 it would make blip itself talk to that site, so the client never follows
-redirects and a 3xx becomes exit `2` (`external_bang`) naming the target.
+redirects: a 3xx whose `Location` is an absolute foreign URL is exit `2`
+(`external_bang`) naming the target; a same-origin or relative 3xx is not a
+bang — the instance itself is redirecting, and it is exit `4`
+(`unexpected_redirect`) naming the target and saying it was not followed
+(2026-11-28, DECISIONS).
 
 **Typo detection without `/config`:** if the echoed `query` still contains a
 token with a `!` or `:` prefix, that bang was not consumed and was searched as
@@ -192,15 +196,32 @@ Envelope:
   (2026-11-27, DECISIONS).
 - A result whose `url` is not a parseable http(s) URL with a non-empty
   host is dropped before limit slicing, so a drop never consumes the
-  limit (2026-11-27, DECISIONS; the brave-shell `http:///go/v1/…` class).
-  When every result is dropped, the envelope is `results: []` and the
+  limit (2026-11-27, DECISIONS; the brave-shell `http:///go/v1/…` class);
+  a result `url` over 4096 runes is dropped by the same rule
+  (2026-11-28, DECISIONS). When every result is dropped, the envelope is
+  `results: []` and the
   exit is 3 — the zero-results signal, not a failure.
 - Sanitise `title`/`content`: strip HTML entities and tags, strip
-  ANSI/control characters, cap each snippet at **500 chars** with
-  `truncated: true` (no flag — the full text is what `read` is for).
-- `unresponsive_engines` is SearXNG's own field, passed through unmodified.
-  It is incomplete (an engine can return 0 results with no entry), so an
-  empty list means "no classified failure", not "everything ran".
+  ANSI/control characters, cap **each** at **500 chars** with
+  `truncated: true` when either fired (2026-11-28, DECISIONS, revising
+  the 2026-11-24 content-only pin — a hostile `--url` instance echoes
+  an 8 MiB title otherwise, measured). `published` passes through only
+  JSON scalars; a string over 500 runes becomes null.
+- `unresponsive_engines` is SearXNG's own field, passed through unmodified
+  (bounded by the instance-facing response-body cap). It is incomplete (an
+  engine can return 0 results with no entry), so an empty list means "no
+  classified failure", not "everything ran". The stderr warnings cap at
+  10 entries plus one summary line (2026-11-28, DECISIONS).
+
+**Instance-facing bounds and failure taxonomy** (2026-11-28, DECISIONS):
+one `GET` with dial 1 s / whole request 30 s, and the response body caps
+at **8 MiB** (`too_large`, exit 5). A 403 is `format_refused` (5) with the
+message stating the fact and the advice conditional — the cause is not
+knowable from the 403 itself. A 2xx whose body is not a usable search
+response is `invalid_response` (5) naming what failed — never
+`unreachable`: the instance answered. Any error message echoing caller
+input truncates the echo (200 runes). `--query -` caps stdin at 64 KiB
+(over → `invalid_flag`, never a silent buffer).
 
 ## 7. `blip read`
 
@@ -210,15 +231,17 @@ blip read <url…>                # 1..N URLs, or - (one URL per line)
 
 | flag | meaning |
 |---|---|
-| `--max-chars` | output cap, default **20000**; the cap is absolute on every view — whole items drop first, a single remaining item that alone exceeds the cap is cut at its finest internal boundary (paragraphs, then lines, then runes), the marker counting what was omitted |
+| `--max-chars` | output cap, default **20000** (0 is the default too); the cap bounds the **whole returned payload** on every view — shared across `content` and the arrays (2026-11-28, DECISIONS) — whole items drop first, a single remaining item that alone exceeds the remainder is cut at its finest internal boundary (paragraphs, then lines, then runes), the marker counting what was omitted |
 | `--outline` | only the heading outline: `[{id, level, title, chars}]` |
 | `--section <id\|heading>` | one section by id or heading text; repeatable |
 | `--for <query>` | rank sections against the query (BM25 over heading+paragraph chunks); top 3 passages |
 | `--links` | main-content links only (`{text, url}`); navigation and footer excluded |
-| `--allow-private` | permit loopback/private/link-local targets (default refused — SSRF guard) |
+| `--allow-private` | permit the §11.3 non-public set (default refused — SSRF guard) |
 
 **The view flags (`--outline`, `--section`, `--for`, `--links`) are mutually
-exclusive.** Any two in one call is exit `2`. `--max-chars` composes with any
+exclusive.** Any two in one call is exit `2`; an explicitly false view flag
+(`--outline=false`) selects nothing (2026-11-28, DECISIONS). `--max-chars`
+composes with any
 of them. An agent that wants two views makes two calls.
 
 JSON form — an array always, one object per URL, whatever the count:
@@ -226,7 +249,7 @@ JSON form — an array always, one object per URL, whatever the count:
 ```json
 {"url": "…", "final_url": "…", "title": "…", "published": null, "modified": null,
  "lang": "en", "content_type": "text/html", "extraction": "http",
- "chars": 18422, "truncated": false,
+ "chars": 18422, "truncated": false, "needs_js": false,
  "content": "## Service\n…",
  "outline": [{"id": "service", "level": 2, "title": "Service", "chars": 2100}],
  "sections": [], "links": []}
@@ -236,8 +259,13 @@ JSON form — an array always, one object per URL, whatever the count:
   by stripping, 75–95 % is link targets (which `--links` already exposes);
   the syntax itself is 2–3 %, and dropping it costs heading ids, code-fence
   languages and list structure.
-- **No token accounting.** Output size is `chars` only; a token field would be
-  a guess or a per-model tokeniser. `--max-chars` is the budget knob.
+- **No token accounting.** `chars` measures `content` alone (2026-11-28,
+  DECISIONS); a token field would be
+  a guess or a per-model tokeniser. `--max-chars` is the budget knob — one
+  number for the whole payload (the cap block below).
+- **The payload's `url` is the caller's named URL with userinfo stripped**
+  (as `final_url` always was; 2026-11-28, DECISIONS): a credential in a URL
+  never reaches stdout, stderr or the `Referer`.
 - **Extraction produces a document model, not a blob**: an ordered list of
   sections (id, level, heading title, char count) plus front matter, links and
   metadata. The view flags are views onto that model; `--max-chars` bounds
@@ -252,24 +280,36 @@ JSON form — an array always, one object per URL, whatever the count:
   sections *plus* the outline, so the next call can be targeted instead of
   re-fetching blindly.
 - **Truncation markers** (2026-11-27, DECISIONS): `… 7 sections omitted
-  (14,300 chars)` — sections, paragraphs, links and passages counted whole;
-  the mixed form `… 2 sections, 3 paragraphs omitted (C chars)` when whole
+  (14,300 chars)` — sections, paragraphs, links, passages, outline entries
+  and section entries counted whole; the mixed form `… 2 sections, 3
+  paragraphs omitted (C chars)` when whole
   sections were dropped and a kept section was cut inside; and `… C chars
   omitted` for a tail cut inside a single item. The marker is never charged
   against the cap (a bounded overshoot), and `chars` never exceeds the cap
-  plus the marker's own length.
+  plus the marker's own length. `truncated: true` iff anything was dropped
+  or cut anywhere in the payload (2026-11-28, DECISIONS) — the flag is the
+  payload's, not `content`'s.
 - **Links** are filtered to the main content region.
 
-**Content types** (2026-11-27, DECISIONS): the branch keys on the response's
-declared media type — the Content-Type up to `;`, trimmed, lowercased.
-`text/html`, `application/xhtml+xml` and absent or unrecognized types keep
-today's pipeline (parse, readability, markdown). Every other `text/*` and
-`application/json` pass through verbatim: charset-decoded, no start-tag
-guard, no HTML parse, no readability, no escaping, the absolute cap's
-cascade on `--max-chars`, `title` and `lang` empty; `text/markdown` (and
-`text/x-markdown`) additionally feeds its own ATX headings into the section
-model, so `--outline`, `--section` and `--for` work on raw markdown, fences
-atomic as ever. Every other media type is refused `unsupported_type`
+**Content types** (2026-11-27, DECISIONS; revised 2026-11-28): the branch
+keys on the response's declared media type — the Content-Type up to `;`,
+trimmed, lowercased; a value that is not one `type/subtype` token (a comma
+list, garbage) is unrecognized. `text/html`, `application/xhtml+xml` and
+absent or unrecognized types keep today's pipeline (parse, readability,
+markdown). Every other `text/*` and `application/json` pass through
+verbatim: decoded by the declared charset parameter only (a decodable
+label honoured, else UTF-8 strict — no HTML meta prescan, no
+windows-1252 fallback; a leading BOM is stripped; 2026-11-28, DECISIONS),
+no start-tag guard, no HTML parse, no readability, no escaping, the
+shared cap's cascade on `--max-chars`, `title` and `lang` empty;
+`text/markdown` (and `text/x-markdown`) additionally feeds its own ATX
+headings into the section model, so `--outline`, `--section` and `--for`
+work on raw markdown, fences atomic as ever — and a `text/plain` (and
+`text/x-plain`) body that passes a conservative markdown test — at least
+one ATX heading plus a fenced block or a second ATX heading — feeds the
+same markdown branch (the GitHub-raw class, served `text/plain`;
+2026-11-28, DECISIONS); prose with a single leading `#` line stays
+verbatim. Every other media type is refused `unsupported_type`
 (exit 5, the message naming the media type). The body thresholds do not
 fire in the passthrough branch — no script can exist there; an empty
 passthrough body stays `empty`. The 5 MiB body cap applies upstream of
@@ -283,24 +323,49 @@ transform is generic, no class names, no site list (the GitHub
 `div.markdown-heading` shape, measured 27 source headings → 0 surviving,
 restored to 15 by the unwrap). Tables render as GFM markdown tables with
 minimal cell padding, from the stock `plugin/table` of the html-to-markdown
-module (§12's listed packages unchanged).
+module (§12's listed packages unchanged). The splitter's fence tracking
+is CommonMark-shaped (2026-11-28, DECISIONS, superseding the 2026-11-25
+boundary entry's "cosmetic" claim): a fence opens only on a line-start
+run of 3+ backticks or tildes with ≤3 leading spaces and nothing but
+whitespace after the run, and closes only on a run of the same character
+at least as long — a line-start ``` code span is never a fence; a heading
+line carries ≤3 leading spaces, deeper indentation is code; chunk
+trimming never strips a code line's indentation.
 
-**View payloads and cap composition** (the absolute cap, 2026-11-27,
-DECISIONS, revising the 2026-11-25 whole-item pin): the cap is absolute on
-every view. Whole items drop from the tail first — sections, passages,
-links; outline entries are never cut, the cap only selects whole entries —
-and when a single remaining item alone exceeds the cap it is cut at its
-finest internal boundary: paragraphs (blank lines, fences atomic), then
-lines, then runes, the marker counting what was omitted; a section is never
-reduced below its heading line, and the headingless default view is
-preamble-only and rides the same cascade. `truncated: true` iff anything
-was dropped or cut, and the marker in `content` always says when the cap
-fired; the marker is never charged against the cap (the 2026-11-25 pin, a
-bounded overshoot). One 20000 default serves every view. Per view:
+**Known limitations, recorded not chased** (2026-11-28, DECISIONS):
+setext (`===`/`---`) headings are not recognised — the markdown branch is
+ATX-only; `<h1>` surfaces as level 2 (upstream go-readability rewrites
+h1→h2 before the html-to-markdown render, so `level` is relative order,
+not absolute depth); `--links` resolves against the userinfo-stripped
+`final_url`, not `<base href>`; a `--for` passage before the first heading
+carries the preamble's empty parent entry (`id`, `level`, `title` all
+empty — unaddressable by `--section`, by design); a section ends at the
+next heading of any level (no subtree selection).
+
+**View payloads and cap composition** (the shared budget, 2026-11-28,
+DECISIONS, revising the 2026-11-25/27 cap-composition pins): the cap
+bounds the whole returned payload, and the allocation is
+navigation-first: the outline draws first — entries weighed by their own
+serialized chars (id, title, level, chars), whole trailing entries drop —
+then the view's `sections` metadata entries (own chars, whole trailing
+entries drop), then the main field — content, links or passages — takes
+the remainder through the 2026-11-27 cascade unchanged within it: whole
+items drop from the tail first, and when a single remaining item alone
+exceeds the remainder it is cut at its finest internal boundary —
+paragraphs (blank lines, fences atomic), then lines, then runes — the
+marker counting what was omitted; a section is never reduced below its
+heading line, and the headingless default view is preamble-only and
+rides the same cascade. Every field reports its own omissions through
+the marker forms (`… M outline entries omitted (C chars)` and the
+section-entry noun join them), so a partial or empty list is explicit;
+`truncated: true` iff anything was dropped or cut anywhere in the
+payload; the marker is never charged against the cap (the 2026-11-25
+pin, a bounded overshoot). One 20000 default serves every view. Per
+view:
 
 - `--outline`: `outline` populated, `content` empty (or the marker),
-  `sections` and `links` empty; the cap bounds the cumulative section
-  `chars` of outline entries, whole trailing entries dropped.
+  `sections` and `links` empty; the outline draws the whole cap, entries
+  weighed by their own serialized chars, whole trailing entries dropped.
 - `--section`: `sections` carries the matched entries in document order
   (argument order is irrelevant), `content` their markdown joined in the
   same order. An id match is exact and wins over a title collision; a
@@ -339,10 +404,13 @@ bounded overshoot). One 20000 default serves every view. Per view:
 shares the registrable domain (eTLD+1) of a URL the caller named in that
 call; IP literals compare by exact host; `http`→`https` is allowed,
 `https`→`http` never; at most 5 hops. `Referer` is sent only on same-origin
-hops. A refused hop is exit `5` with `error.code: redirect_blocked` and the
+hops, built from the userinfo-stripped URL. A refused hop — outside the
+named site's registrable domain, or a `Location` that cannot be used for
+any reason, control bytes included (2026-11-28, DECISIONS) — is exit `5`
+with `error.code: redirect_blocked` and the
 target URL, so the agent can fetch it explicitly; followed hops are reported
-in `final_url`. The private-address guard runs on every hop. With
-`--allow-private` loopback/private/link-local targets are permitted.
+in `final_url`. The private-address guard runs on every hop against the
+§11.3 set.
 
 **No robots.txt.** `read`'s only requests are the target URL and its
 redirect hops. Read requests (the first hop and every redirect hop) are
@@ -361,7 +429,8 @@ else: blip identifies itself to blip's own destination (§11).
 **Multiple URLs.** Every URL is processed even if some fail. A failed entry
 is `{url, error: {code, message}}`. Exit `0` if at least one URL produced
 content, `7` if none did (N>1); a single URL keeps `3`/`4`/`5`. `-` reads one
-URL per line, cannot be combined with positional URLs, and empty stdin is
+URL per line, cannot be combined with positional URLs, caps stdin at
+1 MiB (over → `invalid_flag`, 2026-11-28, DECISIONS), and empty stdin is
 exit `2`.
 
 **Failure taxonomy** (in `error.code`, so an agent can retry elsewhere
@@ -370,10 +439,11 @@ instead of guessing):
 | code | meaning | exit |
 |---|---|---|
 | `http_error` | non-2xx final status | 5 |
+| `unreachable` | the request failed at the transport layer (dial, TLS, refused, stalled); the message names the failure class (2026-11-28, DECISIONS — joined the closed table) | 4 |
 | `paywall` | reserved — never emitted in v1 (DECISIONS 2026-11-24); a paywalled page surfaces as whatever a plain fetch yields | — |
 | `too_large` | body over the internal 5 MiB cap | 5 |
 | `redirect_blocked` | hop outside the named site's registrable domain | 5 |
-| `needs_js` | extracted body below threshold while the page carries scripts | 3 |
+| `needs_js` | an extracted body that is empty or a placeholder shell while the page carries scripts (2026-11-28, DECISIONS: a below-threshold body that still has content returns normally with `needs_js: true` on the URL object — the flag, not the error, is the agent's escalation hint; the error never discards content blip actually extracted) | 3 |
 | `empty` | nothing extractable | 3 |
 | `no_section` | a `--section` value matched no section of the page (DECISIONS 2026-11-25); per-URL, all-or-nothing per URL | 3 |
 | `no_match` | a `--for` query matched no passage — every BM25 chunk scored zero (DECISIONS 2026-11-25) | 3 |
@@ -438,7 +508,14 @@ preflight failure aborts before any engine probe (`engines: []`). Order:
 sequential in `/config` order. Budgets: `/healthz` dial 1 s / total 5 s;
 `/config`, the preflight and each engine probe dial 1 s / total 20 s (the
 constants live in `internal/search`; the caller's context is always
-honoured).
+honoured). Every instance-facing response body caps at 8 MiB — a body
+over the cap is the existing unusable-body finding for its step
+(`config.unreadable` for `/config`, `search.unavailable` for the
+preflight, the engine's `error` for a probe; 2026-11-28, DECISIONS).
+`engines[].name` and `engines[].error` echo capped at 500 runes. There is
+no total deadline across engines: the sequence runs on per-engine budgets,
+and `--all-engines` against a stock instance runs as long as its engine
+list takes — §8's wall-time line describes the managed set only.
 
 **The per-engine probe** is one
 `GET /search?q=blip-doctor&format=json&engines=<name>` — SearXNG's `engines`
@@ -510,7 +587,8 @@ settings bind unreadable under SELinux — see DECISIONS.)
    - no state file but a labelled container exists → exit `5`: `up` never
      adopts a container whose provenance it cannot verify (run `down`, which
      sweeps the label, then `up`);
-   - state and container disagree (recorded backend cannot inspect the
+   - state and container disagree (the recorded backend is not the
+     runtime in effect — 2026-11-28, DECISIONS; recorded backend cannot inspect the
      recorded id; id resolves to a container without our label; recorded port
      differs from the published port — the comparison applies to a
      **running** recorded container (a stopped one reports no port; it is
@@ -518,8 +596,13 @@ settings bind unreadable under SELinux — see DECISIONS.)
      recorded id) → exit `5`;
    - state present, container gone, no labelled container → cold start;
    - labels `com.blip.settings-sha256` or `com.blip.image` differ from the
-     current build → stop, remove, cold start (a new binary recreates
-     automatically; there is no `--recreate`);
+     current build → pull the image (verifying it exists) **before** the
+     stop/remove, then cold start (a new binary recreates
+     automatically; there is no `--recreate`; 2026-11-28, DECISIONS —
+     the destructive step never precedes the step that can fail outside
+     the machine). A failed `up` that has already removed the recorded
+     container deletes `instance.json`: no state record outlives its
+     container;
    - labels match and `/healthz` answers → exit `0`;
    - labels match but not running/healthy → stop, remove, cold start.
 3. Cold start: choose an ephemeral loopback port; write the embedded
@@ -558,10 +641,13 @@ URL line**, `down` prints nothing; stderr: pull progress forwarded
 verbatim, one plain-text line per mutation action, errors the
 single-line JSON object as ever.
 
-Pins, same date (the runtime-flag pins withdrawn 2026-11-27): the
-lock is a **blocking** `flock` — no timeout, flock
-releases on process death, so no stale-lock case exists — held by both
-commands for the whole flow, so a second `up` serialises and then
+Pins, same date (the runtime-flag pins withdrawn 2026-11-27; the lock
+pin revised 2026-11-28): the
+lock is a **blocking** `flock` held by both commands for the whole flow,
+acquired context-aware — no timeout, flock releases on process death, so
+no stale-lock case exists, and a parked `up`/`down` exits promptly when the
+caller's context is cancelled (SIGINT/SIGTERM included; 2026-11-28,
+DECISIONS) — so a second `up` serialises and then
 re-runs the decision table; `--image` takes any non-empty ref and
 an empty one is `invalid_flag` 2; the default image is pinned
 `docker.io/searxng/searxng:2026.11.23-a7163d091` (dated tags carry
@@ -575,7 +661,8 @@ context always honoured, 2xx = ready — and on readiness failure the
 container is stopped and removed: a failed `up` leaves no container —
 best-effort: the reported failure still wins, the stop/remove is
 attempted even on a wedged path, and a cleanup that itself fails names
-the leftover on stderr after the error object.
+the leftover on stderr after the error object; the detached cleanup
+carries its own deadline (2026-11-28, DECISIONS).
 Doctor is unchanged: container-vs-state checks are `up`'s decision
 table (DECISIONS 2026-11-25 stands).
 
@@ -673,8 +760,14 @@ never rewritten under a running container.
    caller named plus redirect hops within their registrable domains. The
    transport is built with `Proxy: nil` — the proxy environment must not add
    an egress destination. A test asserts no request dials outside its rule.
-   `search` never follows redirects (a 3xx is `external_bang`); `read`
-   refuses private addresses unless `--allow-private`.
+   `search` never follows redirects (an absolute foreign 3xx is
+   `external_bang`; §6). `read` refuses non-public addresses unless
+   `--allow-private` (2026-11-28, DECISIONS: the refused set is loopback,
+   RFC1918/ULA, link-local, and everything that is not global unicast or
+   sits in an IANA special-purpose block — CGNAT 100.64/10 (cloud metadata
+   lives inside it), benchmarking 198.18/15, 192.0.0.0/24, 192.88.99.0/24,
+   240/4 with broadcast, all multicast; IPv4-mapped addresses unmapped
+   before the check; `--allow-private` permits exactly that set).
 4. **No telemetry, no phone-home, no update checks.**
 5. **`blip doctor` names the destination** in its JSON output, so an agent
    can verify where its query went.
@@ -682,8 +775,10 @@ never rewritten under a running container.
    user's machine, no instance in front of it; no cookies; `Referer` only on
    same-origin hops; nothing fetched that the caller did not name, save an
    in-domain redirect hop.
-7. **Nothing is recorded.** The only files blip creates are `instance.json`
-   and `settings.yml`, both only via `instance up`, neither holding query
+7. **Nothing is recorded.** The only files blip creates are `instance.json`,
+   `settings.yml` and the lock file
+   `$XDG_RUNTIME_DIR/blip/instance.lock` (plus its directory; 2026-11-28,
+   DECISIONS) — the first two only via `instance up`, none holding query
    data.
 
 **Fingerprint** (2026-11-27, DECISIONS): read requests are Chrome-shaped
