@@ -28,7 +28,9 @@ const (
 // page. maxChars of 0 means the default 20000; the cap is absolute by the
 // shared cascade: whole sections drop from the tail, then the first kept
 // section is cut within at its paragraph, line or rune boundary, its
-// heading line never cut, with the marker counting what was omitted.
+// heading line never cut, with the marker counting what was omitted. The
+// cap bounds the whole payload, so the outline draws first and the body's
+// cascade takes the remainder (defaultPayload).
 func Extract(rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 	if maxChars == 0 {
 		maxChars = defaultMaxChars
@@ -38,14 +40,7 @@ func Extract(rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	content, truncated := assemble(ex.preamble, ex.sections, maxChars)
-
-	doc := ex.document(rawURL, fr)
-	doc.Content = content
-	doc.Chars = runeCount(content)
-	doc.Truncated = truncated
-	return doc, nil
+	return defaultPayload(ex, rawURL, fr, maxChars), nil
 }
 
 // extraction is the artifact the views share: the front matter, the

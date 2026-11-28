@@ -580,7 +580,10 @@ func TestExtractOversizePreambleOneSection(t *testing.T) {
 		"<h2>Only</h2><p>short</p>" +
 		"</article></body></html>"
 
-	doc, err := read.Extract("http://example.org/pre", pageResult(page, "text/html; charset=utf-8"), 0)
+	// The shared budget charges the page's one-entry outline (11 runes,
+	// measured, probe 0223) first: 20000 + 11 leaves the preamble its
+	// measured 20000.
+	doc, err := read.Extract("http://example.org/pre", pageResult(page, "text/html; charset=utf-8"), 20011)
 	if err != nil {
 		t.Fatalf("extraction must succeed: %v", err)
 	}
@@ -809,10 +812,12 @@ func TestExtractOutlineView(t *testing.T) {
 }
 
 func TestExtractOutlineViewSmallCap(t *testing.T) {
-	// bigPage(8, 300): eight sections of 306 chars each (measured, probe
-	// 0065). A 650-char cap keeps two whole entries (612) and drops the
-	// trailing six (1836).
-	doc := outlineView(t, bigPage(8, 300), 650)
+	// Under the shared budget an outline entry weighs its own serialized
+	// runes - id, title, level, chars - not the body it points at:
+	// bigPage(8, 300)'s eight entries weigh 8 runes each, 64 in all
+	// (measured, probe 0223). A 20-char cap keeps two whole entries (16)
+	// and drops the trailing six (48).
+	doc := outlineView(t, bigPage(8, 300), 20)
 
 	if len(doc.Outline) != 2 {
 		t.Fatalf("outline has %d entries, want 2 under the cap", len(doc.Outline))
@@ -820,7 +825,7 @@ func TestExtractOutlineViewSmallCap(t *testing.T) {
 	if !doc.Truncated {
 		t.Fatal("the cap fired; truncated must be true")
 	}
-	if !strings.HasPrefix(doc.Content, "… 6 sections omitted (") || !strings.HasSuffix(doc.Content, " chars)\n") {
+	if !strings.HasPrefix(doc.Content, "… 6 outline entries omitted (48 chars)") || !strings.HasSuffix(doc.Content, "\n") {
 		t.Fatalf("content %q, want the whole-item marker", doc.Content)
 	}
 	if doc.Outline[0].Chars == 0 || doc.Outline[1].Chars == 0 {
@@ -991,11 +996,12 @@ func TestExtractViewDefaultMatchesExtract(t *testing.T) {
 // --- task 1 review pins (job 0066's uncovered cases) ---
 
 func TestExtractOutlineViewFirstItemExceeds(t *testing.T) {
-	// Outline entries are never cut: bigPage(3, 3000) has three entries of
-	// 3006 runes each (measured, probe 0175), so under a 1000-char cap not
-	// even the first entry fits and every entry drops whole, all three
-	// counted in the marker.
-	doc := outlineView(t, bigPage(3, 3000), 1000)
+	// Outline entries are never cut: bigPage(3, 3000) has three entries
+	// weighing 9 runes each - id, title, level and the four digits of the
+	// measured 3006 chars (probe 0223) - so under an 8-char cap not even
+	// the first entry fits and every entry drops whole, all three counted
+	// in the marker.
+	doc := outlineView(t, bigPage(3, 3000), 8)
 
 	if len(doc.Outline) != 0 {
 		t.Fatalf("outline %v, want every entry dropped under a cap that fits no entry", doc.Outline)
@@ -1003,8 +1009,8 @@ func TestExtractOutlineViewFirstItemExceeds(t *testing.T) {
 	if !doc.Truncated {
 		t.Fatal("the cap fired; truncated must be true")
 	}
-	if doc.Content != "… 3 sections omitted (9018 chars)\n" {
-		t.Fatalf("content %q, want the exact whole-item marker over all three entries", doc.Content)
+	if doc.Content != "… 3 outline entries omitted (27 chars)\n" {
+		t.Fatalf("content %q, want the exact whole-entry marker over all three entries", doc.Content)
 	}
 }
 
@@ -1491,7 +1497,10 @@ func TestExtractSectionMissingSingle(t *testing.T) {
 func TestExtractSectionSmallCap(t *testing.T) {
 	// The cap drops whole matched sections from the end: service stays
 	// (~90 chars), setup is dropped with the marker.
-	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 120)
+	// sectionPage's six-entry outline weighs 132 runes and the two matched
+	// entries 30 (measured, probe 0223): 120 + 132 + 30 leaves the
+	// content its measured 120.
+	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 282)
 
 	if len(doc.Sections) != 1 || doc.Sections[0].ID != "service" {
 		t.Fatalf("sections %v, want only the first match under the cap", doc.Sections)
@@ -1753,7 +1762,10 @@ func TestExtractForPreamblePacks(t *testing.T) {
 func TestExtractSectionCapChargesJoins(t *testing.T) {
 	// The cap measures the joined content (M3's assemble rule): 90+79
 	// weights fit 170, but the join is 171 — the second match drops.
-	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 170)
+	// The shared budget charges the outline (132) and the two section
+	// entries (30) first (measured, probe 0223): 170 + 162 leaves the
+	// content the measured 170 whose join is the point.
+	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 332)
 
 	if len(doc.Sections) != 1 || doc.Sections[0].ID != "service" {
 		t.Fatalf("sections %v, want the second match dropped over the join", doc.Sections)
@@ -1771,7 +1783,10 @@ func TestExtractSectionFirstItemExceeds(t *testing.T) {
 	// (measured, probe 0175) against a 50-char cap: its one paragraph is
 	// cut within - the heading line stays - never kept whole, while the
 	// setup match (79 runes) drops and is counted.
-	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 50)
+	// The shared budget charges the outline (132) and the two section
+	// entries (30) first (measured, probe 0223): 50 + 162 leaves the
+	// content its measured 50.
+	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 212)
 
 	if len(doc.Sections) != 1 || doc.Sections[0].ID != "service" {
 		t.Fatalf("sections %v, want only the service match", doc.Sections)
@@ -1946,12 +1961,16 @@ func TestExtractForCodeTextScores(t *testing.T) {
 func TestExtractForJoinChargeBoundary(t *testing.T) {
 	// The --for cap charges the joins: two 68-rune passages joined are
 	// 139 runes — 139 keeps both unmarked, 138 drops the second.
-	all := forView(t, forTiesPage, "alpha", 139)
+	// The shared budget charges the outline (41) and the two section
+	// entries (28) first (measured, probe 0223): 139 + 69 keeps both
+	// passages unmarked.
+	all := forView(t, forTiesPage, "alpha", 208)
 	if len(all.Sections) != 2 || all.Truncated {
 		t.Fatalf("cap 139 must keep both passages unmarked: %v, truncated %v", all.Sections, all.Truncated)
 	}
 
-	one := forView(t, forTiesPage, "alpha", 138)
+	// One rune less of the same content budget: 138 + 69.
+	one := forView(t, forTiesPage, "alpha", 207)
 	if len(one.Sections) != 1 || one.Sections[0].ID != "first" {
 		t.Fatalf("sections %v, want only the top passage at cap 138", one.Sections)
 	}
@@ -2418,7 +2437,7 @@ func TestExtractForEncodedParensDestination(t *testing.T) {
 // The truncation marker forms of DESIGN §7 (2026-11-27).
 var (
 	reMixedMarker   = regexp.MustCompile(`… (\d+) sections, (\d+) paragraphs omitted \((\d+) chars\)`)
-	reItemsMarker   = regexp.MustCompile(`… (\d+) (sections|paragraphs|links|passages) omitted \((\d+) chars\)`)
+	reItemsMarker   = regexp.MustCompile(`… (\d+) (sections|paragraphs|links|passages|outline entries|section entries) omitted \((\d+) chars\)`)
 	reTailCutMarker = regexp.MustCompile(`… (\d+) chars omitted`)
 )
 
@@ -2662,7 +2681,10 @@ func TestExtractOversizeFirstSectionMixed(t *testing.T) {
 	// drop whole, then the first section's trailing paragraphs drop
 	// whole: the heading line and the first paragraphs stay and the
 	// marker is the mixed sections-plus-paragraphs form.
-	doc, err := read.Extract("http://example.org/mixed", pageResult(mixedFirstSectionPage(), "text/html; charset=utf-8"), 450)
+	// The shared budget charges the fixture's three-entry outline first:
+	// 78 runes (measured, probe 0223), so the cap is 450 + 78 to leave
+	// the content its measured 450.
+	doc, err := read.Extract("http://example.org/mixed", pageResult(mixedFirstSectionPage(), "text/html; charset=utf-8"), 528)
 	if err != nil {
 		t.Fatalf("an over-cap page must extract: %v", err)
 	}
@@ -2694,7 +2716,10 @@ func TestExtractHeadingLineAloneOverCap(t *testing.T) {
 	// against a 50-char cap. A section is never reduced below its
 	// heading line, so it drops entirely: the content is just the marker
 	// counting it, and the outline still lists the section.
-	doc, err := read.Extract("http://example.org/notice", pageResult(oversizeHeadingPage(), "text/html; charset=utf-8"), 50)
+	// The outline entry is the long heading itself and weighs 274 runes
+	// (measured, probe 0223): the shared budget needs 50 + 274 for the
+	// content to keep its measured 50.
+	doc, err := read.Extract("http://example.org/notice", pageResult(oversizeHeadingPage(), "text/html; charset=utf-8"), 324)
 	if err != nil {
 		t.Fatalf("an over-cap page must extract: %v", err)
 	}
@@ -2714,7 +2739,10 @@ func TestExtractSectionViewOversizeMatchCut(t *testing.T) {
 	// 276 runes alone) against a 120-char cap: it is never kept whole -
 	// the heading line and the first paragraph (89 runes, 102 joined)
 	// stay and the trailing two paragraphs drop, counted.
-	doc := sectionView(t, narrowSectionPage(), []string{"cut-here"}, 120)
+	// The shared budget charges narrowSectionPage's two-entry outline (33
+	// runes) and the matched section entry (20 runes) first (measured,
+	// probe 0223): 120 + 33 + 20 leaves the content its measured 120.
+	doc := sectionView(t, narrowSectionPage(), []string{"cut-here"}, 173)
 
 	if len(doc.Sections) != 1 || doc.Sections[0].ID != "cut-here" {
 		t.Fatalf("sections %v, want the one matched section", doc.Sections)
@@ -2742,7 +2770,9 @@ func TestExtractLinksViewSingleLinkOverCap(t *testing.T) {
 	// 60 text runes over the 23-rune url http://example.org/kept, cap 30.
 	// The URL survives whole and the text is rune-cut to 7, so the kept
 	// entry's text+url is exactly the cap; the 53 cut runes are counted.
-	doc := linksView(t, longTextLinkPage(), 30)
+	// The outline draws first: the one entry weighs 18 runes (measured,
+	// probe 0223), so 18 + 30 leaves the links their measured 30.
+	doc := linksView(t, longTextLinkPage(), 48)
 
 	if len(doc.Links) != 1 {
 		t.Fatalf("links %v, want the one link", doc.Links)
@@ -3030,7 +3060,9 @@ func TestExtractPreambleOversizeHeadingSection(t *testing.T) {
 	// runes - 240 joined - at a 200-char cap. The preamble fits and is
 	// kept whole; the section is never reduced below its heading line, so
 	// it drops whole and is counted, and no bare heading is emitted.
-	doc, err := read.Extract("http://example.org/notice", pageResult(preambleOversizeHeadingPage(), "text/html; charset=utf-8"), 200)
+	// The outline entry weighs 274 runes (measured, probe 0223), so the
+	// shared budget needs 200 + 274 for the content's measured 200.
+	doc, err := read.Extract("http://example.org/notice", pageResult(preambleOversizeHeadingPage(), "text/html; charset=utf-8"), 474)
 	if err != nil {
 		t.Fatalf("a page with an oversize heading section must extract: %v", err)
 	}
@@ -3056,7 +3088,10 @@ func TestExtractSectionViewLineAndParagraphCut(t *testing.T) {
 	// stops at that line boundary, the second paragraph drops whole and
 	// the third line is the tail cut. The markers are the composed form on
 	// separate trailing lines, the whole-item line first.
-	doc := sectionView(t, lineCutSectionPage(), []string{"broken-lines"}, 200)
+	// The shared budget charges the one-entry outline (28 runes) and the
+	// matched section entry (28) first (measured, probe 0223):
+	// 200 + 28 + 28 leaves the content its measured 200.
+	doc := sectionView(t, lineCutSectionPage(), []string{"broken-lines"}, 256)
 
 	if len(doc.Sections) != 1 || doc.Sections[0].ID != "broken-lines" {
 		t.Fatalf("sections %v, want the one matched section", doc.Sections)
@@ -3094,7 +3129,11 @@ func TestExtractForViewOversizePassageCut(t *testing.T) {
 	// - the heading line plus 30 runes of prose is 40 runes, the passage's
 	// own chars. The second tied passage drops whole and is counted; the
 	// cut tail is counted separately.
-	doc := forView(t, forTiesPage, "alpha", 40)
+	// The shared budget charges forTiesPage's three-entry outline (41
+	// runes) and the two passages' section entries (13 + 15) first
+	// (measured, probe 0223): 40 + 41 + 28 leaves the passages their
+	// measured 40.
+	doc := forView(t, forTiesPage, "alpha", 109)
 
 	if len(doc.Sections) != 1 || doc.Sections[0].ID != "first" {
 		t.Fatalf("sections %v, want only the top passage under the cap", doc.Sections)
@@ -3118,11 +3157,12 @@ func TestExtractForViewOversizePassageCut(t *testing.T) {
 
 func TestExtractLinksURLAloneOverCap(t *testing.T) {
 	// Case 8 (regression, measured): --links on longTextLinkPage (60-rune
-	// text over the 23-rune URL) with cap 10. The URL alone exceeds the
-	// cap: the entry keeps an empty text and the URL rune-cut at the cap -
-	// its first 10 runes - and the content is just the tail-cut marker
-	// counting the remaining 73.
-	doc := linksView(t, longTextLinkPage(), 10)
+	// text over the 23-rune URL). The outline draws first: the one entry
+	// weighs 18 runes (measured, probe 0223), so 18 + 10 leaves the links
+	// their 10. The URL alone exceeds that remainder: the entry keeps an
+	// empty text and the URL rune-cut at the remainder - its first 10 runes -
+	// and the content is just the tail-cut marker counting the remaining 73.
+	doc := linksView(t, longTextLinkPage(), 28)
 
 	if len(doc.Links) != 1 {
 		t.Fatalf("links %v, want the one entry cut at the URL", doc.Links)
@@ -3278,7 +3318,10 @@ func TestExtractTwoSectionsExactlyAtCap(t *testing.T) {
 	// terminating newline, which is the cap that keeps both. One rune
 	// less, cap 212, drops the last section whole and counts its 109
 	// runes in the marker.
-	all, err := read.Extract("http://example.org/two-sections", pageResult(twoSectionsAtCapPage(), "text/html; charset=utf-8"), 213)
+	// The shared budget charges the two-entry outline first: 60 runes
+	// measured (probe 0223), so 213 + 60 and 212 + 60 leave the content
+	// the measured 213 and 212.
+	all, err := read.Extract("http://example.org/two-sections", pageResult(twoSectionsAtCapPage(), "text/html; charset=utf-8"), 273)
 	if err != nil {
 		t.Fatalf("a page landing at the charged cap must extract: %v", err)
 	}
@@ -3301,7 +3344,7 @@ func TestExtractTwoSectionsExactlyAtCap(t *testing.T) {
 	}
 
 	// One rune short of the charged width: the second section drops whole.
-	one, err := read.Extract("http://example.org/two-sections", pageResult(twoSectionsAtCapPage(), "text/html; charset=utf-8"), 212)
+	one, err := read.Extract("http://example.org/two-sections", pageResult(twoSectionsAtCapPage(), "text/html; charset=utf-8"), 272)
 	if err != nil {
 		t.Fatalf("a page one rune over the cap must extract: %v", err)
 	}
@@ -4163,7 +4206,14 @@ func TestExtractContentTypeMarkdownSectionHeadingOverCap(t *testing.T) {
 	// dropped chunk's 92 chars, truncated is true, and the heading is never
 	// cut. Measured on the branch, this already holds: content
 	// "… 1 sections omitted (92 chars)\n" (chars 32).
-	doc, err := read.ExtractView("http://example.org/md-heading-over-cap", pageResult(markdownHeadingOverCapBody, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewSection, Sections: []string{markdownHeadingOverCapID}}, 40)
+	// Case 3: the composition of the already-pinned --section rules. The
+	// matched section's heading line alone exceeds the cap, so the section
+	// drops whole: sections is empty, content is marker-only and counts the
+	// dropped chunk's 92 chars, truncated is true, and the heading is never
+	// cut. The shared budget charges this markdown page's two-entry outline
+	// (132 runes) and the matched section entry (119) first (measured, probe
+	// 0223): 40 + 132 + 119 leaves the content its 40.
+	doc, err := read.ExtractView("http://example.org/md-heading-over-cap", pageResult(markdownHeadingOverCapBody, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewSection, Sections: []string{markdownHeadingOverCapID}}, 291)
 	if err != nil {
 		t.Fatalf("the --section view must match %q: %v", markdownHeadingOverCapID, err)
 	}
@@ -5483,5 +5533,430 @@ func TestExtractForPipeRowsInsideFence(t *testing.T) {
 	}
 	if !strings.HasSuffix(doc.Content, "\n\n## Pipe Rows In Code\n\n"+trailing+"\n") {
 		t.Fatalf("content %s does not close with the trailing paragraph as its own passage: want the measured heading line plus the paragraph, packed with no fence body", shortContent(doc.Content))
+	}
+}
+
+// --- M9 task 1 (job 0223): the shared output budget ---
+//
+// The cap bounds the whole returned payload (DESIGN §7, 2026-11-28) and the
+// allocation is navigation-first: the outline draws first, entries weighed by
+// their own serialized runes (id, title, level, chars), then the view's
+// sections metadata entries, then the main field from the remainder. Every
+// pre-budget figure below was measured on the untouched tree; every
+// post-budget figure is the contract's formula applied to that same
+// measurement (probe 0223).
+
+// asyncioTitles are the 60 headings of the asyncio-shaped fixture: real
+// task-reference headings, prose under each.
+var asyncioTitles = []string{
+	"Coroutines", "Awaitables", "Running an asyncio Program", "Creating Tasks",
+	"Task Cancellation", "Task Groups", "Sleeping", "Running Tasks Concurrently",
+	"Shielding From Cancellation", "Timeouts", "Waiting Primitives",
+	"Running in Threads", "Scheduling From Other Threads", "Introspection",
+	"Task Object", "Coroutine Object", "Queues", "Locks", "Events",
+	"Conditions", "Semaphores", "Subprocesses", "Streams", "Synchronization Primitives",
+	"Low-level API Index", "Event Loop", "Loop Methods", "Callbacks", "Transports",
+	"Protocols", "StreamReader", "StreamWriter", "Task Factories", "Exception Handling",
+	"Cancellation Semantics", "Async Generators", "Async Context Managers",
+	"Async Iterators", "Async Comprehensions", "Running Blocking Code",
+	"Signals", "Child Watchers", "Server Objects", "Client Sessions",
+	"Debug Mode", "Development Mode", "Policy Objects", "Platform Support",
+	"Windows Specifics", "Unix Signals", "Thread Safety", "Context Variables",
+	"Exception Groups", "Structured Concurrency", "Graceful Shutdown",
+	"Reliable Cancellation", "Backpressure", "Buffering", "Flow Control",
+	"Performance Notes",
+}
+
+const asyncioProse = "The call returns when the coroutine finishes, and the loop keeps its bookkeeping in order while the caller waits. "
+
+// asyncioPage builds the 60-section asyncio-shaped page: each heading with
+// one paragraph of 33 prose repetitions under it. Section chunks measure
+// 3776-3792 runes (measured, probe 0223) and the 60 outline entry weights sum
+// to asyncioOutlineWeight.
+func asyncioPage() string {
+	var b strings.Builder
+	b.WriteString("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>asyncio Task Reference</title></head><body><article>")
+	for _, title := range asyncioTitles {
+		b.WriteString("<h2>" + title + "</h2><p>" + strings.Repeat(asyncioProse, 33) + "</p>")
+	}
+	b.WriteString("</article></body></html>")
+	return b.String()
+}
+
+// The asyncio fixture's measured budget facts (probe 0223): the 60 entry
+// weights sum to 2052 runes, and the widest section chunk is 3795 runes - the
+// cascade never leaves more than one whole section idle, so content drawn from
+// a remainder R lands within R - asyncioWidestSection.
+const (
+	asyncioOutlineWeight = 2052
+	asyncioWidestSection = 3795
+)
+
+// outlineWeight is the contract's entry weight: an entry's own serialized
+// runes, id and title and the decimal digits of level and chars.
+func outlineWeight(s read.Section) int {
+	return len([]rune(s.ID)) + len([]rune(s.Title)) + len([]rune(fmt.Sprint(s.Level))) + len([]rune(fmt.Sprint(s.Chars)))
+}
+
+// outlineWeightSum is the charge a whole outline list takes from the cap.
+func outlineWeightSum(entries []read.Section) int {
+	sum := 0
+	for _, s := range entries {
+		sum += outlineWeight(s)
+	}
+	return sum
+}
+
+func TestExtractOutlineViewSharedBudgetAllEntries(t *testing.T) {
+	// Case 3: --outline's payload is the outline alone, so it draws the
+	// whole cap. The 60 entries weigh 2052 runes in all (measured, probe
+	// 0223), far under the 20000 default: every entry stays and nothing is
+	// dropped or cut. Before the shared budget the cap charged each entry's
+	// referenced body chars instead, so the same page at the same cap kept 5
+	// of 60 with "… 55 sections omitted (207929 chars)" (measured).
+	doc := outlineView(t, asyncioPage(), 20000)
+
+	if len(doc.Outline) != 60 {
+		t.Fatalf("outline has %d entries, want all 60 under the shared budget", len(doc.Outline))
+	}
+	if doc.Truncated {
+		t.Fatal("2052 runes of entries fit a 20000-char cap: nothing was dropped or cut")
+	}
+	if doc.Content != "" {
+		t.Fatalf("content %q, want empty: the whole outline fit, so no marker", doc.Content)
+	}
+	if doc.Chars != 0 {
+		t.Fatalf("chars %d, want 0: the content is empty", doc.Chars)
+	}
+	if got := outlineWeightSum(doc.Outline); got != asyncioOutlineWeight {
+		t.Fatalf("the outline weighs %d runes, want the measured %d", got, asyncioOutlineWeight)
+	}
+	if doc.Outline[0].ID != "coroutines" || doc.Outline[59].ID != "performance-notes" {
+		t.Fatalf("outline runs %q..%q, want the document order coroutines..performance-notes", doc.Outline[0].ID, doc.Outline[59].ID)
+	}
+}
+
+func TestExtractOutlineViewSharedBudgetTrailingDrop(t *testing.T) {
+	// Case 4: --outline at 1000 keeps every entry that fits by the weight
+	// formula and drops whole trailing entries: 30 entries weigh 976 and
+	// fit, the remaining 30 weigh 1076 and are counted (measured, probe
+	// 0223). A document with headings never returns an empty outline without
+	// a marker.
+	doc := outlineView(t, asyncioPage(), 1000)
+
+	if len(doc.Outline) != 30 {
+		t.Fatalf("outline has %d entries, want the 30 that fit by the weight formula", len(doc.Outline))
+	}
+	if got := outlineWeightSum(doc.Outline); got != 976 {
+		t.Fatalf("the kept entries weigh %d runes, want the measured 976 (the 31st does not fit)", got)
+	}
+	if !doc.Truncated {
+		t.Fatal("entries were dropped; truncated must be true")
+	}
+	if doc.Content != "… 30 outline entries omitted (1076 chars)\n" {
+		t.Fatalf("content %q, want the exact outline-entry marker over the dropped 30", doc.Content)
+	}
+	if doc.Chars != len([]rune(doc.Content)) {
+		t.Fatalf("chars %d, want the marker's own rune count: chars measures content alone", doc.Chars)
+	}
+}
+
+func TestExtractDefaultViewAsyncioOutlineCharged(t *testing.T) {
+	// Case 5: the default view charges the 60-entry outline before the
+	// content, leaving a 20000 - 2052 = 17948 remainder. Four sections
+	// joined are 15130 runes and fit; the fifth (18915) does not, so the
+	// trailing 56 drop whole and are counted (211712 runes). Before the
+	// shared budget the outline rode free and the same cap kept five
+	// sections (chars 18954, measured) - Task Cancellation was returned.
+	doc, err := read.Extract("http://example.org/asyncio", pageResult(asyncioPage(), "text/html; charset=utf-8"), 20000)
+	if err != nil {
+		t.Fatalf("the asyncio-shaped page must extract: %v", err)
+	}
+	if len(doc.Outline) != 60 {
+		t.Fatalf("outline has %d entries, want all 60: the outline fits", len(doc.Outline))
+	}
+	if strings.Contains(doc.Content, "outline entries omitted") {
+		t.Fatalf("content %s carries an outline marker: the whole outline fits", shortContent(doc.Content))
+	}
+	for _, kept := range []string{"## Coroutines", "## Awaitables", "## Running an asyncio Program", "## Creating Tasks"} {
+		if !strings.Contains(doc.Content, kept) {
+			t.Fatalf("content %s must keep %q: four sections fit the remainder", shortContent(doc.Content), kept)
+		}
+	}
+	if strings.Contains(doc.Content, "## Task Cancellation") {
+		t.Fatalf("content %s keeps the fifth section: the outline charge leaves the content its 17948, not the whole cap", shortContent(doc.Content))
+	}
+	if !strings.Contains(doc.Content, "… 56 sections omitted (211712 chars)") {
+		t.Fatalf("content %s, want the marker counting the 56 dropped sections", shortContent(doc.Content))
+	}
+	if !doc.Truncated {
+		t.Fatal("sections were dropped; truncated must be true")
+	}
+	checkCapBound(t, doc, 20000)
+	// The remainder is drawn, not left idle: the cascade idles at most one
+	// whole section of the credited budget.
+	if floor := 20000 - asyncioOutlineWeight - asyncioWidestSection; doc.Chars < floor {
+		t.Fatalf("chars %d, want at least %d: content must take the remainder after the outline", doc.Chars, floor)
+	}
+}
+
+func TestExtractDefaultViewFarmCapOne(t *testing.T) {
+	// Case 2: the default view on the 5000-heading fixture at cap 1. The
+	// outline weighs 62786 runes (measured, probe 0223), so no entry fits
+	// and all 5000 drop to the outline marker; the content cascade, left
+	// with nothing, drops all 5000 sections (357786 chunk runes, measured)
+	// and reports that in the same content.
+	doc, err := read.Extract("http://example.org/farm", pageResult(bigPage(5000, 60), "text/html; charset=utf-8"), 1)
+	if err != nil {
+		t.Fatalf("an over-cap heading farm must extract: %v", err)
+	}
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline has %d entries, want every entry dropped under a 1-char cap", len(doc.Outline))
+	}
+	if !doc.Truncated {
+		t.Fatal("both the outline and the content dropped; truncated must be true")
+	}
+	if !strings.Contains(doc.Content, "… 5000 sections omitted (357786 chars)") {
+		t.Fatalf("content %s, want the content-side marker counting all 5000 dropped sections", shortContent(doc.Content))
+	}
+	// The outline's own marker is the field marker: appended after the
+	// cascade's content, never in place of it.
+	if !strings.HasSuffix(doc.Content, "… 5000 outline entries omitted (62786 chars)\n") {
+		t.Fatalf("content %s, want the outline-entry marker appended after the cascade marker", shortContent(doc.Content))
+	}
+	if doc.Chars < 60 || doc.Chars > 200 {
+		t.Fatalf("chars %d, want just the two marker lines: nothing else fits a 1-char cap", doc.Chars)
+	}
+}
+
+func TestExtractDefaultViewHeadingFarmPressure(t *testing.T) {
+	// Case 6: the outline alone over the cap. At 500 the 62786-rune outline
+	// fits 57 entries (495) and drops the trailing 4943 (62291 runes); the
+	// 5-rune remainder admits only the first section's heading line, so the
+	// content reports both omissions and carries no section body.
+	doc, err := read.Extract("http://example.org/farm", pageResult(bigPage(5000, 60), "text/html; charset=utf-8"), 500)
+	if err != nil {
+		t.Fatalf("an over-cap heading farm must extract: %v", err)
+	}
+	if len(doc.Outline) != 57 {
+		t.Fatalf("outline has %d entries, want the 57 the weight formula fits in 500", len(doc.Outline))
+	}
+	if !doc.Truncated {
+		t.Fatal("entries were dropped from the outline; truncated must be true")
+	}
+	if !strings.Contains(doc.Content, "… 4943 outline entries omitted (62291 chars)") {
+		t.Fatalf("content %s, want the outline-entry marker counting the trailing 4943", shortContent(doc.Content))
+	}
+	if !strings.Contains(doc.Content, "## S1") {
+		t.Fatalf("content %s, want the first section's heading line: it is the only thing the 5-rune remainder fits", shortContent(doc.Content))
+	}
+	if strings.Contains(doc.Content, "end1") {
+		t.Fatalf("content %s carries a section body: the remainder is 5 runes", shortContent(doc.Content))
+	}
+	m := markerMatch(t, reItemsMarker, doc.Content, "content-side sections marker")
+	if m[2] != "sections" {
+		t.Fatalf("the first marker is over %q, want the content-side sections marker before the field marker", m[2])
+	}
+	if doc.Chars > 700 {
+		t.Fatalf("chars %d, want a bounded payload: the cap is 500 plus the markers", doc.Chars)
+	}
+}
+
+func TestExtractLinksViewRemainderAfterOutline(t *testing.T) {
+	// Case 7: --links takes the remainder after the outline.
+	// longTextLinkPage's one entry weighs 18 runes and its link 83 (60 text
+	// runes over the 23-rune url), both measured (probe 0223). At 18 + 83 =
+	// 101 the link is whole and unmarked; at 100 the remainder is one rune
+	// short, so the single link is cut within it - its text loses exactly
+	// the last rune, the URL stays whole.
+	all := linksView(t, longTextLinkPage(), 101)
+	if len(all.Links) != 1 || all.Links[0].URL != "http://example.org/kept" {
+		t.Fatalf("links %v, want the one link kept whole at the measured 101-char remainder boundary", all.Links)
+	}
+	if all.Links[0].Text != strings.Repeat("x", 60) {
+		t.Fatalf("text %q, want all 60 text runes: the whole 83-rune entry fits the remainder", all.Links[0].Text)
+	}
+	if all.Truncated || all.Content != "" {
+		t.Fatalf("truncated %v, content %q: the entry lands exactly on the remainder, nothing was dropped or cut", all.Truncated, all.Content)
+	}
+
+	cut := linksView(t, longTextLinkPage(), 100)
+	if len(cut.Links) != 1 || cut.Links[0].URL != "http://example.org/kept" {
+		t.Fatalf("links %v, want the one link cut within the remainder with its URL intact", cut.Links)
+	}
+	if cut.Links[0].Text != strings.Repeat("x", 59) {
+		t.Fatalf("text %q, want the first 59 of the 60 text runes: one over the remainder cuts one rune", cut.Links[0].Text)
+	}
+	if cut.Content != "… 1 chars omitted\n" {
+		t.Fatalf("content %q, want the tail-cut marker counting the one cut rune", cut.Content)
+	}
+	if !cut.Truncated {
+		t.Fatal("the link was cut; truncated must be true")
+	}
+}
+
+// zeroRemainderPage carries two headings and one link: top-level weight 34
+// (entries 15 and 19) and the link's 7-rune text over the 26-rune resolved
+// url /phantom, 33 in all (measured, probe 0226). At cap 15 the first entry
+// exactly fills the cap.
+func zeroRemainderPage() string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Zero Remainder Notes</title></head><body><article>` +
+		`<h2>Cutoff</h2><p>Read the <a href="/phantom">phantom</a> link before the cut lands here.</p>` +
+		`<h2>Trailing</h2><p>This trailing section sits past the cutoff of the budget entirely.</p>` +
+		`</article></body></html>`
+}
+
+func TestExtractLinksViewZeroRemainderNoPhantomEntry(t *testing.T) {
+	// Reviewer 0225 finding: the zero-remainder phantom link. The two-heading
+	// page's outline weighs 34 runes (entries 15 and 19) and its one link 33
+	// (7-rune text over the 26-rune url), both measured (probe 0226). At cap
+	// 15 the first entry exactly fills the cap, the second drops whole with
+	// its outline marker, and the links draw gets remainder 0. Nothing was
+	// produced, so the honest payload is an empty links array - no phantom
+	// empty text+url entry - with the whole-links marker counting the 33
+	// dropped runes. Both fragments are asserted by containment: the
+	// emission order between a field marker and a nothing-produced main
+	// field is not contract-pinned.
+	doc := linksView(t, zeroRemainderPage(), 15)
+
+	if len(doc.Outline) != 1 || doc.Outline[0].ID != "cutoff" {
+		t.Fatalf("outline %v, want only the cutoff entry: its 15 runes exactly fill the cap", doc.Outline)
+	}
+	if got := outlineWeight(doc.Outline[0]); got != 15 {
+		t.Fatalf("the kept entry weighs %d runes, want the measured 15", got)
+	}
+	if doc.Links == nil {
+		t.Fatal("links is null, want an empty array: nothing fit the zero remainder")
+	}
+	if len(doc.Links) != 0 {
+		t.Fatalf("links %v, want an empty array: the zero remainder produces no link, not a phantom empty text+url entry", doc.Links)
+	}
+	if !strings.Contains(doc.Content, "… 1 outline entries omitted (19 chars)") {
+		t.Fatalf("content %s, want the outline-entry marker counting the dropped second entry's 19 runes", shortContent(doc.Content))
+	}
+	if !strings.Contains(doc.Content, "… 1 links omitted (33 chars)") {
+		t.Fatalf("content %s, want the whole-links marker counting the dropped 33 runes", shortContent(doc.Content))
+	}
+	if !doc.Truncated {
+		t.Fatal("the second entry and the link dropped; truncated must be true")
+	}
+}
+
+// noAnchorRemainderPage carries two headings and no anchors: the outline
+// entries weigh 15 (cutoff) and 19 (trailing), 34 in all, both measured
+// (probe 0229). It is the zero-remainder shape with nothing to drop: the
+// page has no link for a links marker to count.
+func noAnchorRemainderPage() string {
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Quiet Budget Notes</title></head><body><article>` +
+		`<h2>Cutoff</h2><p>Read the plain prose before the cut lands here, with nothing anchored to drop.</p>` +
+		`<h2>Trailing</h2><p>This trailing section sits past the cutoff of the budget entirely.</p>` +
+		`</article></body></html>`
+}
+
+func TestExtractLinksViewZeroRemainderNothingToDrop(t *testing.T) {
+	// Reviewer 0228 uncovered case 4: the silent zero remainder. The page has
+	// headings and no anchors, so its outline weighs 34 runes (15 + 19) and
+	// its link list is empty, all measured (probe 0229). At cap 34 the
+	// outline draws whole and leaves a zero remainder with nothing to drop:
+	// the len(links) < len(ex.links) guard keeps the zero path silent, so
+	// links is an empty non-nil array, no links-omitted marker is emitted,
+	// content is empty and nothing is truncated. At 33 the second entry drops
+	// and its outline marker is emitted (measured, probe 0229): 34 is the
+	// boundary this pin sits on.
+	doc := linksView(t, noAnchorRemainderPage(), 34)
+
+	if len(doc.Outline) != 2 || doc.Outline[0].ID != "cutoff" || doc.Outline[1].ID != "trailing" {
+		t.Fatalf("outline %v, want both entries cutoff and trailing: the 34-rune outline exactly fills the cap", doc.Outline)
+	}
+	if got := outlineWeightSum(doc.Outline); got != 34 {
+		t.Fatalf("the outline weighs %d runes, want the measured 34 (entries 15 and 19)", got)
+	}
+	if strings.Contains(doc.Content, "outline entries omitted") {
+		t.Fatalf("content %s carries an outline marker: the whole outline fit the cap", shortContent(doc.Content))
+	}
+	if doc.Links == nil {
+		t.Fatal("links is null, want an empty array: the page has no anchors, so there is nothing to drop")
+	}
+	if len(doc.Links) != 0 {
+		t.Fatalf("links %v, want an empty array: the page has no anchors", doc.Links)
+	}
+	if doc.Content != "" {
+		t.Fatalf("content %q, want empty: nothing drew over the cap, so no marker anywhere", doc.Content)
+	}
+	if doc.Chars != 0 {
+		t.Fatalf("chars %d, want 0: the content is empty", doc.Chars)
+	}
+	if doc.Truncated {
+		t.Fatal("nothing was dropped and nothing was cut; truncated must be false")
+	}
+}
+
+func TestExtractSectionViewEntryMarkerOnly(t *testing.T) {
+	// Reviewer 0225 uncovered #3: the matched section's sections-metadata
+	// entry alone over the post-outline remainder. sectionPage's six-entry
+	// outline weighs 132 runes and the service entry 17 - id "service" 7,
+	// title "Service" 7, the level digit 1 and the 2 digits of its 90
+	// chars - both measured (probe 0226). At 132 + 17 - 1 = 148 the outline
+	// draws whole and the 16-rune remainder cannot hold the entry: the entry
+	// draw drops it whole and reports the section-entries marker, and the
+	// candidate list the content cascade would take is empty, so no chunk is
+	// emitted and sections is empty.
+	doc := sectionView(t, sectionPage, []string{"service"}, 148)
+
+	if len(doc.Outline) != 6 {
+		t.Fatalf("outline has %d entries, want all 6: the 132-rune outline fits 148", len(doc.Outline))
+	}
+	if got := outlineWeightSum(doc.Outline); got != 132 {
+		t.Fatalf("the outline weighs %d runes, want the measured 132", got)
+	}
+	if len(doc.Sections) != 0 {
+		t.Fatalf("sections %v, want empty: the entry itself does not fit the remainder", doc.Sections)
+	}
+	if doc.Content != "… 1 section entries omitted (17 chars)\n" {
+		t.Fatalf("content %s, want exactly the section-entries marker over the one dropped entry", shortContent(doc.Content))
+	}
+	if doc.Chars != len([]rune(doc.Content)) {
+		t.Fatalf("chars %d, want the marker's own rune count: chars measures content alone", doc.Chars)
+	}
+	if !doc.Truncated {
+		t.Fatal("the matched entry was dropped; truncated must be true")
+	}
+}
+
+func TestExtractForViewEntryDrawEmptyPath(t *testing.T) {
+	// Reviewer 0225 uncovered #5: the for view's entry draw empty path.
+	// forTiesPage's three-entry outline weighs 41 runes and the two tied
+	// passage entries weigh 13 (first) and 15 (second) - their own ids and
+	// titles plus the 2 digits of the 68-rune passage chars - both measured
+	// (probe 0226). At 41 + 13 - 1 = 53 the outline draws whole and the
+	// 12-rune remainder fits neither entry: both drop whole and are counted,
+	// the passages their entries addressed never reach the cascade, so no
+	// passage text is emitted. The query ranked (no no_match); the budget
+	// dropped the passage.
+	doc := forView(t, forTiesPage, "alpha", 53)
+
+	if len(doc.Outline) != 3 {
+		t.Fatalf("outline has %d entries, want all 3: the 41-rune outline fits 53", len(doc.Outline))
+	}
+	if got := outlineWeightSum(doc.Outline); got != 41 {
+		t.Fatalf("the outline weighs %d runes, want the measured 41", got)
+	}
+	if got := outlineWeightSum(doc.Outline[:2]); got != 28 {
+		t.Fatalf("the two ranked passages' parent entries weigh %d runes, want the measured 28", got)
+	}
+	if len(doc.Sections) != 0 {
+		t.Fatalf("sections %v, want empty: no parent entry fits the remainder", doc.Sections)
+	}
+	if doc.Content != "… 2 section entries omitted (28 chars)\n" {
+		t.Fatalf("content %s, want exactly the section-entries marker over the two dropped entries", shortContent(doc.Content))
+	}
+	if strings.Contains(doc.Content, "Alpha") {
+		t.Fatalf("content %s carries passage text: the entry draw dropped the passage before the cascade", shortContent(doc.Content))
+	}
+	if doc.Chars != len([]rune(doc.Content)) {
+		t.Fatalf("chars %d, want the marker's own rune count: chars measures content alone", doc.Chars)
+	}
+	if !doc.Truncated {
+		t.Fatal("the ranked passage was dropped by the budget; truncated must be true")
 	}
 }

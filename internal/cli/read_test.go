@@ -771,8 +771,10 @@ func TestReadViewMaxCharsComposes(t *testing.T) {
 	page := readPage(t, readLinksCapPage)
 
 	var out, errb bytes.Buffer
-	// 41 chars per link: a 90-char cap keeps two and drops three.
-	code := runCLI(t, &out, &errb, "read", "--allow-private", "--links", "--max-chars", "90", page)
+	// 41 chars per link: a 90-char links budget keeps two and drops three.
+	// The shared budget charges readLinksCapPage's one-entry outline (22
+	// runes, measured, probe 0223) first, so the cap is 90 + 22.
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--links", "--max-chars", "112", page)
 	if code != 0 {
 		t.Fatalf("read --links --max-chars 90: exit code %d, want 0", code)
 	}
@@ -1031,5 +1033,175 @@ func TestReadForBlankRefusedMultiURL(t *testing.T) {
 	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
 	if errCode != "invalid_flag" {
 		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+}
+
+// --- M9 task 1 (job 0223): the shared output budget ---
+
+// readHeadingFarmPage is bigPage's shape for this package (the extract
+// tests' helper is in another package): 5000 headings, each with one 54-rune
+// paragraph. Its outline weighs 62 786 runes (measured, probe 0223) and the
+// page carries no links.
+func readHeadingFarmPage() string {
+	var b strings.Builder
+	b.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Big</title></head><body><article>`)
+	for i := 1; i <= 5000; i++ {
+		fmt.Fprintf(&b, "<h2>S%d</h2><p>", i)
+		b.WriteString(strings.Repeat("a", 54))
+		fmt.Fprintf(&b, " end%d</p>", i)
+	}
+	b.WriteString(`</article></body></html>`)
+	return b.String()
+}
+
+// readShortSectionPage builds n short sections: the 60-heading outline
+// weighs 1122 runes (measured, probe 0223); the title is not similar to any
+// heading, so none is stripped as a title repeat.
+func readShortSectionPage(n int) string {
+	var b strings.Builder
+	b.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Index Page</title></head><body><article>`)
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&b, "<h2>Topic %d</h2><p>Paragraph text for topic %d, with a few words about it.</p>", i, i)
+	}
+	b.WriteString(`</article></body></html>`)
+	return b.String()
+}
+
+func TestReadLinksViewPayloadBounded(t *testing.T) {
+	// Case 1: the cap bounds the whole payload. The 5000-heading fixture's
+	// outline weighs 62 786 runes (5000 entries of 7-11 runes each, measured,
+	// probe 0223); before the shared budget it rode outside the cap and this
+	// call answered 258 060 bytes on stdout with chars 0 and truncated false
+	// (measured on the untouched tree). Under the shared budget the outline
+	// drops to its marker first and the links take the remainder - here
+	// none, because a 1-char cap leaves nothing and the page has no links.
+	page := readPage(t, readHeadingFarmPage())
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--links", "--max-chars", "1", page)
+	if code != 0 {
+		t.Fatalf("read --links --max-chars 1: exit code %d, want 0", code)
+	}
+	if len(out.Bytes()) > 2000 {
+		t.Fatalf("stdout is %d bytes, want the whole payload bounded well under 2000: the outline may not ride outside the cap", len(out.Bytes()))
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("one URL yields a one-element array, got %d entries", len(arr))
+	}
+	doc := arr[0]
+	if outline, _ := doc["outline"].([]any); len(outline) != 0 {
+		t.Fatalf("outline has %d entries, want none: not one entry fits a 1-char cap", len(outline))
+	}
+	if doc["truncated"] != true {
+		t.Fatalf("truncated %v, want true: the whole outline was dropped", doc["truncated"])
+	}
+	c, _ := doc["content"].(string)
+	if !strings.Contains(c, "… 5000 outline entries omitted (62786 chars)") {
+		t.Fatalf("content %q, want the outline-entry marker counting all 5000 dropped entries", c)
+	}
+	if links, _ := doc["links"].([]any); len(links) != 0 {
+		t.Fatalf("links %v, want empty: the page carries no links", links)
+	}
+}
+
+func TestReadExplicitFalseViewFlag(t *testing.T) {
+	// Case 8: an explicitly false view flag selects nothing. Before the fix
+	// any changed flag counted as a selected view, so --outline=false with
+	// --links was exit 2.
+	linksPage := readPage(t, readLinksPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--outline=false", "--links", linksPage)
+	if code != 0 {
+		t.Fatalf("--outline=false --links: exit code %d, want 0: a false flag selects nothing", code)
+	}
+	doc := decodeReadArray(t, out.String())[0]
+	if links, _ := doc["links"].([]any); len(links) != 1 {
+		t.Fatalf("links %v, want the one main-content link: the call is the links view", links)
+	}
+	if c, _ := doc["content"].(string); c != "" {
+		t.Fatalf("content %q, want empty for the links view", c)
+	}
+
+	bodyPage := readPage(t, readBodyPage)
+	var out2, errb2 bytes.Buffer
+	code = runCLI(t, &out2, &errb2, "read", "--allow-private", "--outline=false", "--section", "service", bodyPage)
+	if code != 0 {
+		t.Fatalf("--outline=false --section service: exit code %d, want 0", code)
+	}
+	secDoc := decodeReadArray(t, out2.String())[0]
+	sections, _ := secDoc["sections"].([]any)
+	if len(sections) != 1 {
+		t.Fatalf("sections %v, want the one match: the call is the section view", sections)
+	}
+	if first, _ := sections[0].(map[string]any); first["id"] != "service" {
+		t.Fatalf("section id %v, want service", first["id"])
+	}
+
+	// A false flag alone selects nothing, so the default view stands.
+	var out3, errb3 bytes.Buffer
+	code = runCLI(t, &out3, &errb3, "read", "--allow-private", "--outline=false", bodyPage)
+	if code != 0 {
+		t.Fatalf("--outline=false alone: exit code %d, want 0", code)
+	}
+	defDoc := decodeReadArray(t, out3.String())[0]
+	if c, _ := defDoc["content"].(string); !strings.HasPrefix(c, "## Service") {
+		t.Fatalf("content %q, want the default view's markdown body", c)
+	}
+	if outline, _ := defDoc["outline"].([]any); len(outline) != 2 {
+		t.Fatalf("outline %v, want the populated outline of the default view", outline)
+	}
+
+	// A truthy flag still selects a view: two of them stay exclusive.
+	var out4, errb4 bytes.Buffer
+	code = runCLI(t, &out4, &errb4, "read", "--allow-private", "--outline=true", "--links", linksPage)
+	if code != 2 {
+		t.Fatalf("--outline=true --links: exit code %d, want 2: truthy view flags stay exclusive", code)
+	}
+	errCode, errMsg := decodeErr(t, strings.TrimSpace(errb4.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+	if !strings.Contains(errMsg, "--outline") || !strings.Contains(errMsg, "--links") {
+		t.Fatalf("message %q, want both flags named", errMsg)
+	}
+}
+
+func TestReadOutlineMaxCharsZeroIsDefault(t *testing.T) {
+	// Case 9: --max-chars 0 is the 20000 default, and the outline view draws
+	// that whole cap. The 60-heading page's outline weighs 1122 runes
+	// (measured, probe 0223), so the default keeps every entry; a smaller cap
+	// bites, which is the budget dimension the zero pin needs.
+	page := readPage(t, readShortSectionPage(60))
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--outline", "--max-chars", "0", page)
+	if code != 0 {
+		t.Fatalf("read --outline --max-chars 0: exit code %d, want 0", code)
+	}
+	doc := decodeReadArray(t, out.String())[0]
+	if outline, _ := doc["outline"].([]any); len(outline) != 60 {
+		t.Fatalf("outline has %d entries, want all 60 under the 20000 default", len(outline))
+	}
+	if doc["truncated"] != false {
+		t.Fatalf("truncated %v, want false: 1122 runes of entries fit 20000", doc["truncated"])
+	}
+
+	var small, smallErr bytes.Buffer
+	code = runCLI(t, &small, &smallErr, "read", "--allow-private", "--outline", "--max-chars", "400", page)
+	if code != 0 {
+		t.Fatalf("read --outline --max-chars 400: exit code %d, want 0", code)
+	}
+	smallDoc := decodeReadArray(t, small.String())[0]
+	smallOutline, _ := smallDoc["outline"].([]any)
+	if len(smallOutline) >= 60 {
+		t.Fatalf("outline has %d entries at cap 400, want the trailing entries dropped", len(smallOutline))
+	}
+	if smallDoc["truncated"] != true {
+		t.Fatalf("truncated %v, want true at cap 400", smallDoc["truncated"])
+	}
+	if c, _ := smallDoc["content"].(string); !strings.Contains(c, "outline entries omitted (") {
+		t.Fatalf("content %q, want the outline-entry marker", c)
 	}
 }

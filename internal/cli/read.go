@@ -35,7 +35,7 @@ const (
 // It is always text.
 const readUsageText = usageText + `
 Read flags:
-  --max-chars int         output cap in characters (default 20000)
+  --max-chars int         output cap in characters (default 20000; 0 means the default)
   --outline               only the heading outline
   --section <id|heading>  one section by id or heading text; repeatable
   --for <query>           rank passages against the query
@@ -43,7 +43,9 @@ Read flags:
   --allow-private         permit loopback/private/link-local targets
 
 The view flags --outline, --section, --for and --links are mutually
-exclusive: any two in one call is exit 2. --max-chars composes with each.
+exclusive: any two truthy views in one call is exit 2, an explicitly
+false --outline or --links selecting nothing. --max-chars composes with
+each.
 `
 
 // readFailure is the payload entry of a failed URL in a multi-URL run: the
@@ -152,12 +154,20 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 
 // readView selects the invocation's view from the four flags and reports a
 // usage message for the shapes that are refused: any two view flags at once,
-// an empty --section value, and an empty --for query. The flags' fixed order
-// is the reporting order.
+// an empty --section value, and an empty --for query. The bool flags select
+// on their value, so an explicitly false --outline or --links selects
+// nothing; --section and --for select on being passed, because their empty
+// value is refused below. The flags' fixed order is the reporting order.
 func readView(fs *pflag.FlagSet, outline bool, sections []string, forQuery string, links bool) (read.View, string) {
+	selected := map[string]bool{
+		"outline": outline,
+		"section": fs.Changed("section"),
+		"for":     fs.Changed("for"),
+		"links":   links,
+	}
 	set := make([]string, 0, 4)
 	for _, name := range []string{"outline", "section", "for", "links"} {
-		if fs.Changed(name) {
+		if selected[name] {
 			set = append(set, "--"+name)
 		}
 	}
