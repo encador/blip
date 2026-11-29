@@ -138,6 +138,61 @@ func TestExtractDuplicateHeadingIDs(t *testing.T) {
 	}
 }
 
+// needsJSArticlePage is the needs_js A/B fixture: one complete short
+// article whose page carries an analytics script tag or does not. The
+// extracted prose is 305 plain runes (measured through Extract), so the old
+// discard rule lost the whole page; the contract keys the flag on the tag,
+// never on the body, and the extracted content is the same either way.
+func needsJSArticlePage(withScript bool) string {
+	script := ""
+	if withScript {
+		script = `<script src="/analytics.js"></script>`
+	}
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Release Notes</title>` + script + `</head>
+<body><article>
+<h2>Version 2.4</h2>
+<p>The scheduler now retries a failed fetch twice, reports the attempt count in the log, and keeps the previous result when both attempts fail, so one flaky request no longer clears the cache. Operators can raise the budget with the fetch_retries setting. A dashboard chart shows the retry count.</p>
+</article></body></html>`
+}
+
+func TestExtractNeedsJSReturnsContent(t *testing.T) {
+	// A short complete article carrying an analytics script is content, not
+	// a discard (DECISIONS 2026-11-28): extraction succeeds with the fixed
+	// needs_js key true and the article prose in content.
+	doc, err := read.Extract("http://example.org/release", pageResult(needsJSArticlePage(true), "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a complete short article with a script tag must extract, got %v", err)
+	}
+	if !doc.NeedsJS {
+		t.Fatal("needs_js must be true on a below-threshold body whose page carries scripts")
+	}
+	if strings.TrimSpace(doc.Content) == "" {
+		t.Fatal("content must carry the extracted article, not be empty")
+	}
+	if !strings.Contains(doc.Content, "one flaky request no longer clears the cache.") {
+		t.Fatalf("content %q must carry the article prose", doc.Content)
+	}
+}
+
+func TestExtractNeedsJSCleanTwin(t *testing.T) {
+	// The same article without the script tag: the same content, needs_js
+	// false. The tag is the A/B pages' only difference.
+	clean, err := read.Extract("http://example.org/release", pageResult(needsJSArticlePage(false), "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("the clean twin must extract: %v", err)
+	}
+	if clean.NeedsJS {
+		t.Fatal("needs_js must be false on a page that carries no script")
+	}
+	scripted, err := read.Extract("http://example.org/release", pageResult(needsJSArticlePage(true), "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("the scripted twin must return the same content, got %v", err)
+	}
+	if scripted.Content != clean.Content {
+		t.Fatalf("content differs with the script tag:\nscripted %q\nclean    %q", scripted.Content, clean.Content)
+	}
+}
+
 func TestExtractNeedsJS(t *testing.T) {
 	page := `<!doctype html><html><head><meta charset="utf-8"><title>App</title>
 <script src="/app.js"></script></head>
@@ -147,6 +202,111 @@ func TestExtractNeedsJS(t *testing.T) {
 	rerr := fetchErr(t, err)
 	if rerr.Code != read.CodeNeedsJS {
 		t.Fatalf("code %q, want needs_js for a near-empty body with scripts", rerr.Code)
+	}
+}
+
+func TestExtractNeedsJSShellPage(t *testing.T) {
+	// The placeholder-shell half of the error path: an empty article plus a
+	// script src leaves no extracted body at all, so needs_js stays the
+	// error. It is the shell guard beside TestExtractNeedsJS's loader
+	// fixture (whose clean twin measures 7 plain runes).
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Shell</title><script src="/app.js"></script></head>` +
+		`<body><article></article></body></html>`
+
+	_, err := read.Extract("http://example.org/shell", pageResult(page, "text/html; charset=utf-8"), 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNeedsJS {
+		t.Fatalf("code %q, want needs_js for an empty extracted body with scripts", rerr.Code)
+	}
+}
+
+func TestExtractNeedsJSShellMessageHedged(t *testing.T) {
+	// The shell branch's message is hedged: this page's extracted body is
+	// the placeholder "Waiting for the app." — 20 plain runes, measured from
+	// its clean twin (content "Waiting for the app.\n", chars 21) — so blip
+	// did extract a body and the message must not claim the content is built
+	// by scripts (DECISIONS 2026-11-28, review 0250). Only the empty branch
+	// states it unhedged.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Wait</title><script src="/app.js"></script></head>` +
+		`<body><article><p>Waiting for the app.</p></article></body></html>`
+
+	_, err := read.Extract("http://example.org/app", pageResult(page, "text/html; charset=utf-8"), 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNeedsJS {
+		t.Fatalf("code %q, want needs_js for a scripted placeholder shell", rerr.Code)
+	}
+	const want = "the page has almost no text; its content is likely built by scripts"
+	if rerr.Message != want {
+		t.Fatalf("message %q, want the hedged %q for a body blip did extract", rerr.Message, want)
+	}
+}
+
+func TestExtractNeedsJSShellEmptyMessageUnhedged(t *testing.T) {
+	// The empty branch keeps the unhedged message: an empty article plus a
+	// script src leaves no extracted body at all (measured), so nothing
+	// contradicts the claim that the page's content is built by scripts.
+	page := `<!doctype html><html><head><meta charset="utf-8"><title>Shell</title><script src="/app.js"></script></head>` +
+		`<body><article></article></body></html>`
+
+	_, err := read.Extract("http://example.org/shell", pageResult(page, "text/html; charset=utf-8"), 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeNeedsJS {
+		t.Fatalf("code %q, want needs_js for an empty extracted body with scripts", rerr.Code)
+	}
+	const want = "the page has almost no text; its content is built by scripts"
+	if rerr.Message != want {
+		t.Fatalf("message %q, want the unhedged %q when no body was extracted", rerr.Message, want)
+	}
+}
+
+func TestExtractNeedsJSFlagCarriesEveryView(t *testing.T) {
+	// The flag belongs to the URL object, not to the default view: the
+	// flagged article (305 plain runes measured through Extract) carries
+	// needs_js true under --outline, --links and --section alike, each beside
+	// its own view payload — the one outline entry (id version-2-4, measured),
+	// the always-present links list, the selected section.
+	fr := pageResult(needsJSArticlePage(true), "text/html; charset=utf-8")
+
+	outline, err := read.ExtractView("http://example.org/release", fr, read.View{Kind: read.ViewOutline}, 0)
+	if err != nil {
+		t.Fatalf("the outline view must return the flagged article: %v", err)
+	}
+	if !outline.NeedsJS {
+		t.Fatal("needs_js must be true on the outline payload of a flagged page")
+	}
+	if len(outline.Outline) != 1 || outline.Outline[0].ID != "version-2-4" {
+		t.Fatalf("outline %+v, want the one measured entry (id version-2-4)", outline.Outline)
+	}
+	if outline.Content != "" {
+		t.Fatalf("content %q, want empty for the outline view", outline.Content)
+	}
+
+	links, err := read.ExtractView("http://example.org/release", fr, read.View{Kind: read.ViewLinks}, 0)
+	if err != nil {
+		t.Fatalf("the links view must return the flagged article: %v", err)
+	}
+	if !links.NeedsJS {
+		t.Fatal("needs_js must be true on the links payload of a flagged page")
+	}
+	if links.Links == nil {
+		t.Fatal("the links list is always present, empty on a link-free article")
+	}
+	if links.Content != "" {
+		t.Fatalf("content %q, want empty for the links view", links.Content)
+	}
+
+	section, err := read.ExtractView("http://example.org/release", fr, read.View{Kind: read.ViewSection, Sections: []string{"version-2-4"}}, 0)
+	if err != nil {
+		t.Fatalf("the section view must return the flagged article: %v", err)
+	}
+	if !section.NeedsJS {
+		t.Fatal("needs_js must be true on the section payload of a flagged page")
+	}
+	if len(section.Sections) != 1 || section.Sections[0].ID != "version-2-4" {
+		t.Fatalf("sections %+v, want the one measured match", section.Sections)
+	}
+	if !strings.HasPrefix(section.Content, "## Version 2.4") {
+		t.Fatalf("content %q, want the selected section's markdown", section.Content)
 	}
 }
 
@@ -494,10 +654,13 @@ func TestExtractEmptyMetaContentIgnored(t *testing.T) {
 }
 
 func TestExtractNeedsJSPlainTextThreshold(t *testing.T) {
-	// The needs_js threshold measures extracted prose, not markdown
-	// syntax: a page whose links would inflate the markdown over 500
-	// chars, but whose prose is short, still classifies needs_js with
-	// a script present.
+	// This test used to pin the needs_js error on this page: the page's
+	// links inflate the markdown over 500 chars while its prose is short.
+	// The 2026-11-28 contract corrects that pin (job 0248, forced by the
+	// user decision, not a relaxation): the prose is real content — 311
+	// plain runes measured through Extract against 889 markdown runes — so
+	// extraction succeeds with needs_js true and the prose present. Only a
+	// body that is empty or a shell (at most 20 plain runes) is the error.
 	var b strings.Builder
 	b.WriteString(`<!doctype html><html><head><meta charset="utf-8"><title>Links</title><script src="/app.js"></script></head><body><article>`)
 	for i := 0; i < 12; i++ {
@@ -505,10 +668,15 @@ func TestExtractNeedsJSPlainTextThreshold(t *testing.T) {
 	}
 	b.WriteString(`</article></body></html>`)
 
-	_, err := read.Extract("http://example.org/links", pageResult(b.String(), "text/html; charset=utf-8"), 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNeedsJS {
-		t.Fatalf("code %q, want needs_js: the threshold counts prose, not markdown syntax", rerr.Code)
+	doc, err := read.Extract("http://example.org/links", pageResult(b.String(), "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a link-heavy short page with scripts must return its prose, got %v", err)
+	}
+	if !doc.NeedsJS {
+		t.Fatal("needs_js must be true: the prose is below the 500-rune threshold on a scripted page")
+	}
+	if !strings.Contains(doc.Content, "words in a row here.") {
+		t.Fatalf("content %q must carry the extracted prose", doc.Content)
 	}
 }
 

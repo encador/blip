@@ -11,15 +11,21 @@ import (
 	"testing"
 )
 
-// readPage serves body as UTF-8 HTML and returns its URL.
-func readPage(t *testing.T, body string) string {
+// readPageType serves body under the given Content-Type and returns its URL.
+func readPageType(t *testing.T, contentType, body string) string {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Type", contentType)
 		fmt.Fprint(w, body)
 	}))
 	t.Cleanup(srv.Close)
 	return srv.URL
+}
+
+// readPage serves body as UTF-8 HTML and returns its URL.
+func readPage(t *testing.T, body string) string {
+	t.Helper()
+	return readPageType(t, "text/html; charset=utf-8", body)
 }
 
 // deadURL returns a loopback URL that nothing listens on.
@@ -149,6 +155,337 @@ func TestReadEmptyExit(t *testing.T) {
 	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
 	if errCode != "empty" {
 		t.Fatalf("error code %q, want empty", errCode)
+	}
+}
+
+// needsJSArticlePage is the needs_js A/B fixture: one complete short
+// article (305 plain runes measured through the read pipeline) whose page
+// carries an analytics script tag or does not. The flag keys on the tag,
+// never on the body, and the extracted content is the same either way.
+func needsJSArticlePage(withScript bool) string {
+	script := ""
+	if withScript {
+		script = `<script src="/analytics.js"></script>`
+	}
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Release Notes</title>` + script + `</head>
+<body><article>
+<h2>Version 2.4</h2>
+<p>The scheduler now retries a failed fetch twice, reports the attempt count in the log, and keeps the previous result when both attempts fail, so one flaky request no longer clears the cache. Operators can raise the budget with the fetch_retries setting. A dashboard chart shows the retry count.</p>
+</article></body></html>`
+}
+
+func TestReadNeedsJSReturnsContent(t *testing.T) {
+	// A complete short article with an analytics script returns exit 0, its
+	// content, and needs_js: true on the URL object — never the exit-3
+	// discard with a false "built by scripts" message.
+	page := readPage(t, needsJSArticlePage(true))
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 (a short article is content, not a failure)", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	doc := arr[0]
+	if doc["needs_js"] != true {
+		t.Fatalf("needs_js %v, want true on the URL object", doc["needs_js"])
+	}
+	if c, _ := doc["content"].(string); !strings.Contains(c, "one flaky request no longer clears the cache.") {
+		t.Fatalf("content %q must carry the article prose", c)
+	}
+	if _, ok := doc["error"]; ok {
+		t.Fatal("a successful entry carries no error key")
+	}
+	if errb.Len() != 0 {
+		t.Fatalf("read wrote to stderr: %q", errb.String())
+	}
+}
+
+func TestReadNeedsJSCleanTwin(t *testing.T) {
+	// The same article without the script tag: exit 0, needs_js false, and
+	// content byte-identical to the scripted twin's — the tag is the A/B
+	// pages' only difference.
+	cleanURL := readPage(t, needsJSArticlePage(false))
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", cleanURL)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 for an unscripted short article", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	clean := arr[0]
+	if clean["needs_js"] != false {
+		t.Fatalf("needs_js %v, want false on a page that carries no script", clean["needs_js"])
+	}
+
+	scriptedURL := readPage(t, needsJSArticlePage(true))
+	var sout, serrb bytes.Buffer
+	code = runCLI(t, &sout, &serrb, "read", "--allow-private", scriptedURL)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 for the scripted twin", code)
+	}
+	sarr := decodeReadArray(t, sout.String())
+	if len(sarr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(sarr))
+	}
+	if sarr[0]["content"] != clean["content"] {
+		t.Fatalf("content differs with the script tag:\nscripted %q\nclean    %q", sarr[0]["content"], clean["content"])
+	}
+}
+
+func TestReadNeedsJSShellExit(t *testing.T) {
+	// An empty article plus a script src leaves no extracted body, so the
+	// taxonomy error stays (TestReadNeedsJSExit pins the loader shell beside
+	// it).
+	page := readPage(t, `<!doctype html><html><head><meta charset="utf-8"><title>Shell</title><script src="/app.js"></script></head>`+
+		`<body><article></article></body></html>`)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 3 {
+		t.Fatalf("read: exit code %d, want 3 for a scripted placeholder shell", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a single-URL needs_js failure writes nothing to stdout, got %q", out.String())
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "needs_js" {
+		t.Fatalf("error code %q, want needs_js", errCode)
+	}
+}
+
+func TestReadNeedsJSMultiMixed(t *testing.T) {
+	// A flagged short article beside a clean ordinary page: exit 0, both
+	// entries in input order, needs_js true on the article's entry only.
+	flagged := readPage(t, needsJSArticlePage(true))
+	clean := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", flagged, clean)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 (both URLs produced content)", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 2 {
+		t.Fatalf("every URL is an entry, got %d", len(arr))
+	}
+	if arr[0]["url"] != flagged || arr[1]["url"] != clean {
+		t.Fatalf("entries keep input order: got %v then %v, want %q then %q", arr[0]["url"], arr[1]["url"], flagged, clean)
+	}
+	if arr[0]["needs_js"] != true {
+		t.Fatalf("needs_js %v, want true for the flagged article", arr[0]["needs_js"])
+	}
+	if arr[1]["needs_js"] != false {
+		t.Fatalf("needs_js %v, want false for the clean page", arr[1]["needs_js"])
+	}
+	if c, _ := arr[0]["content"].(string); !strings.Contains(c, "one flaky request no longer clears the cache.") {
+		t.Fatalf("the flagged entry must carry its content, got %q", c)
+	}
+	if _, ok := arr[0]["error"]; ok {
+		t.Fatal("the flagged entry is a document, not a failure entry")
+	}
+}
+
+func TestReadNeedsJSKeyPresentAndFalse(t *testing.T) {
+	// The needs_js key is fixed on every URL object: present and false on an
+	// ordinary page in both payload shapes, the single-URL array and the
+	// multi-URL one.
+	page := readPage(t, readBodyPage)
+	second := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	v, ok := arr[0]["needs_js"]
+	if !ok {
+		t.Fatal("the needs_js key must be present on a single-URL entry")
+	}
+	if v != false {
+		t.Fatalf("needs_js %v, want false on an ordinary page", v)
+	}
+
+	out.Reset()
+	errb.Reset()
+	code = runCLI(t, &out, &errb, "read", "--allow-private", page, second)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0", code)
+	}
+	multi := decodeReadArray(t, out.String())
+	if len(multi) != 2 {
+		t.Fatalf("every URL is an entry, got %d", len(multi))
+	}
+	for i, entry := range multi {
+		v, ok := entry["needs_js"]
+		if !ok {
+			t.Fatalf("entry %d must carry the needs_js key", i)
+		}
+		if v != false {
+			t.Fatalf("entry %d needs_js %v, want false on an ordinary page", i, v)
+		}
+	}
+}
+
+func TestReadNeedsJSPlaceholderShellStaysError(t *testing.T) {
+	// The placeholder-shell cut, measured from the clean twin: this page's
+	// extracted prose is exactly 20 plain runes ("Waiting for the app."),
+	// the inclusive edge of the shell rule. A scripted body at most that
+	// short is a shell, so the taxonomy error stays.
+	page := readPage(t, `<!doctype html><html><head><meta charset="utf-8"><title>Wait</title><script src="/app.js"></script></head>`+
+		`<body><article><p>Waiting for the app.</p></article></body></html>`)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 3 {
+		t.Fatalf("read: exit code %d, want 3 for a scripted 20-plain-rune shell", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "needs_js" {
+		t.Fatalf("error code %q, want needs_js", errCode)
+	}
+}
+
+func TestReadNeedsJSPlaceholderNoScriptReturns(t *testing.T) {
+	// The pinned 20-plain-rune shell with no script tag anywhere: the shell
+	// error keys on a script src alone, so the page returns its body — exit
+	// 0, needs_js false, content present, no error (measured: content
+	// "Waiting for the app.\n", chars 21).
+	page := readPage(t, `<!doctype html><html><head><meta charset="utf-8"><title>Wait</title></head>`+
+		`<body><article><p>Waiting for the app.</p></article></body></html>`)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 for an unscripted 20-plain-rune body", code)
+	}
+	if errb.Len() != 0 {
+		t.Fatalf("read wrote to stderr: %q", errb.String())
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	doc := arr[0]
+	v, ok := doc["needs_js"]
+	if !ok {
+		t.Fatal("the needs_js key must be present on an unscripted placeholder page")
+	}
+	if v != false {
+		t.Fatalf("needs_js %v, want false: no script carries a src", v)
+	}
+	if c, _ := doc["content"].(string); !strings.Contains(c, "Waiting for the app.") {
+		t.Fatalf("content %q must carry the placeholder body", c)
+	}
+	if chars, _ := doc["chars"].(float64); chars != 21 {
+		t.Fatalf("chars %v, want the measured 21", doc["chars"])
+	}
+	if _, ok := doc["error"]; ok {
+		t.Fatal("a successful entry carries no error key")
+	}
+}
+
+func TestReadNeedsJSPlaceholderAboveCutReturns(t *testing.T) {
+	// One step above the cut: this status stub's extracted prose is 23
+	// plain runes (measured clean twin: content "All systems are normal.\n",
+	// chars 24 with the terminating newline), so the same page shape is
+	// content on a scripted page — exit 0, needs_js true, the sentence
+	// present.
+	page := readPage(t, `<!doctype html><html><head><meta charset="utf-8"><title>Status</title><script src="/app.js"></script></head>`+
+		`<body><article><p>All systems are normal.</p></article></body></html>`)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 for a 23-plain-rune scripted stub", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	doc := arr[0]
+	if doc["needs_js"] != true {
+		t.Fatalf("needs_js %v, want true for a scripted stub above the shell cut", doc["needs_js"])
+	}
+	if c, _ := doc["content"].(string); !strings.Contains(c, "All systems are normal.") {
+		t.Fatalf("content %q must carry the stub sentence", c)
+	}
+	if chars, _ := doc["chars"].(float64); chars != 24 {
+		t.Fatalf("chars %v, want the measured 24 (23 plain runes plus the terminating newline)", doc["chars"])
+	}
+}
+
+func TestReadInlineScriptNeedsJSFalse(t *testing.T) {
+	// The flag and the shell error key on a script src alone: an inline
+	// (src-less) script leaves the short body in place, so the page returns
+	// its content at exit 0 with needs_js false (measured: content
+	// "Loading\n", chars 8, 7 plain runes).
+	page := readPage(t, `<!doctype html><html><head><meta charset="utf-8"><title>App</title></head>`+
+		`<body><div id="root">Loading</div><script>render()</script></body></html>`)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 for an inline-script page with a short body", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	doc := arr[0]
+	v, ok := doc["needs_js"]
+	if !ok {
+		t.Fatal("the needs_js key must be present on an inline-script page")
+	}
+	if v != false {
+		t.Fatalf("needs_js %v, want false: no script carries a src", v)
+	}
+	if c, _ := doc["content"].(string); c != "Loading\n" {
+		t.Fatalf("content %q, want the measured %q", c, "Loading\n")
+	}
+	if chars, _ := doc["chars"].(float64); chars != 8 {
+		t.Fatalf("chars %v, want the measured 8", doc["chars"])
+	}
+}
+
+func TestReadPassthroughNeedsJSKeyPresentAndFalse(t *testing.T) {
+	// A text/plain body cannot carry a script, so the passthrough branch
+	// emits the same fixed key false (measured: exit 0, content
+	// "Release notes are plain text.\n", chars 30, content_type echoed).
+	page := readPageType(t, "text/plain; charset=utf-8", "Release notes are plain text.")
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 for a text/plain body", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	doc := arr[0]
+	v, ok := doc["needs_js"]
+	if !ok {
+		t.Fatal("the needs_js key must be present on a passthrough entry")
+	}
+	if v != false {
+		t.Fatalf("needs_js %v, want false for a body that cannot carry a script", v)
+	}
+	if c, _ := doc["content"].(string); c != "Release notes are plain text.\n" {
+		t.Fatalf("content %q, want the body emitted verbatim", c)
+	}
+	if ct, _ := doc["content_type"].(string); ct != "text/plain; charset=utf-8" {
+		t.Fatalf("content_type %q, want the declared type echoed", doc["content_type"])
 	}
 }
 

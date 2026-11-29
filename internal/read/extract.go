@@ -22,6 +22,11 @@ const (
 	defaultMaxChars = 20000
 	maxStartTags    = 50000
 	bodyThreshold   = 500
+	// shellMaxRunes is the placeholder-shell cut: plain prose at most this
+	// short, on a page carrying scripts, is a loader widget or interstitial
+	// rather than content (measured 0, 7, 12 and 14 runes; the shortest
+	// real stub measured 43).
+	shellMaxRunes = 20
 )
 
 // Extract builds the document model and markdown body from one fetched
@@ -49,6 +54,7 @@ func Extract(rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 // here, before any view shapes the payload.
 type extraction struct {
 	meta     pageInfo
+	needsJS  bool
 	preamble string
 	sections []mdSection
 	outline  []Section
@@ -114,16 +120,29 @@ func buildExtraction(fr *FetchResult) (*extraction, error) {
 		return nil, extractionFailure(meta, "extraction: the main content could not be rendered")
 	}
 
-	// Body thresholds: a body below the threshold is needs_js when the
-	// page carries a script src, and empty when nothing extractable is
-	// left. The threshold measures the extracted prose, not the raw
-	// markdown: link targets and syntax carry no text.
-	if plainBody(markdown) < bodyThreshold {
-		if meta.hasScriptSrc {
-			return nil, &Error{Code: CodeNeedsJS, Message: "the page has almost no text; its content is built by scripts"}
-		}
+	// Body thresholds (DESIGN §7, DECISIONS 2026-11-28). A body below the
+	// threshold is a hard needs_js error only when it is empty or a
+	// placeholder shell while the page carries a script src: an empty body
+	// without scripts is empty. A below-threshold body with real content
+	// returns normally, flagged needs_js when scripts exist - the flag is
+	// the agent's escalation hint, never a discard. The threshold measures
+	// the extracted prose, not the raw markdown: link targets and syntax
+	// carry no text.
+	needsJS := false
+	if plain := plainBody(markdown); plain < bodyThreshold {
 		if strings.TrimSpace(markdown) == "" {
+			if meta.hasScriptSrc {
+				return nil, &Error{Code: CodeNeedsJS, Message: "the page has almost no text; its content is built by scripts"}
+			}
 			return nil, &Error{Code: CodeEmpty, Message: "nothing extractable on the page"}
+		}
+		if meta.hasScriptSrc {
+			if plain <= shellMaxRunes {
+				// A body was extracted, so the claim is hedged: only the
+				// empty branch above states script-built text as fact.
+				return nil, &Error{Code: CodeNeedsJS, Message: "the page has almost no text; its content is likely built by scripts"}
+			}
+			needsJS = true
 		}
 	}
 
@@ -132,6 +151,7 @@ func buildExtraction(fr *FetchResult) (*extraction, error) {
 
 	return &extraction{
 		meta:     meta,
+		needsJS:  needsJS,
 		preamble: preamble,
 		sections: raw,
 		outline:  sections,
@@ -503,6 +523,7 @@ func (ex *extraction) document(rawURL string, fr *FetchResult) *Document {
 		Lang:        ex.meta.lang,
 		ContentType: fr.ContentType,
 		Extraction:  "http",
+		NeedsJS:     ex.needsJS,
 		Outline:     ex.outline,
 		Sections:    []Section{},
 		Links:       []Link{},
