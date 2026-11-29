@@ -25,10 +25,13 @@ var (
 )
 
 // dialTimeout and requestTimeout are the client's own bounds (DESIGN §6):
-// one second to connect, thirty seconds for the whole call.
+// one second to connect, thirty seconds for the whole call. maxBodyBytes is
+// the instance-facing response-body cap: the body is read one byte past it,
+// and a body that reaches that extra byte is too_large, never decoded.
 const (
 	dialTimeout    = 1 * time.Second
 	requestTimeout = 30 * time.Second
+	maxBodyBytes   = 8 << 20
 )
 
 // defaultLimit is the result count when Params.Limit is 0.
@@ -40,12 +43,22 @@ type ErrorKind string
 
 // The search failure kinds.
 const (
-	// KindExternalBang: the instance answered a 3xx whose Location points
-	// at a third-party engine (a `!!` bang). Target carries the Location.
+	// KindExternalBang: the instance answered a 3xx whose Location is an
+	// absolute http(s) URL on another host (a `!!` bang). Target carries
+	// the Location as written.
 	KindExternalBang ErrorKind = "external_bang"
-	// KindUnreachable: the instance could not be reached, timed out, or
-	// answered something that is not a usable format=json response.
+	// KindUnexpectedRedirect: any other 3xx — relative, same-host absolute,
+	// empty or unparseable Location. It is the instance redirecting, not a
+	// bang; Target carries the Location as written and is never followed.
+	KindUnexpectedRedirect ErrorKind = "unexpected_redirect"
+	// KindUnreachable: the instance could not be reached or the call timed
+	// out. It never covers a body the instance did answer.
 	KindUnreachable ErrorKind = "unreachable"
+	// KindInvalidResponse: a 2xx whose body is not a usable format=json
+	// search response. Reason carries the body-failure noun for the message.
+	KindInvalidResponse ErrorKind = "invalid_response"
+	// KindTooLarge: the response body is over the 8 MiB cap.
+	KindTooLarge ErrorKind = "too_large"
 	// KindHTTPError: any non-2xx status other than 3xx and 403. Status
 	// carries the code.
 	KindHTTPError ErrorKind = "http_error"
@@ -54,12 +67,13 @@ const (
 	KindFormatRefused ErrorKind = "format_refused"
 )
 
-// Error is a typed search failure. Target is set for KindExternalBang, and
-// Status for KindHTTPError.
+// Error is a typed search failure. Target is set for the redirect kinds,
+// Status for KindHTTPError, and Reason for KindInvalidResponse.
 type Error struct {
 	Kind   ErrorKind
 	Target string
 	Status int
+	Reason string
 }
 
 // Error implements error.
@@ -78,10 +92,12 @@ type Params struct {
 
 // Result is one sanitised search result: exactly the six keys of the blip
 // envelope (DESIGN §6). Published is the upstream "publishedDate" passed
-// through as found (string or number), or null when absent. There is no
+// through only when it is a JSON scalar (null, string, number or bool); an
+// over-long string and every array or object become null. There is no
 // score key: the array position is the rank, and upstream's score is a
 // 1/n positional artefact, not a confidence. A result whose url is not a
-// usable http(s) URL is dropped before limit slicing (see usableResultURL).
+// usable http(s) URL, or is over 4096 runes, is dropped before limit
+// slicing (see usableResultURL).
 type Result struct {
 	Title     string   `json:"title"`
 	URL       string   `json:"url"`
@@ -138,8 +154,8 @@ func Do(ctx context.Context, base string, p Params) (*Envelope, error) {
 	}
 
 	client := egress.NewWithTimeout(dialTimeout, requestTimeout, host)
-	// A 3xx is an external bang reported to the caller, never a fetch:
-	// the Location host is outside the egress rule and must not be dialled.
+	// A 3xx is classified and reported to the caller, never followed: the
+	// client does not fetch another hop, whatever the Location names.
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
@@ -153,16 +169,21 @@ func Do(ctx context.Context, base string, p Params) (*Envelope, error) {
 
 	switch {
 	case resp.StatusCode >= 300 && resp.StatusCode < 400:
-		return nil, &Error{Kind: KindExternalBang, Target: resp.Header.Get("Location"), Status: resp.StatusCode}
+		return nil, redirectError(resp.Header.Get("Location"), host, resp.StatusCode)
 	case resp.StatusCode == http.StatusForbidden:
 		return nil, &Error{Kind: KindFormatRefused}
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
 		return nil, &Error{Kind: KindHTTPError, Status: resp.StatusCode}
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	// The body is bounded before decoding: one byte past the cap is enough
+	// to know it is too_large, and the rest is abandoned unread.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 	if err != nil {
-		return nil, &Error{Kind: KindUnreachable}
+		return nil, &Error{Kind: KindInvalidResponse, Reason: "body could not be read"}
+	}
+	if len(body) > maxBodyBytes {
+		return nil, &Error{Kind: KindTooLarge}
 	}
 
 	// A 2xx that is not a usable format=json response means the instance did
@@ -170,18 +191,9 @@ func Do(ctx context.Context, base string, p Params) (*Envelope, error) {
 	// carries the upstream results key (spelled exactly as the instance
 	// writes it), and a null value for it is an instance anomaly, not an
 	// empty search.
-	resultsRaw, ok := resultsValue(body)
-	if !ok {
-		return nil, &Error{Kind: KindUnreachable}
-	}
-
-	var raw rawEnvelope
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, &Error{Kind: KindUnreachable}
-	}
-	var results []rawResult
-	if err := json.Unmarshal(resultsRaw, &results); err != nil {
-		return nil, &Error{Kind: KindUnreachable}
+	raw, results, derr := decodeSearchBody(body)
+	if derr != nil {
+		return nil, derr
 	}
 
 	env := &Envelope{
@@ -218,6 +230,66 @@ func Do(ctx context.Context, base string, p Params) (*Envelope, error) {
 	}
 
 	return env, nil
+}
+
+// redirectError classifies an unfollowed 3xx: only an absolute http(s)
+// Location on a host other than the instance's is the `!!` external bang.
+// Everything else — relative, same-host absolute, empty or unparseable — is
+// the instance redirecting and is unexpected_redirect. Target is always the
+// Location as written.
+func redirectError(location, instanceHost string, status int) *Error {
+	target, err := url.Parse(location)
+	if err == nil && (target.Scheme == "http" || target.Scheme == "https") &&
+		target.Hostname() != "" && !strings.EqualFold(target.Hostname(), instanceHost) {
+		return &Error{Kind: KindExternalBang, Target: location, Status: status}
+	}
+	return &Error{Kind: KindUnexpectedRedirect, Target: location, Status: status}
+}
+
+// decodeSearchBody decodes one capped 2xx body into the fields sanitising
+// needs, returning an invalid_response Error naming the body failure. It
+// checks the upstream results key before the full envelope so a missing,
+// null or wrongly shaped results value is reported as such rather than as a
+// generic decode failure.
+func decodeSearchBody(body []byte) (rawEnvelope, []rawResult, *Error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return rawEnvelope{}, nil, &Error{Kind: KindInvalidResponse, Reason: bodyFailure(body)}
+	}
+	resultsRaw, ok := fields["results"]
+	if !ok || len(bytes.TrimSpace(resultsRaw)) == 0 {
+		return rawEnvelope{}, nil, &Error{Kind: KindInvalidResponse, Reason: "no results key in body"}
+	}
+	if !usableResults(resultsRaw) {
+		return rawEnvelope{}, nil, &Error{Kind: KindInvalidResponse, Reason: "results is null"}
+	}
+
+	var results []rawResult
+	if err := json.Unmarshal(resultsRaw, &results); err != nil {
+		return rawEnvelope{}, nil, &Error{Kind: KindInvalidResponse, Reason: "results is not a list of result objects"}
+	}
+
+	var raw rawEnvelope
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return rawEnvelope{}, nil, &Error{Kind: KindInvalidResponse, Reason: "query or unresponsive_engines has the wrong shape"}
+	}
+	return raw, results, nil
+}
+
+// bodyFailure names why a body that failed to unmarshal into a JSON object
+// is unusable: no JSON value at all, trailing bytes after the value, or a
+// value that is not an object.
+func bodyFailure(body []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return "body is not JSON"
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return "trailing data after JSON"
+	}
+	return "body is not a JSON object"
 }
 
 // resultsValue returns the raw value of the upstream `results` key. The key

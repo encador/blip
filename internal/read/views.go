@@ -274,10 +274,17 @@ func sectionPayload(ex *extraction, args []string, rawURL string, fr *FetchResul
 	}
 	if len(missing) > 0 {
 		quoted := make([]string, len(missing))
+		truncated := false
 		for i, m := range missing {
-			quoted[i] = fmt.Sprintf("%q", m)
+			echo, cut := truncateEcho(m)
+			quoted[i] = fmt.Sprintf("%q", echo)
+			truncated = truncated || cut
 		}
-		return nil, &Error{Code: CodeNoSection, Message: "no section named " + strings.Join(quoted, ", ")}
+		message := "no section named " + strings.Join(quoted, ", ")
+		if truncated {
+			message += fmt.Sprintf(" (value truncated at %d runes)", maxEchoRunes)
+		}
+		return nil, &Error{Code: CodeNoSection, Message: message}
 	}
 
 	b := newBudget(maxChars)
@@ -346,7 +353,12 @@ func matchSection(ex *extraction, arg string) int {
 func forPayload(ex *extraction, rawURL string, fr *FetchResult, query string, maxChars int) (*Document, error) {
 	ranked := rankPassages(passageChunks(ex), query)
 	if len(ranked) == 0 {
-		return nil, &Error{Code: CodeNoMatch, Message: fmt.Sprintf("no passage matched %q", query)}
+		echo, truncated := truncateEcho(query)
+		message := fmt.Sprintf("no passage matched %q", echo)
+		if truncated {
+			message += fmt.Sprintf(" (query truncated at %d runes)", maxEchoRunes)
+		}
+		return nil, &Error{Code: CodeNoMatch, Message: message}
 	}
 
 	b := newBudget(maxChars)
@@ -385,6 +397,19 @@ func forPayload(ex *extraction, rawURL string, fr *FetchResult, query string, ma
 	doc.Chars = runeCount(doc.Content)
 	doc.Truncated = r.truncated() || b.truncated
 	return doc, nil
+}
+
+// maxEchoRunes bounds every error message's echo of caller input
+// (DESIGN §6).
+const maxEchoRunes = 200
+
+// truncateEcho cuts a query echo at maxEchoRunes and reports whether it cut.
+func truncateEcho(s string) (string, bool) {
+	runes := []rune(s)
+	if len(runes) <= maxEchoRunes {
+		return s, false
+	}
+	return string(runes[:maxEchoRunes]), true
 }
 
 // capItems fits whole items by their weights: the trailing rest drops and

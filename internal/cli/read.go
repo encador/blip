@@ -28,6 +28,10 @@ const (
 	exitReadUnreachable = 4 // the target could not be reached
 	exitReadUpstream    = 5 // http_error, too_large, redirect_blocked or unsupported_type
 	exitReadAllFailed   = 7 // every URL failed: no entry produced content
+
+	// maxReadStdinBytes bounds a `read -` URL list (DESIGN §7): one byte
+	// past it is enough to refuse the call without buffering stdin whole.
+	maxReadStdinBytes = 1 << 20
 )
 
 // readUsageText is read's --help output: the global command surface plus
@@ -210,9 +214,12 @@ func readView(fs *pflag.FlagSet, outline bool, sections []string, forQuery strin
 // non-empty usageMsg reports the shapes that are refused.
 func readNamedURLs(args []string) (urls []string, usageMsg string) {
 	if len(args) == 1 && args[0] == "-" {
-		body, err := io.ReadAll(os.Stdin)
+		body, tooLarge, err := readCappedStdin(os.Stdin, maxReadStdinBytes)
 		if err != nil {
 			return nil, fmt.Sprintf("cannot read URLs from stdin: %v", err)
+		}
+		if tooLarge {
+			return nil, fmt.Sprintf("URL list from stdin exceeds the 1 MiB cap (%d bytes)", maxReadStdinBytes)
 		}
 		for _, line := range strings.Split(string(body), "\n") {
 			if line = strings.TrimSpace(line); line != "" {

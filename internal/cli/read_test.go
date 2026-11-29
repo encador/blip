@@ -1739,3 +1739,175 @@ func TestReadStripsUserinfoCutsAtLastAt(t *testing.T) {
 		t.Fatalf("url %v, want the cut at the last '@' %q", arr[0]["url"], want)
 	}
 }
+
+// Cases pinned by job 0270 for the M9 task 6 diff (DESIGN §6–§7,
+// 2026-11-28): read's stdin cap and the bounded `--for` no_match echo.
+
+func TestReadStdinOverCap(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	// One byte over the 1 MiB URL-list stdin cap. The blank padding is what
+	// makes the list a usable batch today: the URL itself resolves, so the
+	// only reason to refuse the call is the size of stdin.
+	content := strings.Repeat("\n", (1<<20)+1) + page
+	t.Logf("fixture: %d-byte stdin URL list, %d bytes over the 1 MiB cap", len(content), len(content)-(1<<20))
+	stdinOf(t, content)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "-")
+	if code != 2 {
+		t.Fatalf("stdin URL list over 1 MiB: exit code %d, want 2", code)
+	}
+	errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("stdin URL list over 1 MiB: error code %q, want invalid_flag", errCode)
+	}
+	if !strings.Contains(message, "1048576") &&
+		!strings.Contains(message, "1 MiB") && !strings.Contains(message, "1 MB") &&
+		!strings.Contains(message, "1MiB") && !strings.Contains(message, "1MB") {
+		t.Fatalf("stdin URL list over 1 MiB: message %q does not name the 1 MiB stdin cap", message)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("refused stdin URL list wrote %d bytes to stdout, want none", out.Len())
+	}
+}
+
+func TestReadForNoMatchEchoBounded(t *testing.T) {
+	// A 1000-term query that matches nothing: every failed entry echoes it,
+	// so an unbounded echo multiplies the query by the batch size.
+	terms := make([]string, 1000)
+	for i := range terms {
+		terms[i] = "zterm"
+	}
+	terms[300] = "MARKERNEEDLE" // rune 1800 of the query: past the 200-rune echo
+	query := strings.Join(terms, " ")
+	t.Logf("fixture: %d-term query, %d runes", len(terms), len([]rune(query)))
+
+	urls := make([]string, 5)
+	for i := range urls {
+		urls[i] = readPage(t, readBodyPage)
+	}
+	args := append([]string{"read", "--allow-private", "--for", query}, urls...)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, args...)
+	if code != 7 {
+		t.Fatalf("read --for over %d URLs with no match: exit code %d, want 7", len(urls), code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != len(urls) {
+		t.Fatalf("%d payload entries, want %d", len(arr), len(urls))
+	}
+
+	// The echo is truncated at 200 runes; the fixed wording around it adds a
+	// handful, so every message stays far under the query's own length.
+	const messageBound = 500
+	const echoRunes = 200
+	echo := string([]rune(query)[:echoRunes])
+	for i, entry := range arr {
+		body, _ := entry["error"].(map[string]any)
+		msg, _ := body["message"].(string)
+		if msg == "" {
+			t.Fatalf("entry %d carries no error.message: %v", i, entry)
+		}
+		if n := len([]rune(msg)); n > messageBound {
+			t.Fatalf("entry %d error.message is %d runes, want %d at most (the 200-rune echo plus its wording)", i, n, messageBound)
+		}
+		if !strings.Contains(msg, echo) {
+			t.Fatalf("entry %d error.message does not carry the query echo truncated at %d runes", i, echoRunes)
+		}
+		if strings.Contains(msg, "MARKERNEEDLE") {
+			t.Fatalf("entry %d error.message carries the query past the %d-rune echo: %q", i, echoRunes, msg)
+		}
+	}
+	if n := len(out.String()); n > 20000 {
+		t.Fatalf("stdout is %d bytes for %d no_match entries, want bounded by the truncated echo", n, len(urls))
+	}
+}
+
+// Cases pinned by job 0274 (DESIGN §6's 200-rune echo rule, reviewer 0273):
+// the `--section` no_section message's echo of the unmatched value.
+
+func TestReadSectionNoSectionEchoBounded(t *testing.T) {
+	// A 300-rune --section value that matches nothing: the no_section
+	// message must carry the value's first 200 runes and nothing past them.
+	// The MARKER starts at rune 201, so any echo longer than the 200-rune
+	// bound carries it. Today the whole value is echoed: 319 runes
+	// (measured, probe 0274, against the readBodyPage fixture).
+	const echoRunes = 200
+	value := strings.Repeat("q", echoRunes) + "MARKER" + strings.Repeat("q", 94)
+	t.Logf("fixture: %d-rune --section value, MARKER at runes 201-206", len([]rune(value)))
+
+	// `no section named "` (18) + the 200-rune echo + the closing quote is
+	// 219 runes; the bound leaves room for a truncation note. Today's whole
+	// value echo is 319 runes, 39 over this bound.
+	const messageBound = 280
+
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--section", value, page)
+	if code != 3 {
+		t.Fatalf("read --section with an unmatched long value: exit code %d, want 3", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a single-URL failure writes nothing to stdout, got %q", out.String())
+	}
+	errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "no_section" {
+		t.Fatalf("error code %q, want no_section", errCode)
+	}
+	if !strings.Contains(message, strings.Repeat("q", echoRunes)) {
+		t.Fatalf("error.message does not carry the value's first %d runes", echoRunes)
+	}
+	if strings.Contains(message, "MARKER") {
+		t.Fatalf("error.message carries the value past the %d-rune echo: %d runes", echoRunes, len([]rune(message)))
+	}
+	if n := len([]rune(message)); n > messageBound {
+		t.Fatalf("error.message is %d runes, want %d at most (the 200-rune echo plus its wording)", n, messageBound)
+	}
+}
+
+func TestReadSectionNoSectionEchoBoundedMultiURL(t *testing.T) {
+	// The same 300-rune value over a batch: every failed entry echoes it, so
+	// an unbounded echo multiplies the value by the batch size. All five
+	// URLs are the same fixture, so the call is all-failed (exit 7) and each
+	// entry's error.message carries the truncated echo alone.
+	const echoRunes = 200
+	value := strings.Repeat("q", echoRunes) + "MARKER" + strings.Repeat("q", 94)
+	t.Logf("fixture: %d-rune --section value, MARKER at runes 201-206, 5-URL batch", len([]rune(value)))
+
+	const messageBound = 280
+
+	urls := make([]string, 5)
+	for i := range urls {
+		urls[i] = readPage(t, readBodyPage)
+	}
+	args := append([]string{"read", "--allow-private", "--section", value}, urls...)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, args...)
+	if code != 7 {
+		t.Fatalf("read --section over %d URLs with no match: exit code %d, want 7", len(urls), code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != len(urls) {
+		t.Fatalf("%d payload entries, want %d", len(arr), len(urls))
+	}
+	for i, entry := range arr {
+		body, _ := entry["error"].(map[string]any)
+		msg, _ := body["message"].(string)
+		if msg == "" {
+			t.Fatalf("entry %d carries no error.message: %v", i, entry)
+		}
+		if !strings.Contains(msg, strings.Repeat("q", echoRunes)) {
+			t.Fatalf("entry %d error.message does not carry the value's first %d runes", i, echoRunes)
+		}
+		if strings.Contains(msg, "MARKER") {
+			t.Fatalf("entry %d error.message carries the value past the %d-rune echo: %d runes", i, echoRunes, len([]rune(msg)))
+		}
+		if n := len([]rune(msg)); n > messageBound {
+			t.Fatalf("entry %d error.message is %d runes, want %d at most (the 200-rune echo plus its wording)", i, n, messageBound)
+		}
+	}
+}
