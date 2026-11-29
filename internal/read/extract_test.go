@@ -6850,3 +6850,650 @@ func TestExtractForViewEntryDrawEmptyPath(t *testing.T) {
 		t.Fatal("the ranked passage was dropped by the budget; truncated must be true")
 	}
 }
+
+// --- M9 task 3 (job 0239; architect 0221, runner 0238): section splitter
+// truths. The splitter's fence tracking takes its CommonMark shape (DESIGN §7
+// extraction notes, revised 2026-11-28; DECISIONS 2026-11-28 splitter row): a
+// fence opens only on a line-start run of 3+ backticks or tildes with at most
+// three leading spaces and nothing but whitespace after the run, and closes
+// only on a run of the same character at least as long; a line-start code span
+// is never a fence; a heading line carries at most three leading spaces,
+// deeper indentation is code; chunk trimming drops blank lines only; the id
+// sink assigns ids linearly with assigned ids unchanged. Every fixture below
+// was measured through the real read.Extract on the untouched tree before
+// pinning - the red cases carry their measured pre-fix output in the comment. ---
+
+// fencePage is case 1's fixture: an article whose two real <h2> headings
+// (Before, After) bracket a <pre> holding a triple-backtick fence, so html2md
+// answers with a four-backtick block around the heading-shaped line and the
+// inner ``` line. Measured on the untouched tree through read.Extract: content
+// 257 runes carrying "````\n```\n\n## fake heading inside code\nsome code
+// line\n```\n````" intact, and outline [before 2 Before 109, fake-heading-
+// inside-code 2 "fake heading inside code" 51, after 2 After 92] - the middle
+// entry is case 1's red. With the fake entry gone the block cannot sit outside
+// a section - a chunk runs to the next heading - so it joins before: the
+// boundary is before 109 + 2 separator + 51 = 162 runes, after still 92 and the
+// content still 257 runes.
+const fencePage = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Fence Sample Page</title></head>
+<body><article>
+<h2>Before</h2>
+<p>The before section carries ordinary prose the reader can follow without any code at all.</p>
+<pre><code>` + "```\n\n## fake heading inside code\nsome code line\n```" + `</code></pre>
+<h2>After</h2>
+<p>The after section also carries ordinary prose that closes the page in plain words.</p>
+</article></body></html>`
+
+func TestExtractFenceFourBacktickHTMLNoFakeEntry(t *testing.T) {
+	// Case 1: a four-backtick block's contents are code, never outline
+	// entries, and the block is intact in content. Measured on the untouched
+	// tree, the block renders as four backticks and its heading-shaped line
+	// becomes the selectable entry fake-heading-inside-code (the multi.json
+	// fence fixture's precedent) - case 1's red, on the outline.
+	doc, err := read.Extract("http://example.org/page", pageResult(fencePage, "text/html; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a page with a fenced code block must extract: %v", err)
+	}
+	want := []read.Section{
+		{ID: "before", Level: 2, Title: "Before", Chars: 162},
+		{ID: "after", Level: 2, Title: "After", Chars: 92},
+	}
+	if len(doc.Outline) != len(want) {
+		t.Fatalf("outline %v, want exactly the two real headings %v: the fenced block's heading-shaped line is code", doc.Outline, want)
+	}
+	for i := range want {
+		if doc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		}
+	}
+	for _, s := range doc.Outline {
+		if s.ID == "fake-heading-inside-code" {
+			t.Fatalf("outline %v carries the fake entry %q from inside the code block, want no entry for a fenced line", doc.Outline, s.ID)
+		}
+	}
+	const block = "````\n" +
+		"```\n" +
+		"\n" +
+		"## fake heading inside code\n" +
+		"some code line\n" +
+		"```\n" +
+		"````"
+	if !strings.Contains(doc.Content, block) {
+		t.Fatalf("content %s carries no intact four-backtick block %s", shortContent(doc.Content), shortContent(block))
+	}
+	if got := strings.Count(doc.Content, "````"); got != 2 {
+		t.Fatalf("content %s carries %d four-backtick delimiter lines, want the opening and the closing one", shortContent(doc.Content), got)
+	}
+}
+
+// fenceFourMarkdownBody is case 2's fixture: the case 1 shape on the
+// passthrough path - two real "## " headings bracket a four-backtick block
+// holding a heading-shaped line and an inner ``` line. Measured on the
+// untouched tree, both text/markdown and the sniff-passing text/plain variant
+// emit the 257-rune body verbatim and outline [before 2 Before 109,
+// fake-heading-inside-code 2 "fake heading inside code" 51, after 2 After 92]:
+// the fake entry is the red here too. With the fake entry gone the block joins
+// before - a chunk runs to the next heading - so before is 109 + 2 separator +
+// 51 = 162 runes, after still 92 and the body still 257 runes.
+const fenceFourMarkdownBody = "## Before\n\n" +
+	"The before section carries ordinary prose the reader can follow without any code at all.\n\n" +
+	"````\n" +
+	"```\n" +
+	"\n" +
+	"## fake heading inside code\n" +
+	"some code line\n" +
+	"```\n" +
+	"````\n\n" +
+	"## After\n\n" +
+	"The after section also carries ordinary prose that closes the page in plain words.\n"
+
+func TestExtractFenceFourBacktickMarkdownNoFakeEntry(t *testing.T) {
+	// Case 2: the same assertions on the raw markdown path, served
+	// text/markdown and as the sniff-passing text/plain variant. Measured on
+	// the untouched tree, the fake entry is present on both - case 2's red.
+	want := []read.Section{
+		{ID: "before", Level: 2, Title: "Before", Chars: 162},
+		{ID: "after", Level: 2, Title: "After", Chars: 92},
+	}
+	const block = "````\n" +
+		"```\n" +
+		"\n" +
+		"## fake heading inside code\n" +
+		"some code line\n" +
+		"```\n" +
+		"````"
+	for _, contentType := range []string{"text/markdown; charset=utf-8", "text/plain; charset=utf-8"} {
+		t.Run(contentType, func(t *testing.T) {
+			doc, err := read.Extract("http://example.org/page", pageResult(fenceFourMarkdownBody, contentType), 0)
+			if err != nil {
+				t.Fatalf("a %s body with a fenced block must extract: %v", contentType, err)
+			}
+			checkBodyVerbatim(t, doc, fenceFourMarkdownBody)
+			if len(doc.Outline) != len(want) {
+				t.Fatalf("outline %v, want exactly the two real headings %v: the fenced block's heading-shaped line is code", doc.Outline, want)
+			}
+			for i := range want {
+				if doc.Outline[i] != want[i] {
+					t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+				}
+			}
+			if !strings.Contains(doc.Content, block) {
+				t.Fatalf("content %s carries no intact four-backtick block %s", shortContent(doc.Content), shortContent(block))
+			}
+			if got := strings.Count(doc.Content, "````"); got != 2 {
+				t.Fatalf("content %s carries %d four-backtick delimiter lines, want the opening and the closing one", shortContent(doc.Content), got)
+			}
+			if doc.Title != "" || doc.Lang != "" {
+				t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
+			}
+			if doc.ContentType != contentType {
+				t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+			}
+		})
+	}
+}
+
+// spanMarkdownBody is case 3's fixture: a markdown body whose first content
+// line is a line-start ```code``` code span, then two real "## " headings with
+// prose. Measured on the untouched tree: the span line toggles the fence state,
+// every later heading vanishes (outline empty) and --section finds nothing,
+// while content is the 145-rune body - case 3's red, on the outline.
+const spanMarkdownBody = "```code```\n\n" +
+	"## First\n\n" +
+	"First section prose with enough words to be a passage.\n\n" +
+	"## Second\n\n" +
+	"Second section prose with enough words to be a passage.\n"
+
+func TestExtractMarkdownLineStartSpanNotAFence(t *testing.T) {
+	// Case 3: a line-start code span is never a fence, so every real heading
+	// after it stays in the outline and is selectable through --section.
+	doc, err := read.Extract("http://example.org/span", pageResult(spanMarkdownBody, "text/markdown; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a markdown body opening with a code span must extract: %v", err)
+	}
+	want := []read.Section{
+		{ID: "first", Level: 2, Title: "First", Chars: 64},
+		{ID: "second", Level: 2, Title: "Second", Chars: 66},
+	}
+	if len(doc.Outline) != len(want) {
+		t.Fatalf("outline %v, want both real headings %v: a code span is not a fence and hides nothing", doc.Outline, want)
+	}
+	for i := range want {
+		if doc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		}
+	}
+	for _, tc := range []struct{ id, prose string }{
+		{"first", "First section prose"},
+		{"second", "Second section prose"},
+	} {
+		sec := contentTypedSectionView(t, spanMarkdownBody, "text/markdown; charset=utf-8", []string{tc.id}, 0)
+		if len(sec.Sections) != 1 || sec.Sections[0].ID != tc.id {
+			t.Fatalf("--section %q returned %v, want the one %s entry: the hidden heading must be selectable", tc.id, sec.Sections, tc.id)
+		}
+		if !strings.Contains(sec.Content, tc.prose) {
+			t.Fatalf("--section %q content %s, want its prose %q", tc.id, shortContent(sec.Content), tc.prose)
+		}
+	}
+	if doc.ContentType != "text/markdown; charset=utf-8" {
+		t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+	}
+}
+
+// indentMarkdownBody is case 4's fixture: a four-space-indented
+// "    ## indented code" line and its second code line between two real
+// headings. Measured on the untouched tree: the indented line is a heading -
+// outline [before 2 Before 66, indented-code 2 "indented code" 39, after 2
+// After 64] - and chunk trimming strips its indentation ("## indented
+// code\n    more indented code") - case 4's red, on the outline and the
+// indentation alike.
+const indentMarkdownBody = "## Before\n\n" +
+	"Before section prose with enough words to be a passage.\n\n" +
+	"    ## indented code\n" +
+	"    more indented code\n\n" +
+	"## After\n\n" +
+	"After section prose with enough words to be a passage.\n"
+
+func TestExtractMarkdownIndentedHeadingIsCode(t *testing.T) {
+	// Case 4: a heading line carries at most three leading spaces, so the
+	// four-space line is code - no section for it - and the previous
+	// section's content keeps it with its indentation.
+	doc, err := read.Extract("http://example.org/indented", pageResult(indentMarkdownBody, "text/markdown; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a markdown body with indented code must extract: %v", err)
+	}
+	want := []read.Section{
+		{ID: "before", Level: 2, Title: "Before", Chars: 111},
+		{ID: "after", Level: 2, Title: "After", Chars: 64},
+	}
+	if len(doc.Outline) != len(want) {
+		t.Fatalf("outline %v, want only the two real headings %v: four-space indentation is code, not a heading", doc.Outline, want)
+	}
+	for i := range want {
+		if doc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		}
+	}
+	for _, s := range doc.Outline {
+		if s.ID == "indented-code" {
+			t.Fatalf("outline %v carries the indented line as the section %q, want no section for code", doc.Outline, s.ID)
+		}
+	}
+	const code = "    ## indented code\n    more indented code"
+	if !strings.Contains(doc.Content, code) {
+		t.Fatalf("content %s keeps no %q in the previous section, want the code line with its indentation", shortContent(doc.Content), code)
+	}
+	if strings.Contains(doc.Content, "\n## indented code") {
+		t.Fatalf("content %s carries the indented line without its four spaces: chunk trimming must never strip a code line's indentation", shortContent(doc.Content))
+	}
+}
+
+// leadMarkdownBody is case 5's fixture: a preamble whose first line carries
+// three leading spaces, then one real heading. Measured on the untouched tree:
+// TrimSpace eats the indent and the content opens "Indented preamble first
+// line." - case 5's red, on the preamble's first line.
+const leadMarkdownBody = "   Indented preamble first line.\n\n" +
+	"## Section\n\n" +
+	"Section prose with enough words to be a passage.\n"
+
+func TestExtractMarkdownPreambleIndentKept(t *testing.T) {
+	// Case 5: trimming drops blank lines only, so the preamble's first-line
+	// indentation survives into content.
+	doc, err := read.Extract("http://example.org/lead", pageResult(leadMarkdownBody, "text/markdown; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a markdown body with an indented preamble must extract: %v", err)
+	}
+	const wantContent = "   Indented preamble first line.\n\n" +
+		"## Section\n\n" +
+		"Section prose with enough words to be a passage.\n"
+	if doc.Content != wantContent {
+		t.Fatalf("content %q, want the preamble's three-space indent kept %q", doc.Content, wantContent)
+	}
+	want := []read.Section{
+		{ID: "section", Level: 2, Title: "Section", Chars: 60},
+	}
+	if len(doc.Outline) != len(want) {
+		t.Fatalf("outline %v, want the one real heading %v", doc.Outline, want)
+	}
+	for i := range want {
+		if doc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		}
+	}
+}
+
+// duplicateFarmBody is case 6's fixture: 20 000 repeated "## same" headings,
+// each with a one-line prose chunk - measured 600 000 runes. On the untouched
+// tree the O(n²) rescan loop assigns same, same-2, ... same-20000 in document
+// order and burns ~19.4 s of wall time (measured, one run of this test); the
+// ids are already right, only the cost is not. The pin asserts the ids and the
+// count, not a wall-clock bound.
+func duplicateFarmBody() string {
+	var b strings.Builder
+	for i := 1; i <= 20000; i++ {
+		b.WriteString("## same\n\nSection prose line.\n\n")
+	}
+	return b.String()
+}
+
+func TestExtractDuplicateHeadingFarmIDs(t *testing.T) {
+	// Case 6: the linear id sink assigns the same ids the rescan loop did -
+	// same, same-2, same-3, ... same-20000 in document order - with all
+	// 20 000 entries in the outline. Measured on the untouched tree with a
+	// 1 000 000-char cap (enough for the whole outline and the 599 999-rune
+	// content): outline 20 000, entries {same 2 same 28}, {same-2 2 same 28},
+	// {same-3 2 same 28} and {same-20000 2 same 28}, truncated false, 19.4 s.
+	doc, err := read.Extract("http://example.org/farm", pageResult(duplicateFarmBody(), "text/markdown; charset=utf-8"), 1000000)
+	if err != nil {
+		t.Fatalf("a 20 000-heading body must extract: %v", err)
+	}
+	if len(doc.Outline) != 20000 {
+		t.Fatalf("outline has %d entries, want all 20 000", len(doc.Outline))
+	}
+	want := []struct {
+		at  int
+		sec read.Section
+	}{
+		{0, read.Section{ID: "same", Level: 2, Title: "same", Chars: 28}},
+		{1, read.Section{ID: "same-2", Level: 2, Title: "same", Chars: 28}},
+		{2, read.Section{ID: "same-3", Level: 2, Title: "same", Chars: 28}},
+		{19999, read.Section{ID: "same-20000", Level: 2, Title: "same", Chars: 28}},
+	}
+	for _, w := range want {
+		if doc.Outline[w.at] != w.sec {
+			t.Fatalf("outline[%d] is %+v, want %+v: the ids are unchanged, in document order", w.at, doc.Outline[w.at], w.sec)
+		}
+	}
+}
+
+// --- Review of the splitter truths (work/0242 review): one finding and the
+// five uncovered cases it composed, each measured through the real pipeline
+// on this tree before pinning. Case 1 is red for its intended reason today
+// (a CRLF closer never closes); cases 2-6 are green regression guards. ---
+
+// crlfFenceBody is case 1's fixture: a CRLF body - "## Top", prose, a
+// three-backtick fence holding a heading-shaped line, the closer "```\r"
+// carrying the line's CR, then "## After" and its prose. 66 runes measured.
+const crlfFenceBody = "## Top\r\n\r\nprose\r\n\r\n```\r\n## hidden inside\r\n```\r\n## After\r\n\r\nprose\r\n"
+
+func TestExtractMarkdownCRLFCloser(t *testing.T) {
+	// Case 1: the CRLF ending survives into splitSections, and the closer's
+	// "\r" is neither a space nor a tab, so splitFenceEnds refuses the close,
+	// the fence runs to the end of the body and every later heading is
+	// swallowed. Measured on this tree, on both content types (the text/plain
+	// body passes markdownSniff, which strips the "\r" per line): outline
+	// [top 2 Top 65] only - "## hidden inside" and "## After" alike hidden,
+	// content the 66-rune body verbatim. Red for that reason: a CRLF closer is
+	// a closer, so the outline is [top, after] and both are selectable through
+	// --section. The green chunk sizes are not pinned: they depend on how the
+	// fix treats the closer's CR, and no green measurement exists yet.
+	want := []struct{ id, title string }{
+		{id: "top", title: "Top"},
+		{id: "after", title: "After"},
+	}
+	for _, contentType := range []string{"text/markdown; charset=utf-8", "text/plain; charset=utf-8"} {
+		t.Run(contentType, func(t *testing.T) {
+			doc, err := read.Extract("http://example.org/crlf", pageResult(crlfFenceBody, contentType), 0)
+			if err != nil {
+				t.Fatalf("a CRLF %s body with a fenced block must extract: %v", contentType, err)
+			}
+			if len(doc.Outline) != len(want) {
+				t.Fatalf("outline %v, want exactly %v: a CRLF closer ends the fence, so \"## After\" is a heading", doc.Outline, want)
+			}
+			for i, w := range want {
+				if got := doc.Outline[i]; got.ID != w.id || got.Level != 2 || got.Title != w.title {
+					t.Fatalf("outline[%d] is %+v, want id %q, level 2, title %q", i, got, w.id, w.title)
+				}
+			}
+			for _, w := range want {
+				sec := contentTypedSectionView(t, crlfFenceBody, contentType, []string{w.id}, 0)
+				if len(sec.Sections) != 1 || sec.Sections[0].ID != w.id {
+					t.Fatalf("--section %q returned %v, want the one %s entry: a CRLF closer hides no heading", w.id, sec.Sections, w.id)
+				}
+			}
+		})
+	}
+}
+
+// --- CRLF seam guards (work/0246): the three composed corners from the fix
+// review of TestExtractMarkdownCRLFCloser that discriminate the closer's CR
+// handling, each measured through the real pipeline on this tree before
+// pinning. All three are green on this tree: regression guards for the fix. ---
+
+// crlfOpenLFCloseBody is guard 1's fixture: a mixed body whose fence opener
+// is a CRLF "```" line and whose closer is a bare LF "```" line, holding a
+// heading-shaped line, with "## After" and its prose after the closer. 45
+// runes measured.
+const crlfOpenLFCloseBody = "## Top\r\n\r\n```\r\n## hidden\n```\n## After\n\nprose\n"
+
+func TestExtractMarkdownCRLFOpenLFClose(t *testing.T) {
+	// Guard 1: a mixed body - CRLF opener, LF closer - closes the fence on the
+	// LF line, so "## hidden" is no entry, "## After" is, and both real
+	// headings answer --section. Measured on this tree, identically on both
+	// content types (the text/plain body passes markdownSniff): outline
+	// [top 2 Top 28, after 2 After 15], section top the 28-rune chunk verbatim
+	// and section after the 15-rune chunk verbatim, "hidden" no_section. The
+	// content is not pinned: splitting rejoins the chunks blank-line
+	// separated, so it measures 46 runes against the body's 45.
+	want := []read.Section{
+		{ID: "top", Level: 2, Title: "Top", Chars: 28},
+		{ID: "after", Level: 2, Title: "After", Chars: 15},
+	}
+	for _, contentType := range []string{"text/markdown; charset=utf-8", "text/plain; charset=utf-8"} {
+		t.Run(contentType, func(t *testing.T) {
+			doc, err := read.Extract("http://example.org/crlf-mixed", pageResult(crlfOpenLFCloseBody, contentType), 0)
+			if err != nil {
+				t.Fatalf("a mixed CRLF/LF %s body with a fenced block must extract: %v", contentType, err)
+			}
+			if len(doc.Outline) != len(want) {
+				t.Fatalf("outline %v, want exactly %v: an LF closer ends a fence a CRLF line opened", doc.Outline, want)
+			}
+			for i := range want {
+				if doc.Outline[i] != want[i] {
+					t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+				}
+			}
+			for _, s := range doc.Outline {
+				if s.ID == "hidden" {
+					t.Fatalf("outline %v carries the entry %q from inside the fence, want no entry for fenced code", doc.Outline, s.ID)
+				}
+			}
+			for _, w := range want {
+				sec := contentTypedSectionView(t, crlfOpenLFCloseBody, contentType, []string{w.ID}, 0)
+				if len(sec.Sections) != 1 || sec.Sections[0] != w {
+					t.Fatalf("--section %q returned %v, want the one %+v entry: the fence hides no heading", w.ID, sec.Sections, w)
+				}
+			}
+		})
+	}
+}
+
+// crlfSpacedCloserBody is guard 2's fixture: a CRLF closer carrying three
+// spaces before its CR, with "## hidden" inside the fence and "## After"
+// after it. 44 runes measured.
+const crlfSpacedCloserBody = "## Top\r\n\r\n```\r\n## hidden\r\n```   \r\n## After\r\n"
+
+func TestExtractMarkdownCRLFSpacedCloser(t *testing.T) {
+	// Guard 2: the closer's tail trims empty - three spaces and the CR are
+	// whitespace - so the fence closes and "## After" is a heading. Measured
+	// on this tree, identically on both content types (the text/plain body
+	// passes markdownSniff): outline [top 2 Top 33, after 2 After 9], no
+	// "hidden" entry. The content is not pinned: it measures 45 runes against
+	// the body's 44.
+	want := []read.Section{
+		{ID: "top", Level: 2, Title: "Top", Chars: 33},
+		{ID: "after", Level: 2, Title: "After", Chars: 9},
+	}
+	for _, contentType := range []string{"text/markdown; charset=utf-8", "text/plain; charset=utf-8"} {
+		t.Run(contentType, func(t *testing.T) {
+			doc, err := read.Extract("http://example.org/crlf-spaced-closer", pageResult(crlfSpacedCloserBody, contentType), 0)
+			if err != nil {
+				t.Fatalf("a %s body whose closer has spaces before its CR must extract: %v", contentType, err)
+			}
+			if len(doc.Outline) != len(want) {
+				t.Fatalf("outline %v, want exactly %v: spaces and a CR after the closer's run are whitespace, so the fence closes", doc.Outline, want)
+			}
+			for i := range want {
+				if doc.Outline[i] != want[i] {
+					t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+				}
+			}
+			for _, s := range doc.Outline {
+				if s.ID == "hidden" {
+					t.Fatalf("outline %v carries the entry %q from inside the fence, want no entry for fenced code", doc.Outline, s.ID)
+				}
+			}
+		})
+	}
+}
+
+// crlfTextTailBody is guard 3's fixture: a closer-shaped line carrying the
+// text " x" after its run and before its CR, "## still hidden" after that
+// line inside the fence, and "## After" after the real closer. 65 runes
+// measured.
+const crlfTextTailBody = "## Top\r\n\r\n```\r\n## hidden\r\n``` x\r\n## still hidden\r\n```\r\n## After\r\n"
+
+func TestExtractMarkdownCRLFCloserTextTail(t *testing.T) {
+	// Guard 3: a trailing CR is whitespace but text is not, so "``` x\r" is
+	// content inside the block - the fence stays open to the real closer and
+	// "## still hidden" is no heading either. Measured on this tree,
+	// identically on both content types (the text/plain body passes
+	// markdownSniff): outline [top 2 Top 54, after 2 After 9], neither
+	// "hidden" nor "still-hidden" an entry. The content is not pinned: it
+	// measures 66 runes against the body's 65.
+	want := []read.Section{
+		{ID: "top", Level: 2, Title: "Top", Chars: 54},
+		{ID: "after", Level: 2, Title: "After", Chars: 9},
+	}
+	for _, contentType := range []string{"text/markdown; charset=utf-8", "text/plain; charset=utf-8"} {
+		t.Run(contentType, func(t *testing.T) {
+			doc, err := read.Extract("http://example.org/crlf-text-tail", pageResult(crlfTextTailBody, contentType), 0)
+			if err != nil {
+				t.Fatalf("a %s body with text after a closer-shaped run must extract: %v", contentType, err)
+			}
+			if len(doc.Outline) != len(want) {
+				t.Fatalf("outline %v, want exactly %v: trailing text keeps the fence open, so only the real closer ends it", doc.Outline, want)
+			}
+			for i := range want {
+				if doc.Outline[i] != want[i] {
+					t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+				}
+			}
+			for _, s := range doc.Outline {
+				if s.ID == "hidden" || s.ID == "still-hidden" {
+					t.Fatalf("outline %v carries the entry %q from inside the fence, want no entry for fenced code", doc.Outline, s.ID)
+				}
+			}
+		})
+	}
+}
+
+// longCloserBody is case 2's fixture: a three-backtick fence closed by a
+// five-backtick run, a "## hidden" line inside it and "## Shown" after.
+// 52 runes measured.
+const longCloserBody = "## Top\n\nprose\n\n```\n## hidden\n`````\n\n## Shown\n\nprose\n"
+
+func TestExtractMarkdownFenceLongerCloser(t *testing.T) {
+	// Case 2: a close run may be longer than the opener. Measured on this
+	// tree (green): outline [top 2 Top 34, shown 2 Shown 15], "## hidden" no
+	// entry, content the 52-rune body verbatim.
+	want := []read.Section{
+		{ID: "top", Level: 2, Title: "Top", Chars: 34},
+		{ID: "shown", Level: 2, Title: "Shown", Chars: 15},
+	}
+	doc, err := read.Extract("http://example.org/long-closer", pageResult(longCloserBody, "text/markdown; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a markdown body whose fence closes on a longer run must extract: %v", err)
+	}
+	if len(doc.Outline) != len(want) {
+		t.Fatalf("outline %v, want exactly %v: a five-backtick run closes the three-backtick fence", doc.Outline, want)
+	}
+	for i := range want {
+		if doc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		}
+	}
+	for _, s := range doc.Outline {
+		if s.ID == "hidden" {
+			t.Fatalf("outline %v carries the entry %q from inside the fence, want no entry for fenced code", doc.Outline, s.ID)
+		}
+	}
+}
+
+// indentEdgesBody is case 3's fixture: a three-space-indented opener, a
+// four-space line inside (neither closer nor heading), a three-space closer,
+// a "## hidden" and a "## still hidden" line inside the fence, and a
+// lowercase "## shown" after it. 80 runes measured.
+const indentEdgesBody = "## Top\n\nprose\n\n   ```\n## hidden\n    ```\n## still hidden\n   ```\n\n## shown\n\nprose\n"
+
+func TestExtractMarkdownFenceIndentEdges(t *testing.T) {
+	// Case 3: the three-space opener opens the fence, the four-space line is
+	// no closer, and the three-space line closes it, so "## shown" is the next
+	// heading. Measured on this tree (green): outline [top 2 Top 62,
+	// shown 2 shown 15] - the title is the raw lowercase heading text, and its
+	// id is the slugged "shown" - content the 80-rune body verbatim.
+	want := []read.Section{
+		{ID: "top", Level: 2, Title: "Top", Chars: 62},
+		{ID: "shown", Level: 2, Title: "shown", Chars: 15},
+	}
+	doc, err := read.Extract("http://example.org/indent-edges", pageResult(indentEdgesBody, "text/markdown; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a markdown body with a three-space fence must extract: %v", err)
+	}
+	if len(doc.Outline) != len(want) {
+		t.Fatalf("outline %v, want exactly %v: the four-space line is no closer, the three-space line is", doc.Outline, want)
+	}
+	for i := range want {
+		if doc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		}
+	}
+	for _, s := range doc.Outline {
+		if s.ID == "hidden" || s.ID == "still-hidden" {
+			t.Fatalf("outline %v carries the entry %q from inside the fence, want no entry for fenced code", doc.Outline, s.ID)
+		}
+	}
+}
+
+// crossBaseIDBody is case 4's fixture: the headings "## A", "## A", "## A-2",
+// "## A" in that order. 37 runes measured.
+const crossBaseIDBody = "## A\n\nx\n\n## A\n\nx\n\n## A-2\n\nx\n\n## A\n\nx\n"
+
+func TestExtractMarkdownDuplicateHeadingCrossBaseIDs(t *testing.T) {
+	// Case 4: ids a, a-2, a-2-2, a-3 in document order - the "## A-2" heading's
+	// own base collides with the suffixed form a's repeat already took and
+	// advances past it, and the last "## A" resumes at a-3 without reusing an
+	// assigned id. Measured on this tree (green): four entries, chars 7, 7, 9,
+	// 7, content the 37-rune body verbatim.
+	want := []read.Section{
+		{ID: "a", Level: 2, Title: "A", Chars: 7},
+		{ID: "a-2", Level: 2, Title: "A", Chars: 7},
+		{ID: "a-2-2", Level: 2, Title: "A-2", Chars: 9},
+		{ID: "a-3", Level: 2, Title: "A", Chars: 7},
+	}
+	doc, err := read.Extract("http://example.org/cross-base", pageResult(crossBaseIDBody, "text/markdown; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a markdown body with cross-base heading collisions must extract: %v", err)
+	}
+	if len(doc.Outline) != len(want) {
+		t.Fatalf("outline %v, want exactly %v: a suffixed collision advances the counter, never reusing an assigned id", doc.Outline, want)
+	}
+	for i := range want {
+		if doc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		}
+	}
+}
+
+// tabFenceBody is case 5's fixture: "## Top", prose, a tab-indented
+// "```" line, "## Real", a second tab-indented "```" line, then "## After"
+// and its prose. 50 runes measured.
+const tabFenceBody = "## Top\n\nprose\n\n\t```\n## Real\n\t```\n\n## After\n\nprose\n"
+
+func TestExtractMarkdownTabIndentedFenceNoOpener(t *testing.T) {
+	// Case 5: CommonMark counts a tab as four columns, so a tab-indented
+	// backtick run is neither an opener nor a closer and "## Real" between the
+	// two lines is a heading. Measured on this tree (green): outline
+	// [top 2 Top 19, real 2 Real 12, after 2 After 15]. The content is not
+	// pinned here: splitting rejoins the chunks blank-line separated, so it
+	// measures 51 runes against the body's 50.
+	want := []read.Section{
+		{ID: "top", Level: 2, Title: "Top", Chars: 19},
+		{ID: "real", Level: 2, Title: "Real", Chars: 12},
+		{ID: "after", Level: 2, Title: "After", Chars: 15},
+	}
+	doc, err := read.Extract("http://example.org/tab-fence", pageResult(tabFenceBody, "text/markdown; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a markdown body with tab-indented fence lines must extract: %v", err)
+	}
+	if len(doc.Outline) != len(want) {
+		t.Fatalf("outline %v, want exactly %v: a tab-indented run is indented code, not a fence", doc.Outline, want)
+	}
+	for i := range want {
+		if doc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		}
+	}
+}
+
+// headlessIndentedBody is case 6's fixture: no heading at all, and a
+// four-space-indented first line. 30 runes measured.
+const headlessIndentedBody = "    x := 1\n\nplain prose line.\n"
+
+func TestExtractMarkdownHeadinglessIndentedBody(t *testing.T) {
+	// Case 6: a body with no heading has no outline entry, and its content is
+	// the body verbatim with the four-space first-line indent kept. Measured
+	// on this tree (green): outline [] and content the 30-rune body, chars 30.
+	doc, err := read.Extract("http://example.org/headless-indent", pageResult(headlessIndentedBody, "text/markdown; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a headingless markdown body must extract: %v", err)
+	}
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: a body with no heading line has no entry", doc.Outline)
+	}
+	if doc.Content != headlessIndentedBody {
+		t.Fatalf("content %q, want the body verbatim %q: the first line's four-space indent is kept", doc.Content, headlessIndentedBody)
+	}
+	checkBodyVerbatim(t, doc, headlessIndentedBody)
+}

@@ -21,21 +21,40 @@ type mdSection struct {
 // an id already assigned takes the smallest unused numeric suffix
 // (service, service-2, service-3).
 func newIDSink() *idSink {
-	return &idSink{used: map[string]bool{}}
+	return &idSink{used: map[string]bool{}, next: map[string]int{}}
 }
 
 type idSink struct {
 	used map[string]bool
+	// next is the per-base smallest suffix not yet known to be used: the
+	// first occurrence of a base keeps the bare slug, and every later one
+	// resumes here, so assignment never rescans the whole id space.
+	next map[string]int
 }
 
+// id returns the title's unique id. The first occurrence of a base keeps
+// the bare slug; a later one takes base-n with n the smallest unused
+// suffix, the counter resuming at that base's last answer and advancing
+// past an id another base's suffixed form already claimed (a-2 can be
+// taken by a heading of its own before a's own repeat). The result is
+// identical to a rescan from 2 on every collision, in document order, at
+// linear total cost.
 func (s *idSink) id(title string) string {
 	base := slugify(title)
 	if base == "" {
 		base = "section"
 	}
 	id := base
-	for n := 2; s.used[id]; n++ {
+	if s.used[id] {
+		n := s.next[base]
+		if n < 2 {
+			n = 2
+		}
+		for s.used[fmt.Sprintf("%s-%d", base, n)] {
+			n++
+		}
 		id = fmt.Sprintf("%s-%d", base, n)
+		s.next[base] = n + 1
 	}
 	s.used[id] = true
 	return id
@@ -75,6 +94,18 @@ func slugify(title string) string {
 // fenced code), returning the preamble before the first heading and one
 // chunk per heading. A section's title is its own markdown heading line,
 // so the outline can never drift from the body it describes.
+//
+// Fence tracking has CommonMark's shape, local to the splitter: rank.go
+// and the cap cascade carry their own classifiers over trimmed lines and
+// keep them. A fence opens only on a raw line with at most three leading
+// spaces and no leading tab, then a run of three or more backticks or
+// tildes whose remainder - the info string - carries no backtick: that is
+// rank.go's fenceStart rule, and it is what keeps a line-start ```code```
+// span a code span instead of a fence. It closes only on a raw line with
+// at most three leading spaces, the same character repeated at least as
+// long as the opening run, and nothing but spaces or tabs after it
+// (extract.go's fenceClose shape). While a fence is open no line is a
+// heading, however much it looks like one.
 func splitSections(markdown string) (string, []mdSection) {
 	type heading struct {
 		start int
@@ -82,7 +113,8 @@ func splitSections(markdown string) (string, []mdSection) {
 		title string
 	}
 	var heads []heading
-	inFence := false
+	var fenceMark byte
+	fenceRun := 0
 	for i := 0; i < len(markdown); {
 		end := strings.IndexByte(markdown[i:], '\n')
 		lineEnd := len(markdown)
@@ -90,12 +122,18 @@ func splitSections(markdown string) (string, []mdSection) {
 			lineEnd = i + end
 		}
 		line := markdown[i:lineEnd]
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			inFence = !inFence
-		} else if !inFence {
-			if level, title, ok := atxHeading(trimmed); ok {
-				heads = append(heads, heading{start: i, level: level, title: title})
+		switch {
+		case fenceRun > 0:
+			if splitFenceEnds(line, fenceMark, fenceRun) {
+				fenceRun = 0
+			}
+		default:
+			if mark, run, ok := splitFenceStart(line); ok {
+				fenceMark, fenceRun = mark, run
+			} else if headingCandidate(line) {
+				if level, title, ok := atxHeading(strings.TrimSpace(line)); ok {
+					heads = append(heads, heading{start: i, level: level, title: title})
+				}
 			}
 		}
 		if lineEnd == len(markdown) {
@@ -105,10 +143,10 @@ func splitSections(markdown string) (string, []mdSection) {
 	}
 
 	if len(heads) == 0 {
-		return strings.TrimSpace(markdown), nil
+		return trimBlankLines(markdown), nil
 	}
 
-	preamble := strings.TrimSpace(markdown[:heads[0].start])
+	preamble := trimBlankLines(markdown[:heads[0].start])
 	sections := make([]mdSection, len(heads))
 	for i := range heads {
 		end := len(markdown)
@@ -118,10 +156,104 @@ func splitSections(markdown string) (string, []mdSection) {
 		sections[i] = mdSection{
 			level: heads[i].level,
 			title: heads[i].title,
-			chunk: strings.TrimSpace(markdown[heads[i].start:end]),
+			chunk: trimBlankLines(markdown[heads[i].start:end]),
 		}
 	}
 	return preamble, sections
+}
+
+// headingCandidate reports whether a raw line may be a heading line: at
+// most three leading spaces, and no tab at the indent position. CommonMark
+// counts a tab as four columns, so a tab-indented line is indented code.
+// A deeper line is code and never a section, and the heading text itself is
+// atxHeading's business, unchanged.
+func headingCandidate(line string) bool {
+	indent := 0
+	for indent < len(line) && line[indent] == ' ' {
+		indent++
+	}
+	if indent > 3 {
+		return false
+	}
+	return indent == len(line) || line[indent] != '\t'
+}
+
+// splitFenceStart returns a raw line's opening fence: its character and run
+// length. The line carries at most three leading spaces (a leading tab
+// disqualifies - four columns), then a run of three or more backticks or
+// tildes, then an info string free of backticks. The backtick test is
+// rank.go's fenceStart precedent and CommonMark's own rule, and it is why
+// a line-start ```code``` span, a fence-like run closed on the same line,
+// is never a fence.
+func splitFenceStart(line string) (mark byte, run int, ok bool) {
+	indent := 0
+	for indent < len(line) && line[indent] == ' ' {
+		indent++
+	}
+	if indent > 3 {
+		return 0, 0, false
+	}
+	rest := line[indent:]
+	for _, m := range []byte{'`', '~'} {
+		n := 0
+		for n < len(rest) && rest[n] == m {
+			n++
+		}
+		if n >= 3 && !strings.ContainsRune(rest[n:], '`') {
+			return m, n, true
+		}
+	}
+	return 0, 0, false
+}
+
+// splitFenceEnds reports whether a raw line closes the fence opened by mark
+// repeated run times: at most three leading spaces (a leading tab
+// disqualifies), the same character at least as long as the opening run,
+// and only spaces or tabs after it. A shorter run is content inside the
+// block, and trailing text keeps the fence open. A trailing CR counts as
+// whitespace, not content: a CRLF body reaches the splitter with its \r
+// intact (decodePassthrough keeps it; the HTML path renders LF), so the
+// closer's CR is the line-ending convention and must not hold the block
+// open past the headings that follow it.
+func splitFenceEnds(line string, mark byte, run int) bool {
+	indent := 0
+	for indent < len(line) && line[indent] == ' ' {
+		indent++
+	}
+	if indent > 3 {
+		return false
+	}
+	rest := line[indent:]
+	n := 0
+	for n < len(rest) && rest[n] == mark {
+		n++
+	}
+	return n >= run && strings.Trim(rest[n:], " \t\r") == ""
+}
+
+// trimBlankLines drops leading and trailing whitespace-only lines from one
+// span, keeping every content line verbatim: a code line's indentation is
+// never stripped, and a preamble's first-line indent survives. A span of
+// whitespace-only lines alone trims to the empty string.
+func trimBlankLines(span string) string {
+	if strings.TrimSpace(span) == "" {
+		return ""
+	}
+	for {
+		i := strings.IndexByte(span, '\n')
+		if i < 0 || strings.TrimSpace(span[:i]) != "" {
+			break
+		}
+		span = span[i+1:]
+	}
+	for {
+		i := strings.LastIndexByte(span, '\n')
+		if i < 0 || strings.TrimSpace(span[i+1:]) != "" {
+			break
+		}
+		span = span[:i]
+	}
+	return span
 }
 
 // atxHeading reports whether line is an ATX heading and returns its level
