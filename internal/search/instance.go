@@ -33,8 +33,15 @@ const (
 	probeTotalTimeout   = 20 * time.Second
 )
 
+// maxEchoRunes caps the two echoed engine fields (DESIGN §8): the name
+// decoded from /config and every probe's Error, the transport message
+// included — that message embeds the request URL, which carries the engine
+// name, so an unbounded error would echo an over-cap name a second time.
+const maxEchoRunes = 500
+
 // InstanceEngine is one /config engine entry: name and enabled only;
-// every other upstream key is dropped by not being decoded.
+// every other upstream key is dropped by not being decoded. Name is capped
+// at 500 runes (DESIGN §8): it is echoed into doctor's payload.
 type InstanceEngine struct {
 	Name    string
 	Enabled bool
@@ -52,9 +59,9 @@ type InstanceConfig struct {
 
 // ProbeResult is one per-engine probe: OK is request-level (2xx with the
 // engine absent from unresponsive_engines), Results the raw upstream
-// count (no cap), Error the unresponsive reason verbatim, else
-// "http <status>" or the transport error, LatencyMS the whole request's
-// wall time.
+// count (no cap), Error the unresponsive reason, else "http <status>" or
+// the transport error, capped at 500 runes because doctor echoes it
+// (DESIGN §8), LatencyMS the whole request's wall time.
 type ProbeResult struct {
 	OK        bool
 	Results   int
@@ -97,9 +104,10 @@ func Healthz(ctx context.Context, base string) bool {
 
 // Config fetches and decodes the instance's /config. A usable answer is
 // 2xx, decodable JSON and `engines` present as a non-null array; a non-2xx
-// (3xx included, never followed), a body missing any of those, a transport
-// error or a bad base URL is an error. The three scalars decode as found:
-// absent means their zero value, never an error.
+// (3xx included, never followed), a body over the 8 MiB cap, a body missing
+// any of those, a transport error or a bad base URL is an error (the CLI
+// folds any of them into config.unreadable). The three scalars decode as
+// found: absent means their zero value, never an error.
 func Config(ctx context.Context, base string) (*InstanceConfig, error) {
 	endpoint, host, err := instanceURL(base, "/config", nil)
 	if err != nil {
@@ -116,9 +124,12 @@ func Config(ctx context.Context, base string) (*InstanceConfig, error) {
 		return nil, fmt.Errorf("search: /config answered http %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, tooLarge, err := readBounded(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("search: reading /config: %w", err)
+	}
+	if tooLarge {
+		return nil, fmt.Errorf("search: /config body over the %d MiB cap", maxBodyBytes>>20)
 	}
 
 	var fields map[string]json.RawMessage
@@ -147,7 +158,8 @@ func Config(ctx context.Context, base string) (*InstanceConfig, error) {
 		Engines:        make([]InstanceEngine, 0, len(raw.Engines)),
 	}
 	for _, e := range raw.Engines {
-		cfg.Engines = append(cfg.Engines, InstanceEngine{Name: e.Name, Enabled: e.Enabled})
+		name, _ := capRunes(e.Name, maxEchoRunes)
+		cfg.Engines = append(cfg.Engines, InstanceEngine{Name: name, Enabled: e.Enabled})
 	}
 	return cfg, nil
 }
@@ -167,6 +179,9 @@ func usableEngines(raw json.RawMessage) bool {
 func Probe(ctx context.Context, base, name string) (res ProbeResult) {
 	start := time.Now()
 	defer func() {
+		// The echo bound on the way out covers every failure path below,
+		// the unresponsive reason and the "http <status>" included.
+		res.Error, _ = capRunes(res.Error, maxEchoRunes)
 		ms := int(time.Since(start).Milliseconds())
 		if ms < 0 {
 			ms = 0
@@ -197,9 +212,13 @@ func Probe(ctx context.Context, base, name string) (res ProbeResult) {
 		return res
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, tooLarge, err := readBounded(resp.Body)
 	if err != nil {
 		res.Error = transportMessage(err)
+		return res
+	}
+	if tooLarge {
+		res.Error = fmt.Sprintf("search: /search response body over the %d MiB cap", maxBodyBytes>>20)
 		return res
 	}
 
@@ -235,7 +254,8 @@ func Probe(ctx context.Context, base, name string) (res ProbeResult) {
 // (DESIGN §8): one GET /search?q=blip-doctor&format=json with no engines
 // parameter. A 403 is KindFormatRefused; any other non-2xx (3xx included,
 // never followed) is KindHTTPError; a transport error, a bad base URL or a
-// 2xx body that fails the results-key checks below is KindUnreachable.
+// 2xx body that is over the 8 MiB cap or fails the results-key checks below
+// is KindUnreachable.
 // Usability reuses search.Do's results steps verbatim, and nothing else: the
 // raw results-key probe, so a body without the upstream results spelling, or
 // a null one, is a failure, and then the unmarshal of that raw value into
@@ -270,8 +290,8 @@ func Preflight(ctx context.Context, base string) error {
 		return &Error{Kind: KindHTTPError, Status: resp.StatusCode}
 	}
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
+	body, tooLarge, err := readBounded(resp.Body)
+	if err != nil || tooLarge {
 		return &Error{Kind: KindUnreachable}
 	}
 	resultsRaw, ok := resultsValue(body)
@@ -287,6 +307,18 @@ func Preflight(ctx context.Context, base string) error {
 		return &Error{Kind: KindUnreachable}
 	}
 	return nil
+}
+
+// readBounded reads one instance response body, the search.Do pattern: at
+// most maxBodyBytes+1 bytes, so reaching the extra byte means the body is
+// over the cap and the rest is abandoned unread. The bound cuts, it does not
+// error: an at-cap body comes back whole.
+func readBounded(body io.Reader) (b []byte, tooLarge bool, err error) {
+	b, err = io.ReadAll(io.LimitReader(body, maxBodyBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	return b, len(b) > maxBodyBytes, nil
 }
 
 // instanceURL builds <base><path> with values as the query and returns the

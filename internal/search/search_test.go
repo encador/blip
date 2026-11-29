@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/encador/blip/internal/search"
 	"github.com/encador/blip/internal/testutil"
@@ -1322,6 +1323,384 @@ func TestInstanceSurfaceBadBase(t *testing.T) {
 	if seen := s.Requests(); len(seen) != 0 {
 		t.Fatalf("hostless base: %d requests recorded, want none", len(seen))
 	}
+}
+
+// Cases pinned by job 0277 for the M9 task 7 diff (DESIGN §8, revised
+// 2026-11-28): the doctor instance surface's body and echo bounds. The wire
+// shapes were measured through the real pipeline before pinning: the over-cap
+// fixtures are valid bodies today (they decode), so the failures below are the
+// missing bound, not a malformed shape.
+
+// doctorCap is the instance-facing body cap (maxBodyBytes in search.go,
+// unexported from this external test package). doctorEchoRunes is the bound on
+// both echoed engine fields, engines[].name and engines[].error.
+const (
+	doctorCap       = 8 << 20
+	doctorEchoRunes = 500
+)
+
+func TestConfigBodyOverCapIsUnusable(t *testing.T) {
+	// A valid /config over the 8 MiB cap is not a success: the CLI maps the
+	// error to config.unreadable and omits the probe-only keys.
+	s := testutil.Start(t)
+	body := testutil.ConfigBody(strings.Repeat("v", doctorCap+1024), false, false,
+		[]testutil.Engine{{Name: "brave", Enabled: true}})
+	t.Logf("fixture: %d-byte valid /config, %d bytes over the 8 MiB cap", len(body), len(body)-doctorCap)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	cfg, err := search.Config(context.Background(), s.URL)
+	if err == nil {
+		t.Fatal("a /config over the 8 MiB cap: no error, want an error (not a success)")
+	}
+	if cfg != nil {
+		t.Fatal("a /config over the 8 MiB cap returned a config alongside the error, want nil")
+	}
+	onlyRequest(t, s, "/config")
+}
+
+func TestPreflightBodyOverCapIsUnreachable(t *testing.T) {
+	// A body over the cap is one more way a 2xx body is unusable for the
+	// preflight: search.unavailable, the existing KindUnreachable. The
+	// fixture carries the results key, so today it passes the results-key
+	// check; the missing bound is what this pin measures.
+	s := testutil.Start(t)
+	body := `{"query":"blip-doctor","results":[{"title":"t","url":"https://example.com/x","content":"` +
+		strings.Repeat("a", doctorCap+1024) + `"}]}`
+	t.Logf("fixture: %d-byte valid /search body, %d bytes over the 8 MiB cap", len(body), len(body)-doctorCap)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	err := search.Preflight(context.Background(), s.URL)
+	failedKind(t, err, "unreachable")
+	onlyRequest(t, s, "/search")
+}
+
+func TestProbeBodyOverCapIsNotOK(t *testing.T) {
+	// A per-engine probe body over the cap is not ok, and its error names the
+	// cap. The wording is the writer's; the structure is the pin.
+	s := testutil.Start(t)
+	body := `{"query":"blip-doctor","results":[{"title":"t","url":"https://example.com/x","content":"` +
+		strings.Repeat("a", doctorCap+1024) + `"}]}`
+	t.Logf("fixture: %d-byte valid /search body, %d bytes over the 8 MiB cap", len(body), len(body)-doctorCap)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	res := search.Probe(context.Background(), s.URL, "brave")
+	if res.OK {
+		t.Fatal("a probe body over the 8 MiB cap: OK = true, want false")
+	}
+	if !strings.Contains(res.Error, "8 MiB") {
+		t.Fatalf("probe error %q does not name the 8 MiB cap", res.Error)
+	}
+	onlyRequest(t, s, "/search")
+}
+
+func TestConfigEngineNameCappedAtFiveHundredRunes(t *testing.T) {
+	// A huge engine name rides in a /config body exactly at the cap, so the
+	// body bound cuts nothing here: the echo alone is capped at 500 runes.
+	s := testutil.Start(t)
+	base := testutil.ConfigBody("", false, false, []testutil.Engine{{Name: "", Enabled: true}})
+	name := "engine-" + strings.Repeat("n", doctorCap-len(base)-len("engine-"))
+	body := testutil.ConfigBody("", false, false, []testutil.Engine{{Name: name, Enabled: true}})
+	if len(body) != doctorCap {
+		t.Fatalf("fixture: %d-byte /config, want exactly the 8 MiB cap (%d)", len(body), doctorCap)
+	}
+	t.Logf("fixture: %d-rune engine name, %d-byte /config exactly at the 8 MiB cap", len([]rune(name)), len(body))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	cfg, err := search.Config(context.Background(), s.URL)
+	if err != nil {
+		t.Fatalf("at-cap /config: unexpected error: %v (the bound cuts, it does not error)", err)
+	}
+	if len(cfg.Engines) != 1 {
+		t.Fatalf("%d engines, want 1", len(cfg.Engines))
+	}
+	got := cfg.Engines[0].Name
+	want := string([]rune(name)[:doctorEchoRunes])
+	if got != want {
+		t.Fatalf("engine name echoed as %d runes (prefix %.20q), want exactly the upstream name's first %d runes",
+			len([]rune(got)), got, doctorEchoRunes)
+	}
+	onlyRequest(t, s, "/config")
+}
+
+func TestProbeUnresponsiveReasonCappedAtFiveHundredRunes(t *testing.T) {
+	// The reason rides in a probe body exactly at the cap: the body bound cuts
+	// nothing, the error echo alone is capped at 500 runes.
+	s := testutil.Start(t)
+	results := []testutil.Result{{
+		Title: "t", URL: "https://example.com/x", Content: "c", Engines: []string{"google"},
+	}}
+	base := testutil.SearchBody("blip-doctor", results, [][]string{{"brave", ""}})
+	reason := "Suspended: " + strings.Repeat("r", doctorCap-len(base)-len("Suspended: "))
+	body := testutil.SearchBody("blip-doctor", results, [][]string{{"brave", reason}})
+	if len(body) != doctorCap {
+		t.Fatalf("fixture: %d-byte /search body, want exactly the 8 MiB cap (%d)", len(body), doctorCap)
+	}
+	t.Logf("fixture: %d-rune unresponsive reason, %d-byte /search body exactly at the 8 MiB cap", len([]rune(reason)), len(body))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	res := search.Probe(context.Background(), s.URL, "brave")
+	if res.OK {
+		t.Fatal("a probe naming the engine unresponsive: OK = true, want false")
+	}
+	want := string([]rune(reason)[:doctorEchoRunes])
+	if res.Error != want {
+		t.Fatalf("error echoed as %d runes, want exactly the reason's first %d runes",
+			len([]rune(res.Error)), doctorEchoRunes)
+	}
+	onlyRequest(t, s, "/search")
+}
+
+func TestProbeTransportErrorBoundedAtFiveHundredRunes(t *testing.T) {
+	// An unreachable instance whose URL embeds an over-cap engine name: the
+	// transport error is the double echo, so it is bounded at 500 runes.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+
+	name := strings.Repeat("e", doctorCap)
+	res := search.Probe(context.Background(), "http://"+addr, name)
+	if res.OK {
+		t.Fatal("unreachable instance: OK = true, want false")
+	}
+	t.Logf("fixture: %d-rune engine name in the URL; measured transport error %d runes",
+		len([]rune(name)), utf8.RuneCountInString(res.Error))
+	if res.Error == "" {
+		t.Fatal("unreachable instance: error empty, want the transport error")
+	}
+	if got := utf8.RuneCountInString(res.Error); got > doctorEchoRunes {
+		t.Fatalf("transport error %d runes, want at most %d (the URL's engine-name echo is bounded)", got, doctorEchoRunes)
+	}
+}
+
+func TestConfigAtCapStillDecodes(t *testing.T) {
+	// The bound cuts, it does not error: a minimal valid /config padded to
+	// exactly 8 MiB still decodes.
+	s := testutil.Start(t)
+	base := testutil.ConfigBody("", false, false, []testutil.Engine{{Name: "brave", Enabled: true}})
+	version := strings.Repeat("v", doctorCap-len(base))
+	body := testutil.ConfigBody(version, false, false, []testutil.Engine{{Name: "brave", Enabled: true}})
+	if len(body) != doctorCap {
+		t.Fatalf("fixture: %d-byte /config, want exactly the 8 MiB cap (%d)", len(body), doctorCap)
+	}
+	t.Logf("fixture: %d-byte /config exactly at the 8 MiB cap (%d-rune version)", len(body), len([]rune(version)))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	cfg, err := search.Config(context.Background(), s.URL)
+	if err != nil {
+		t.Fatalf("at-cap /config: unexpected error: %v (the bound cuts, it does not error)", err)
+	}
+	if cfg.Version != version {
+		t.Fatalf("version echoed as %d runes, want the upstream %d runes", len([]rune(cfg.Version)), len([]rune(version)))
+	}
+	if len(cfg.Engines) != 1 || cfg.Engines[0].Name != "brave" {
+		t.Fatalf("engines = %+v, want the one short upstream engine", cfg.Engines)
+	}
+	onlyRequest(t, s, "/config")
+}
+
+// Cases pinned by job 0280 from reviewer job 0279's uncovered list:
+// compositions of the same body and echo bounds that the 0277 pins above
+// measure one at a time.
+
+func TestProbeReasonCappedByRunesNotBytes(t *testing.T) {
+	// A 600-rune reason of two-byte runes: the echo is the first 500 runes,
+	// 1000 bytes, still valid UTF-8. A byte-based cut at 500 or 1000 bytes
+	// would leave 250 runes or split a rune, so this pins the unit too.
+	s := testutil.Start(t)
+	reason := strings.Repeat("é", 600)
+	body := testutil.SearchBody("blip-doctor", testutil.Fill(1), [][]string{{"brave", reason}})
+	if len(body) > doctorCap {
+		t.Fatalf("fixture: %d-byte /search body, want under the 8 MiB cap (%d)", len(body), doctorCap)
+	}
+	t.Logf("fixture: %d-byte /search body under the 8 MiB cap, %d-rune (%d-byte) reason",
+		len(body), len([]rune(reason)), len(reason))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	res := search.Probe(context.Background(), s.URL, "brave")
+	if res.OK {
+		t.Fatal("a probe naming the engine unresponsive: OK = true, want false")
+	}
+	t.Logf("measured: error %d runes / %d bytes, valid UTF-8 %v",
+		len([]rune(res.Error)), len(res.Error), utf8.ValidString(res.Error))
+	want := string([]rune(reason)[:doctorEchoRunes])
+	if res.Error != want {
+		t.Fatalf("error echoed as %d runes, want exactly the reason's first %d runes",
+			len([]rune(res.Error)), doctorEchoRunes)
+	}
+	if got := len([]rune(res.Error)); got != doctorEchoRunes {
+		t.Fatalf("error is %d runes, want %d", got, doctorEchoRunes)
+	}
+	if got := len(res.Error); got != 2*doctorEchoRunes {
+		t.Fatalf("error is %d bytes, want %d (500 two-byte runes)", got, 2*doctorEchoRunes)
+	}
+	if !utf8.ValidString(res.Error) {
+		t.Fatal("error is not valid UTF-8: the cut split a rune")
+	}
+	onlyRequest(t, s, "/search")
+}
+
+func TestConfigTwoEnginesWithOverCapName(t *testing.T) {
+	// A 501-rune name in the first of two engines: the list keeps the body's
+	// order and the second entry is untouched, so the cap is per name.
+	s := testutil.Start(t)
+	overCap := strings.Repeat("n", 501)
+	engines := []testutil.Engine{
+		{Name: overCap, Enabled: true},
+		{Name: "brave", Enabled: false},
+	}
+	body := testutil.ConfigBody("", false, false, engines)
+	t.Logf("fixture: %d-byte /config under the 8 MiB cap, engines[0].name %d runes, engines[1] {%q, false}",
+		len(body), len([]rune(overCap)), "brave")
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	cfg, err := search.Config(context.Background(), s.URL)
+	if err != nil {
+		t.Fatalf("/config with a 501-rune name: unexpected error: %v", err)
+	}
+	if len(cfg.Engines) != 2 {
+		t.Fatalf("%d engines, want 2 in the body's order", len(cfg.Engines))
+	}
+	want := string([]rune(overCap)[:doctorEchoRunes])
+	if got := cfg.Engines[0].Name; got != want {
+		t.Fatalf("engines[0].name echoed as %d runes, want exactly the upstream name's first %d runes",
+			len([]rune(got)), doctorEchoRunes)
+	}
+	if !cfg.Engines[0].Enabled {
+		t.Fatal("engines[0].enabled = false, want the upstream true")
+	}
+	if cfg.Engines[1].Name != "brave" || cfg.Engines[1].Enabled {
+		t.Fatalf("engines[1] = {%q, %v}, want {\"brave\", false} unchanged",
+			cfg.Engines[1].Name, cfg.Engines[1].Enabled)
+	}
+	onlyRequest(t, s, "/config")
+}
+
+func TestProbeBodyOverCapPrecedesUnresponsiveReason(t *testing.T) {
+	// The body bound is read before the unresponsive decode: a body over the
+	// cap that also names the probed engine is a cap failure, not the reason.
+	s := testutil.Start(t)
+	results := []testutil.Result{{
+		Title: "t", URL: "https://example.com/x",
+		Content: strings.Repeat("a", doctorCap+1024), Engines: []string{"google"},
+	}}
+	body := testutil.SearchBody("blip-doctor", results, [][]string{{"brave", "Suspended"}})
+	if len(body) <= doctorCap {
+		t.Fatalf("fixture: %d-byte /search body, want over the 8 MiB cap (%d)", len(body), doctorCap)
+	}
+	t.Logf("fixture: %d-byte valid /search body, %d bytes over the 8 MiB cap, unresponsive_engines [brave, Suspended]",
+		len(body), len(body)-doctorCap)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	res := search.Probe(context.Background(), s.URL, "brave")
+	if res.OK {
+		t.Fatal("a probe body over the 8 MiB cap: OK = true, want false")
+	}
+	t.Logf("measured: error %q", res.Error)
+	if !strings.Contains(res.Error, "8 MiB") {
+		t.Fatalf("probe error %q does not name the 8 MiB cap", res.Error)
+	}
+	if strings.Contains(res.Error, "Suspended") {
+		t.Fatalf("probe error %q carries the unresponsive reason; the body bound precedes the unresponsive decode", res.Error)
+	}
+	onlyRequest(t, s, "/search")
+}
+
+func TestPreflightAndProbeAtCapStillSucceed(t *testing.T) {
+	// The bound cuts, it does not error: one valid /search body padded to
+	// exactly 8 MiB passes both surfaces (the at-cap decode was pinned only
+	// for /config above).
+	results := []testutil.Result{{
+		Title: "t", URL: "https://example.com/x", Content: "", Engines: []string{"google"},
+	}}
+	base := testutil.SearchBody("blip-doctor", results, nil)
+	results[0].Content = strings.Repeat("a", doctorCap-len(base))
+	body := testutil.SearchBody("blip-doctor", results, nil)
+	if len(body) != doctorCap {
+		t.Fatalf("fixture: %d-byte /search body, want exactly the 8 MiB cap (%d)", len(body), doctorCap)
+	}
+	t.Logf("fixture: %d-byte valid /search body exactly at the 8 MiB cap, one result", len(body))
+
+	pre := testutil.Start(t)
+	pre.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+	if err := search.Preflight(context.Background(), pre.URL); err != nil {
+		t.Fatalf("at-cap /search preflight: unexpected error: %v (the bound cuts, it does not error)", err)
+	}
+	onlyRequest(t, pre, "/search")
+
+	probe := testutil.Start(t)
+	probe.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+	res := search.Probe(context.Background(), probe.URL, "brave")
+	t.Logf("measured: preflight error nil, probe ok=%v results=%d error=%q", res.OK, res.Results, res.Error)
+	if !res.OK {
+		t.Fatalf("at-cap /search probe: OK = false (error %q), want true", res.Error)
+	}
+	if res.Results != 1 {
+		t.Fatalf("results = %d, want the body's one result", res.Results)
+	}
+	onlyRequest(t, probe, "/search")
+}
+
+func TestProbeMatchesUncappedEngineName(t *testing.T) {
+	// The unresponsive match uses the name as requested; only the echoed
+	// Error is capped. A 600-rune name with the short reason "Suspended"
+	// must fail the probe with exactly that reason.
+	s := testutil.Start(t)
+	name := strings.Repeat("e", 600)
+	body := testutil.SearchBody("blip-doctor", testutil.Fill(1), [][]string{{name, "Suspended"}})
+	t.Logf("fixture: %d-rune engine name, %d-byte /search body under the 8 MiB cap listing it as unresponsive",
+		len([]rune(name)), len(body))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	res := search.Probe(context.Background(), s.URL, name)
+	if res.OK {
+		t.Fatal("a probe naming the engine unresponsive: OK = true, want false")
+	}
+	t.Logf("measured: error %q (%d runes)", res.Error, len([]rune(res.Error)))
+	if res.Error != "Suspended" {
+		t.Fatalf("error %q, want the unresponsive reason verbatim %q", res.Error, "Suspended")
+	}
+	seen := onlyRequest(t, s, "/search")
+	t.Logf("fixture: the probe sent engines=%d runes, matching the body's entry",
+		len([]rune(seen.Params.Get("engines"))))
 }
 
 // Cases pinned by job 0212 from architect job 0173 task 6 (D10/D11): the
