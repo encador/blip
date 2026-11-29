@@ -2,16 +2,22 @@ package search
 
 import (
 	"html"
+	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	xhtml "golang.org/x/net/html"
 )
 
-// maxContentRunes caps a result's sanitised content (DESIGN §6). The cap
-// counts runes: a 501-rune snippet is one rune too long, not two bytes.
-const maxContentRunes = 500
+// maxTextRunes caps a result's sanitised title and content, and an oversized
+// published string (DESIGN §6). The cap counts runes: a 501-rune snippet is
+// one rune too long, not two bytes.
+const (
+	maxTextRunes = 500
+	maxURLRunes  = 4096
+)
 
 var (
 	// ansiRE matches ANSI escape sequences: CSI (ESC `[…m` and friends, or
@@ -60,16 +66,34 @@ func sanitiseText(s string) string {
 	}, s)
 }
 
-// sanitiseResult maps one upstream result onto the seven envelope keys,
-// sanitising title and content and applying the content cap. The cap counts
-// runes of the sanitised text, not bytes of the raw field.
-func sanitiseResult(r rawResult) Result {
-	content := sanitiseText(r.Content)
-	truncated := false
-	if runes := []rune(content); len(runes) > maxContentRunes {
-		content = string(runes[:maxContentRunes])
-		truncated = true
+// usableResultURL reports whether an upstream result's url is one the
+// envelope can carry: at most 4096 runes and a parseable absolute http(s)
+// URL with a non-empty host (DESIGN §6). The brave-shell class
+// (`http:///go/v1/dest?x=1`), empty and relative urls, protocol-relative
+// urls and other schemes all fail. A result that fails is dropped before
+// limit slicing.
+func usableResultURL(raw string) bool {
+	if utf8.RuneCountInString(raw) > maxURLRunes {
+		return false
 	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	return u.Hostname() != ""
+}
+
+// sanitiseResult maps one upstream result onto the six envelope keys,
+// sanitising title and content and applying the shared cap to each. The cap
+// counts runes of the sanitised text, not bytes of the raw field, and the
+// truncated flag is true when either field fired. The array position is the
+// rank: there is no score key.
+func sanitiseResult(r rawResult) Result {
+	content, contentCut := capRunes(sanitiseText(r.Content), maxTextRunes)
+	title, titleCut := capRunes(sanitiseText(r.Title), maxTextRunes)
 
 	engines := r.Engines
 	if engines == nil {
@@ -78,12 +102,37 @@ func sanitiseResult(r rawResult) Result {
 	}
 
 	return Result{
-		Title:     sanitiseText(r.Title),
+		Title:     title,
 		URL:       r.URL,
 		Content:   content,
-		Truncated: truncated,
+		Truncated: contentCut || titleCut,
 		Engines:   engines,
-		Published: r.PublishedDate,
-		Score:     r.Score,
+		Published: sanitisePublished(r.PublishedDate),
+	}
+}
+
+// capRunes cuts s to max runes, reporting whether it cut. The []rune copy is
+// made only when the field is actually over the cap.
+func capRunes(s string, max int) (string, bool) {
+	if utf8.RuneCountInString(s) <= max {
+		return s, false
+	}
+	return string([]rune(s)[:max]), true
+}
+
+// sanitisePublished passes only JSON scalars through: null, bools and
+// numbers survive, a string is null once it exceeds the text cap, and
+// arrays, objects and any other value become null.
+func sanitisePublished(v any) any {
+	switch p := v.(type) {
+	case nil, bool, float64, int, int64:
+		return p
+	case string:
+		if utf8.RuneCountInString(p) > maxTextRunes {
+			return nil
+		}
+		return p
+	default:
+		return nil
 	}
 }

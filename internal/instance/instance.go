@@ -40,7 +40,6 @@ var settingsBytes []byte
 // (state).
 const (
 	exitOK      = 0
-	exitUsage   = 2
 	exitFailure = 4
 	exitState   = 5
 )
@@ -48,7 +47,6 @@ const (
 // The closed error-code registry DECISIONS 2026-11-26 pins for the instance
 // commands.
 const (
-	codeInvalidFlag   = "invalid_flag"
 	codeNoRuntime     = "no_runtime"
 	codePullFailed    = "pull_failed"
 	codeStartFailed   = "start_failed"
@@ -75,6 +73,16 @@ const (
 // stopTimeout is §9's stop timeout, everywhere.
 const stopTimeout = 5
 
+// lockRetryInterval is how often a parked command retries the instance flock.
+// The wait itself has no deadline: it ends when the lock frees or the caller's
+// context does.
+const lockRetryInterval = 100 * time.Millisecond
+
+// cleanupDeadline bounds the detached post-failure cleanup: §9's 5 s stop
+// budget plus a remove margin, so a wedged engine call cannot park a failed
+// `up` forever. It is a variable so the frozen deadline case can shorten it.
+var cleanupDeadline = 15 * time.Second
+
 // The readiness poll of §9: dial 1 s per attempt, 200 ms interval, 30 s
 // ceiling, the caller's context always honoured. The attempt total bounds one
 // request, not the poll: the 30 s ceiling is the loop's deadline, so a
@@ -87,11 +95,9 @@ const (
 	healthzCeiling        = 30 * time.Second
 )
 
-// UpOptions is `blip instance up`'s input. Backend nil means Detect picks one
-// in §9's order; Runtime filters that detection (empty means auto). Image
-// empty means the pinned default.
+// UpOptions is `blip instance up`'s input. Backend nil means Detect finds the
+// managed runtime (nerdctl in PATH); Image empty means the pinned default.
 type UpOptions struct {
-	Runtime string
 	Image   string
 	Backend runtime.Backend
 }
@@ -100,15 +106,12 @@ type UpOptions struct {
 // code. On success it prints only the URL line to stdout; pull progress and
 // one plain-text notice per mutation go to stderr.
 func Up(ctx context.Context, opts UpOptions, stdout, stderr io.Writer) int {
-	if !validRuntime(opts.Runtime) {
-		return failAs(stderr, exitUsage, codeInvalidFlag, fmt.Sprintf("unknown runtime %q (want auto, docker, podman or nerdctl)", opts.Runtime))
-	}
 	image := opts.Image
 	if image == "" {
 		image = defaultImage
 	}
 
-	lock, err := acquireLock()
+	lock, err := acquireLock(ctx)
 	if err != nil {
 		return failAs(stderr, exitFailure, codeRuntimeError, err.Error())
 	}
@@ -116,7 +119,7 @@ func Up(ctx context.Context, opts UpOptions, stdout, stderr io.Writer) int {
 
 	backend := opts.Backend
 	if backend == nil {
-		backend, err = runtime.Detect(ctx, opts.Runtime)
+		backend, err = runtime.Detect()
 		if err != nil {
 			return failAs(stderr, exitFailure, codeNoRuntime, err.Error())
 		}
@@ -138,6 +141,9 @@ func Up(ctx context.Context, opts UpOptions, stdout, stderr io.Writer) int {
 		stderr:       stderr,
 	}
 	if fail := f.run(); fail != nil {
+		if f.recordedGone {
+			f.deleteState()
+		}
 		code := fail.render(stderr)
 		if f.leftover != "" {
 			// The cleanup runs before the failure is rendered, so its own
@@ -163,6 +169,11 @@ type flow struct {
 	// leftover names the container a failed cleanup could not remove; it is
 	// rendered after the error object, once the failure is decided.
 	leftover string
+	// recordedGone reports that the flow confirmed the recorded container is
+	// gone (it removed it, or found it already gone with no labelled
+	// leftovers and committed to the cold start). A failure after that point
+	// deletes the state record: no record outlives its container.
+	recordedGone bool
 }
 
 // failure is one rendered error: the exit code, the registry code and the
@@ -204,6 +215,12 @@ func (f *flow) decide(inst state.Instance, labelled []string) *failure {
 	if inst.ContainerID == "" || inst.Backend == "" {
 		return &failure{exitState, codeStateMismatch, fmt.Sprintf("%s is incomplete: it records no container_id or backend", f.statePath)}
 	}
+	// The recorded backend is compared with the runtime in effect before the
+	// container is resolved: a record written by another runtime describes a
+	// container this one cannot verify or safely recreate.
+	if got := f.backend.Name(); inst.Backend != got {
+		return &failure{exitState, codeStateMismatch, fmt.Sprintf("state records backend %q but the runtime in effect is %q; run 'blip instance down' to clear it", inst.Backend, got)}
+	}
 
 	container, err := f.backend.Inspect(f.ctx, inst.ContainerID)
 	if err != nil && !errors.Is(err, runtime.NotFound) {
@@ -214,7 +231,9 @@ func (f *flow) decide(inst state.Instance, labelled []string) *failure {
 			return &failure{exitState, codeStateMismatch, fmt.Sprintf("state records container %s, which is gone, but %s still carry %s=%s; run 'blip instance down'", inst.ContainerID, strings.Join(labelled, ", "), ownerLabel, f.owner)}
 		}
 		// Stale state: the recorded container is gone and nothing else
-		// carries the label, so a cold start is safe.
+		// carries the label, so a cold start is safe. From here on a failure
+		// must not leave the record naming the gone container behind.
+		f.recordedGone = true
 		return f.coldStart()
 	}
 
@@ -256,9 +275,9 @@ func (f *flow) decide(inst state.Instance, labelled []string) *failure {
 // equal, or either is a prefix of the other. The wire fact behind it is the
 // 2026-11-26 closing smoke: `nerdctl ps -a --filter label=… -q` lists
 // 12-character short ids while the state record carries the full 64-character
-// one, and the docker and nerdctl CLIs accept either form for the same
-// container. An empty id is a prefix of everything, so it matches only itself:
-// a genuinely different container — short or long — still mismatches.
+// one, and nerdctl's CLI accepts either form for the same container. An empty
+// id is a prefix of everything, so it matches only itself: a genuinely
+// different container — short or long — still mismatches.
 func sameContainer(a, b string) bool {
 	if a == "" || b == "" {
 		return a == b
@@ -266,13 +285,22 @@ func sameContainer(a, b string) bool {
 	return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
 }
 
-// recreate is §9's mutation path: stop, remove, then the cold-start sequence.
+// recreate is §9's mutation path. The pull comes first, whatever the reason:
+// it is the one step that can fail outside the machine, so it may never follow
+// the stop and remove that destroy a healthy container. A failed pull leaves
+// the container and its state record exactly as they were.
 func (f *flow) recreate(container runtime.Container, reason string) *failure {
 	fmt.Fprintf(f.stderr, "blip: recreating container %s: %s\n", container.ID, reason)
+	if fail := f.pull(); fail != nil {
+		return fail
+	}
 	if fail := f.stopAndRemove(container.ID); fail != nil {
 		return fail
 	}
-	return f.coldStart()
+	// The recorded container is gone from here on: a failure below must not
+	// leave a state record naming it.
+	f.recordedGone = true
+	return f.coldStartAfterPull()
 }
 
 // stopAndRemove stops with §9's 5 s timeout and removes the container. An
@@ -297,15 +325,49 @@ func (f *flow) stopAndRemove(id string) *failure {
 
 // coldStart is §9 step 3: settings, pull, create, start, wait, state, URL.
 func (f *flow) coldStart() *failure {
+	if fail := f.writeSettingsOrFail(); fail != nil {
+		return fail
+	}
+	if fail := f.pull(); fail != nil {
+		return fail
+	}
+	return f.createStartWait()
+}
+
+// coldStartAfterPull is the rest of the cold start when the image has already
+// been pulled in this run: the recreate path pulls before it destroys
+// anything, so the image is verified and must not be pulled twice.
+func (f *flow) coldStartAfterPull() *failure {
+	if fail := f.writeSettingsOrFail(); fail != nil {
+		return fail
+	}
+	return f.createStartWait()
+}
+
+// writeSettingsOrFail writes the embedded settings, mapping a write error to
+// §9's settings_write exit 5.
+func (f *flow) writeSettingsOrFail() *failure {
 	if err := f.writeSettings(); err != nil {
 		return &failure{exitState, codeSettingsWrite, fmt.Sprintf("write %s: %v", f.settingsPath, err)}
 	}
+	return nil
+}
+
+// pull verifies the image is present, forwarding progress to stderr. A failure
+// is exit 4 pull_failed and happens before any mutation.
+func (f *flow) pull() *failure {
+	if err := f.backend.Pull(f.ctx, f.image, f.stderr); err != nil {
+		return &failure{exitFailure, codePullFailed, fmt.Sprintf("pull %s: %v", f.image, err)}
+	}
+	return nil
+}
+
+// createStartWait is the cold start's mutation half: a fresh secret, create,
+// start, the read-back inspect, readiness, the state record and the URL line.
+func (f *flow) createStartWait() *failure {
 	secret, err := newSecret()
 	if err != nil {
 		return &failure{exitFailure, codeRuntimeError, fmt.Sprintf("generate %s: %v", secretVariable, err)}
-	}
-	if err := f.backend.Pull(f.ctx, f.image, f.stderr); err != nil {
-		return &failure{exitFailure, codePullFailed, fmt.Sprintf("pull %s: %v", f.image, err)}
 	}
 
 	spec := runtime.Spec{
@@ -369,12 +431,14 @@ func (f *flow) coldStart() *failure {
 }
 
 // cleanupCtx is the context a post-failure cleanup runs on: the flow's own,
-// with the caller's cancellation detached. The cleanup runs after the flow has
-// already given up — typically because the caller's context ended — so a
-// ctx-honouring backend would otherwise fail every operation and leave the
-// container behind.
-func (f *flow) cleanupCtx() context.Context {
-	return context.WithoutCancel(f.ctx)
+// with the caller's cancellation detached and its own deadline. The cleanup
+// runs after the flow has already given up — typically because the caller's
+// context ended — so a ctx-honouring backend would otherwise fail every
+// operation and leave the container behind. The deadline keeps a wedged engine
+// call from parking the failed up forever. The returned cancel must be called
+// by the caller once the cleanup is done.
+func (f *flow) cleanupCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(f.ctx), cleanupDeadline)
 }
 
 // cleanup stops and removes a container the flow already created, on a
@@ -388,7 +452,8 @@ func (f *flow) cleanupCtx() context.Context {
 // succeeded, or that found the container already gone, means none survived,
 // whatever the stop did.
 func (f *flow) cleanup(id string) {
-	ctx := f.cleanupCtx()
+	ctx, cancel := f.cleanupCtx()
+	defer cancel()
 	if err := f.backend.Stop(ctx, id, stopTimeout); err == nil {
 		fmt.Fprintf(f.stderr, "blip: stopped container %s\n", id)
 	}
@@ -489,16 +554,6 @@ func newSecret() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-// validRuntime reports whether name is one of §9's runtime values.
-func validRuntime(name string) bool {
-	switch name {
-	case "", "auto", "docker", "podman", "nerdctl":
-		return true
-	default:
-		return false
-	}
-}
-
 // portOfURL is the loopback port a state url names.
 func portOfURL(raw string) (int, bool) {
 	u, err := url.Parse(raw)
@@ -512,11 +567,13 @@ func portOfURL(raw string) (int, bool) {
 	return port, true
 }
 
-// acquireLock takes the blocking instance lock: $XDG_RUNTIME_DIR/blip/ then
+// acquireLock takes the instance lock: $XDG_RUNTIME_DIR/blip/ then
 // $TMPDIR/blip-<uid>/ then /tmp/blip-<uid>/, holding it until the returned
 // lock is unlocked. There is no timeout — flock releases on process death, so
-// no stale-lock case exists.
-func acquireLock() (*flock.Flock, error) {
+// no stale-lock case exists — but the wait honours the caller's context: a
+// parked command retries every lockRetryInterval and returns as soon as that
+// context ends, so SIGINT/SIGTERM interrupts it.
+func acquireLock(ctx context.Context) (*flock.Flock, error) {
 	uid := strconv.Itoa(os.Getuid())
 	var dirs []string
 	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
@@ -532,12 +589,30 @@ func acquireLock() (*flock.Flock, error) {
 			continue
 		}
 		lock := flock.New(filepath.Join(dir, lockFileName))
-		if err := lock.Lock(); err != nil {
+		ok, err := lock.TryLockContext(ctx, lockRetryInterval)
+		if err != nil {
+			// A dead caller context ends the whole acquisition: there is no
+			// point in trying the next directory.
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("instance: waiting for %s at %s was interrupted: %v; nothing was changed", lockFileName, lock.Path(), ctx.Err())
+			}
 			continue
 		}
-		return lock, nil
+		if ok {
+			return lock, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("instance: waiting for %s was interrupted: %v; nothing was changed", lockFileName, err)
 	}
 	return nil, fmt.Errorf("instance: cannot acquire %s under any of %s", lockFileName, strings.Join(dirs, ", "))
+}
+
+// deleteState removes a state record whose container the flow confirmed gone.
+// It is best-effort: the flow is already returning a failure, and that failure
+// — not a record cleanup — is the message the caller needs.
+func (f *flow) deleteState() {
+	_ = os.Remove(f.statePath)
 }
 
 // errorPayload is the §3 stderr object: {"error":{"code":"…","message":"…"}}.

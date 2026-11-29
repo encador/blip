@@ -26,8 +26,12 @@ import (
 const (
 	exitReadNoContent   = 3 // needs_js, empty, no_section or no_match: nothing extractable
 	exitReadUnreachable = 4 // the target could not be reached
-	exitReadUpstream    = 5 // http_error, too_large or redirect_blocked
+	exitReadUpstream    = 5 // http_error, too_large, redirect_blocked or unsupported_type
 	exitReadAllFailed   = 7 // every URL failed: no entry produced content
+
+	// maxReadStdinBytes bounds a `read -` URL list (DESIGN §7): one byte
+	// past it is enough to refuse the call without buffering stdin whole.
+	maxReadStdinBytes = 1 << 20
 )
 
 // readUsageText is read's --help output: the global command surface plus
@@ -35,15 +39,17 @@ const (
 // It is always text.
 const readUsageText = usageText + `
 Read flags:
-  --max-chars int         output cap in characters (default 20000)
+  --max-chars int         output cap in characters (default 20000; 0 means the default)
   --outline               only the heading outline
   --section <id|heading>  one section by id or heading text; repeatable
   --for <query>           rank passages against the query
   --links                 main-content links only
-  --allow-private         permit loopback/private/link-local targets
+  --allow-private         permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)
 
 The view flags --outline, --section, --for and --links are mutually
-exclusive: any two in one call is exit 2. --max-chars composes with each.
+exclusive: any two truthy views in one call is exit 2, an explicitly
+false --outline or --links selecting nothing. --max-chars composes with
+each.
 `
 
 // readFailure is the payload entry of a failed URL in a multi-URL run: the
@@ -64,7 +70,7 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 	help := fs.Bool("help", false, "show help")
 	version := fs.Bool("version", false, "print build information")
 	maxChars := fs.Int("max-chars", 20000, "output cap in characters")
-	allowPrivate := fs.Bool("allow-private", false, "permit loopback/private/link-local targets")
+	allowPrivate := fs.Bool("allow-private", false, "permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)")
 	outline := fs.Bool("outline", false, "only the heading outline")
 	sections := fs.StringArray("section", nil, "one section by id or heading text; repeatable")
 	forQuery := fs.String("for", "", "rank passages against the query")
@@ -122,7 +128,11 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 	single := len(urls) == 1
 	entries := make([]any, 0, len(urls))
 	produced := 0
-	for _, named := range urls {
+	for _, raw := range urls {
+		// One credential-free name feeds the fetch, the extraction and the
+		// payload (DESIGN §7): the stripped URL is what the caller named,
+		// and no userinfo reaches stdout, stderr or the Referer.
+		named := read.StripUserinfo(raw)
 		doc, rerr := readOne(ctx, fetcher, named, view, *maxChars)
 		if rerr != nil {
 			if single {
@@ -152,12 +162,20 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 
 // readView selects the invocation's view from the four flags and reports a
 // usage message for the shapes that are refused: any two view flags at once,
-// an empty --section value, and an empty --for query. The flags' fixed order
-// is the reporting order.
+// an empty --section value, and an empty --for query. The bool flags select
+// on their value, so an explicitly false --outline or --links selects
+// nothing; --section and --for select on being passed, because their empty
+// value is refused below. The flags' fixed order is the reporting order.
 func readView(fs *pflag.FlagSet, outline bool, sections []string, forQuery string, links bool) (read.View, string) {
+	selected := map[string]bool{
+		"outline": outline,
+		"section": fs.Changed("section"),
+		"for":     fs.Changed("for"),
+		"links":   links,
+	}
 	set := make([]string, 0, 4)
 	for _, name := range []string{"outline", "section", "for", "links"} {
-		if fs.Changed(name) {
+		if selected[name] {
 			set = append(set, "--"+name)
 		}
 	}
@@ -196,9 +214,12 @@ func readView(fs *pflag.FlagSet, outline bool, sections []string, forQuery strin
 // non-empty usageMsg reports the shapes that are refused.
 func readNamedURLs(args []string) (urls []string, usageMsg string) {
 	if len(args) == 1 && args[0] == "-" {
-		body, err := io.ReadAll(os.Stdin)
+		body, tooLarge, err := readCappedStdin(os.Stdin, maxReadStdinBytes)
 		if err != nil {
 			return nil, fmt.Sprintf("cannot read URLs from stdin: %v", err)
+		}
+		if tooLarge {
+			return nil, fmt.Sprintf("URL list from stdin exceeds the 1 MiB cap (%d bytes)", maxReadStdinBytes)
 		}
 		for _, line := range strings.Split(string(body), "\n") {
 			if line = strings.TrimSpace(line); line != "" {
@@ -262,7 +283,7 @@ func readExitCode(code string) int {
 		return exitReadNoContent
 	case read.CodeUnreachable:
 		return exitReadUnreachable
-	case read.CodeHTTPError, read.CodeTooLarge, read.CodeRedirectBlocked:
+	case read.CodeHTTPError, read.CodeTooLarge, read.CodeRedirectBlocked, read.CodeUnsupportedType:
 		return exitReadUpstream
 	default:
 		return exitReadUnreachable

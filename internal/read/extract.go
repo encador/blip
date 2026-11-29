@@ -9,7 +9,10 @@ import (
 	"strings"
 
 	readability "codeberg.org/readeck/go-readability/v2"
-	html2md "github.com/JohannesKaufmann/html-to-markdown/v2"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/base"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/commonmark"
+	"github.com/JohannesKaufmann/html-to-markdown/v2/plugin/table"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
 )
@@ -19,11 +22,20 @@ const (
 	defaultMaxChars = 20000
 	maxStartTags    = 50000
 	bodyThreshold   = 500
+	// shellMaxRunes is the placeholder-shell cut: plain prose at most this
+	// short, on a page carrying scripts, is a loader widget or interstitial
+	// rather than content (measured 0, 7, 12 and 14 runes; the shortest
+	// real stub measured 43).
+	shellMaxRunes = 20
 )
 
 // Extract builds the document model and markdown body from one fetched
-// page. maxChars of 0 means the default 20000; truncation is structural
-// (whole sections dropped, marker appended, never a mid-sentence cut).
+// page. maxChars of 0 means the default 20000; the cap is absolute by the
+// shared cascade: whole sections drop from the tail, then the first kept
+// section is cut within at its paragraph, line or rune boundary, its
+// heading line never cut, with the marker counting what was omitted. The
+// cap bounds the whole payload, so the outline draws first and the body's
+// cascade takes the remainder (defaultPayload).
 func Extract(rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 	if maxChars == 0 {
 		maxChars = defaultMaxChars
@@ -33,14 +45,7 @@ func Extract(rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	content, truncated := assemble(ex.preamble, ex.sections, maxChars)
-
-	doc := ex.document(rawURL, fr)
-	doc.Content = content
-	doc.Chars = runeCount(content)
-	doc.Truncated = truncated
-	return doc, nil
+	return defaultPayload(ex, rawURL, fr, maxChars), nil
 }
 
 // extraction is the artifact the views share: the front matter, the
@@ -49,16 +54,32 @@ func Extract(rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 // here, before any view shapes the payload.
 type extraction struct {
 	meta     pageInfo
+	needsJS  bool
 	preamble string
 	sections []mdSection
 	outline  []Section
 	links    []Link
 }
 
-// buildExtraction runs the fetch-to-model pipeline: decode, the hostile
-// page pre-scan, readability, the body thresholds, then the section split
-// and the main-content links.
+// buildExtraction runs the fetch-to-model pipeline. The branch keys on the
+// response's declared media type before any HTML work (DESIGN §7):
+// text/html, application/xhtml+xml and absent or unrecognized values keep
+// the HTML pipeline below, the remaining text/* types and application/json
+// take the verbatim passthrough, and every other media type is refused.
+// The raw header is judged as a whole: a comma anywhere marks it
+// unrecognized whatever the pre-";" portion reads.
 func buildExtraction(fr *FetchResult) (*extraction, error) {
+	mediaType := declaredMediaType(fr.ContentType)
+	if !htmlMediaType(mediaType) && !commaContentType(fr.ContentType) {
+		if passthroughMediaType(mediaType) {
+			return buildPassthrough(fr, mediaType)
+		}
+		return nil, &Error{
+			Code:    CodeUnsupportedType,
+			Message: fmt.Sprintf("read does not extract the media type %q", mediaType),
+		}
+	}
+
 	decoded := decodeBody(fr)
 
 	// Hostile-page pre-scan: too many start tags is too_large before any
@@ -71,6 +92,16 @@ func buildExtraction(fr *FetchResult) (*extraction, error) {
 	if err != nil {
 		return nil, extractionFailure(pageInfo{}, "extraction: the page could not be parsed")
 	}
+
+	// Heading-wrapper unwrap (DESIGN §7 extraction notes): a generic DOM
+	// pass before readability. It runs ahead of readPageMeta because the
+	// transform only hoists nodes out of a wrapper - it drops no element
+	// and edits none - so every meta fact reads identically either way:
+	// readPageMeta walks the whole tree, and the splice keeps preorder, so
+	// the same nodes are visited in the same order. The shape rule is not
+	// the reason a title, meta or script survives: an a accepts any
+	// content, so a wrapper's anchor can carry a script like any subtree.
+	unwrapHeadingWrappers(doc)
 
 	meta := readPageMeta(doc)
 
@@ -89,20 +120,384 @@ func buildExtraction(fr *FetchResult) (*extraction, error) {
 		return nil, extractionFailure(meta, "extraction: the main content could not be rendered")
 	}
 
-	// Body thresholds: a body below the threshold is needs_js when the
-	// page carries a script src, and empty when nothing extractable is
-	// left. The threshold measures the extracted prose, not the raw
-	// markdown: link targets and syntax carry no text.
-	if plainBody(markdown) < bodyThreshold {
-		if meta.hasScriptSrc {
-			return nil, &Error{Code: CodeNeedsJS, Message: "the page has almost no text; its content is built by scripts"}
-		}
+	// Body thresholds (DESIGN §7, DECISIONS 2026-11-28). A body below the
+	// threshold is a hard needs_js error only when it is empty or a
+	// placeholder shell while the page carries a script src: an empty body
+	// without scripts is empty. A below-threshold body with real content
+	// returns normally, flagged needs_js when scripts exist - the flag is
+	// the agent's escalation hint, never a discard. The threshold measures
+	// the extracted prose, not the raw markdown: link targets and syntax
+	// carry no text.
+	needsJS := false
+	if plain := plainBody(markdown); plain < bodyThreshold {
 		if strings.TrimSpace(markdown) == "" {
+			if meta.hasScriptSrc {
+				return nil, &Error{Code: CodeNeedsJS, Message: "the page has almost no text; its content is built by scripts"}
+			}
 			return nil, &Error{Code: CodeEmpty, Message: "nothing extractable on the page"}
+		}
+		if meta.hasScriptSrc {
+			if plain <= shellMaxRunes {
+				// A body was extracted, so the claim is hedged: only the
+				// empty branch above states script-built text as fact.
+				return nil, &Error{Code: CodeNeedsJS, Message: "the page has almost no text; its content is likely built by scripts"}
+			}
+			needsJS = true
 		}
 	}
 
 	preamble, raw := splitSections(markdown)
+	sections := sectionModel(raw)
+
+	return &extraction{
+		meta:     meta,
+		needsJS:  needsJS,
+		preamble: preamble,
+		sections: raw,
+		outline:  sections,
+		links:    articleLinks(article.Node, pageURL),
+	}, nil
+}
+
+// unwrapHeadingWrappers replaces every heading-wrapper element in the tree
+// with its children (DESIGN §7 extraction notes, DECISIONS 2026-11-27).
+// go-readability's cleanConditionally removes any div whose only text sits
+// inside a heading, so GitHub's div.markdown-heading (an h2 plus a
+// fragment-anchor a) dies with its heading; hoisting the heading to the
+// wrapper's level lets it reach readability. The shape is generic - no
+// class name, no site list, no per-view variant: a div or section whose
+// element children are exactly one h1-h6 plus zero or more a elements and
+// whose direct text children are all whitespace. Any other element child
+// (prose, an svg wrapper outside an a, a list) is no match. Comments and
+// doctype nodes are neither element nor text children, so they are ignored
+// rather than disqualifying - the contract names elements and text only.
+// The walk covers the whole tree and is not one-per-document; sibling
+// iteration uses a snapshot because splicing rewrites the child list.
+//
+// The traversal is post-order: every child subtree is transformed before
+// its parent is judged, and the judgment sees the child list as the
+// splices left it. One pass is enough to reach the fixpoint, with no
+// re-judging step: a node is judged only after all of its descendants, so
+// the shape it is judged on is final, and a splice moves out children
+// that were already transformed themselves. That also reaches a wrapper
+// nested inside a moved subtree - it was visited while it was still a
+// descendant, before the move.
+func unwrapHeadingWrappers(doc *html.Node) {
+	var visit func(*html.Node)
+	visit = func(n *html.Node) {
+		kids := make([]*html.Node, 0, 4)
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			kids = append(kids, c)
+		}
+		for _, c := range kids {
+			visit(c)
+		}
+		// Judge n last, on the children its descendants' splices left: a
+		// wrapper whose only non-matching child was another wrapper now
+		// carries just that wrapper's children, so the shape matches and
+		// the outer wrapper is spliced too rather than dying with its
+		// heading in readability.
+		if isHeadingWrapper(n) {
+			spliceChildren(n)
+		}
+	}
+	visit(doc)
+}
+
+// isHeadingWrapper reports whether n carries the heading-wrapper shape: a
+// div or section whose element children are exactly one h1-h6 plus zero or
+// more a elements, with every direct text child whitespace. Anchors are
+// accepted uncounted - the GitHub shape carries one, a page may carry none.
+func isHeadingWrapper(n *html.Node) bool {
+	if n.Type != html.ElementNode || (n.Data != "div" && n.Data != "section") {
+		return false
+	}
+	headings := 0
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		switch c.Type {
+		case html.ElementNode:
+			switch c.Data {
+			case "h1", "h2", "h3", "h4", "h5", "h6":
+				headings++
+			case "a":
+			default:
+				return false
+			}
+		case html.TextNode:
+			if strings.TrimSpace(c.Data) != "" {
+				return false
+			}
+		}
+	}
+	return headings == 1
+}
+
+// spliceChildren replaces n with its children in n's parent, keeping their
+// order, then detaches n. A node with no parent is left alone.
+func spliceChildren(n *html.Node) {
+	parent := n.Parent
+	if parent == nil {
+		return
+	}
+	first := n.FirstChild
+	n.FirstChild = nil
+	n.LastChild = nil
+	for c := first; c != nil; {
+		next := c.NextSibling
+		c.Parent = nil
+		c.PrevSibling = nil
+		c.NextSibling = nil
+		insertBefore(parent, c, n)
+		c = next
+	}
+	removeNode(n)
+}
+
+// insertBefore links newChild into parent's child list immediately before
+// ref.
+func insertBefore(parent, newChild, ref *html.Node) {
+	newChild.Parent = parent
+	newChild.PrevSibling = ref.PrevSibling
+	newChild.NextSibling = ref
+	if ref.PrevSibling != nil {
+		ref.PrevSibling.NextSibling = newChild
+	} else {
+		parent.FirstChild = newChild
+	}
+	ref.PrevSibling = newChild
+}
+
+// removeNode unlinks n from its parent and clears its sibling pointers.
+func removeNode(n *html.Node) {
+	if n.PrevSibling != nil {
+		n.PrevSibling.NextSibling = n.NextSibling
+	} else if n.Parent != nil {
+		n.Parent.FirstChild = n.NextSibling
+	}
+	if n.NextSibling != nil {
+		n.NextSibling.PrevSibling = n.PrevSibling
+	} else if n.Parent != nil {
+		n.Parent.LastChild = n.PrevSibling
+	}
+	n.Parent = nil
+	n.PrevSibling = nil
+	n.NextSibling = nil
+}
+
+// declaredMediaType returns the media type the response declares: the
+// Content-Type up to its first parameter separator, trimmed and lowercased
+// (DESIGN §7). A header that is not a media type at all is returned as-is
+// and classified unrecognized by htmlMediaType. The cut only reads the
+// media type: commaContentType judges the raw header, so a comma the cut
+// hides still marks the header unrecognized.
+func declaredMediaType(contentType string) string {
+	if i := strings.IndexByte(contentType, ';'); i >= 0 {
+		contentType = contentType[:i]
+	}
+	return strings.ToLower(strings.TrimSpace(contentType))
+}
+
+// mediaTypeToken reports whether mediaType is exactly one type/subtype
+// token: a single "/", both parts non-empty, every character an RFC 7231
+// token character. A comma list ("text/html, text/plain"), a space or any
+// other stray byte is not a media type and so is unrecognized (DESIGN §7
+// content types, revised 2026-11-28).
+func mediaTypeToken(mediaType string) bool {
+	slash := strings.IndexByte(mediaType, '/')
+	if slash <= 0 || slash == len(mediaType)-1 {
+		return false
+	}
+	if strings.IndexByte(mediaType[slash+1:], '/') >= 0 {
+		return false
+	}
+	return isToken(mediaType[:slash]) && isToken(mediaType[slash+1:])
+}
+
+// tokenChars is the RFC 7231 token set beyond letters and digits.
+const tokenChars = "!#$%&'*+-.^_`|~"
+
+// isToken reports whether every byte of s is an RFC 7231 token character:
+// the tokenChars set, DIGIT or ALPHA.
+func isToken(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.IndexByte(tokenChars, c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// htmlMediaType reports whether the declared media type keeps the HTML
+// pipeline: text/html, application/xhtml+xml, an absent header, and an
+// unrecognized value - one that is not exactly one type/subtype token, so
+// a comma list and garbage take the HTML pipeline with an absent header
+// (DESIGN §7 content types, revised 2026-11-28).
+func htmlMediaType(mediaType string) bool {
+	switch mediaType {
+	case "", "text/html", "application/xhtml+xml":
+		return true
+	}
+	return !mediaTypeToken(mediaType)
+}
+
+// commaContentType reports whether the raw Content-Type header carries a
+// comma anywhere, which marks it unrecognized whatever its pre-";" portion
+// reads: a comma list is not one media type, and no parameter syntax
+// carries a comma, so a comma inside a parameter value is malformed by the
+// same measure. An unrecognized header keeps the HTML pipeline, so
+// "text/plain; charset=utf-8, text/html" is parsed as HTML rather than
+// emitted verbatim (DESIGN §7 content types, revised 2026-11-28).
+func commaContentType(contentType string) bool {
+	return strings.IndexByte(contentType, ',') >= 0
+}
+
+// passthroughMediaType reports whether a media type read emits verbatim:
+// every other text/* type plus application/json (DESIGN §7). Only called
+// with a recognized type htmlMediaType already excluded, so text/html never
+// lands here.
+func passthroughMediaType(mediaType string) bool {
+	return strings.HasPrefix(mediaType, "text/") || mediaType == "application/json"
+}
+
+// buildPassthrough is the verbatim branch (DESIGN §7): the body is
+// passthrough-decoded and emitted as it arrived - no start-tag guard, no
+// HTML parse, no readability, no html2md escaping - with empty front matter
+// and no links. text/markdown (and text/x-markdown) feeds its own ATX
+// headings into the section model, so --outline and --section work on raw
+// markdown; a text/plain (and text/x-plain) body that passes the
+// conservative markdown sniff feeds the same markdown branch (the GitHub-raw
+// class), and one that fails it stays verbatim prose. The body thresholds do
+// not fire here: no script can exist in a non-HTML body, so only a body
+// with no text at all is empty.
+func buildPassthrough(fr *FetchResult, mediaType string) (*extraction, error) {
+	body := string(decodePassthrough(fr))
+	if strings.TrimSpace(body) == "" {
+		return nil, &Error{Code: CodeEmpty, Message: "nothing extractable on the page"}
+	}
+	ex := &extraction{meta: pageInfo{}, links: []Link{}}
+	if markdownMediaType(mediaType) || (plainMediaType(mediaType) && markdownSniff(body)) {
+		ex.preamble, ex.sections = splitSections(body)
+		ex.outline = sectionModel(ex.sections)
+		return ex, nil
+	}
+	// The body rides the cap cascade as the headingless preamble, as
+	// written but for its terminating newlines: joinParts adds the one
+	// newline every content payload carries, so no line changes.
+	ex.preamble = strings.TrimRight(body, "\n")
+	// No heading can exist in a non-markdown body, so the outline is
+	// the always-present empty list rather than the nil slice that
+	// would marshal as null (DESIGN §7 document model).
+	ex.outline = []Section{}
+	return ex, nil
+}
+
+// markdownMediaType reports whether the media type is raw markdown, whose
+// own ATX headings always feed the section model (DESIGN §7).
+func markdownMediaType(mediaType string) bool {
+	return mediaType == "text/markdown" || mediaType == "text/x-markdown"
+}
+
+// plainMediaType reports whether the media type is plain text, sniffed for a
+// raw markdown document before it feeds the markdown branch (the GitHub-raw
+// class, DESIGN §7 content types, revised 2026-11-28).
+func plainMediaType(mediaType string) bool {
+	return mediaType == "text/plain" || mediaType == "text/x-plain"
+}
+
+// markdownSniff is the conservative markdown test a text/plain body must
+// pass before it feeds the markdown branch: at least one ATX heading line
+// (at most three leading spaces, one to six #, then a space or the line's
+// end) outside any fence, plus either an opening fence line (at most three
+// leading spaces, then a CommonMark fence) or a second ATX heading line
+// outside any fence. A fence line opens a block whose lines are skipped
+// until its closing run, so a "#" line inside a fence is never the sniff's
+// heading. Prose with one leading "# " line and nothing else stays verbatim
+// (DESIGN §7 content types, revised 2026-11-28).
+func markdownSniff(body string) bool {
+	headings, fences := 0, 0
+	var mark byte
+	var run int
+	open := false
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		indent := 0
+		for indent < len(line) && line[indent] == ' ' {
+			indent++
+		}
+		if indent > 3 {
+			// Four spaces or more is indented code, never a heading or a
+			// fence line (DESIGN §7 extraction notes).
+			continue
+		}
+		line = line[indent:]
+		if open {
+			// Inside a fence every line is fence content: only the closing
+			// run of the same character, at least as long, ends it, and no
+			// line in between can be the sniff's heading.
+			if fenceClose(line, mark, run) {
+				open = false
+			}
+			continue
+		}
+		if m, n, ok := fenceLine(line); ok {
+			fences++
+			mark, run, open = m, n, true
+			continue
+		}
+		if _, _, ok := atxHeading(line); ok {
+			headings++
+		}
+	}
+	return headings > 0 && (fences > 0 || headings > 1)
+}
+
+// fenceLine reports whether line opens a fenced code block in its CommonMark
+// shape: at most three leading spaces - already stripped - then a run of
+// three or more backticks whose remainder carries no backtick, or a run of
+// three or more tildes. A backtick fence's info string may hold no backtick,
+// so a line-start code span such as "```npm install``` installs it." is not
+// a fence; a language-tagged fence such as "```go" is. It returns the fence
+// character and the opening run's length for fenceClose.
+func fenceLine(line string) (mark byte, run int, ok bool) {
+	for _, m := range []byte{'`', '~'} {
+		n := 0
+		for n < len(line) && line[n] == m {
+			n++
+		}
+		if n < 3 {
+			continue
+		}
+		if m == '`' && strings.IndexByte(line[n:], '`') >= 0 {
+			// The run is an inline code span, not a fence.
+			continue
+		}
+		return m, n, true
+	}
+	return 0, 0, false
+}
+
+// fenceClose reports whether line closes the fence opened by a run of run
+// copies of mark: the same character repeated at least as many times, then
+// nothing but spaces or tabs, its leading indentation already stripped.
+func fenceClose(line string, mark byte, run int) bool {
+	n := 0
+	for n < len(line) && line[n] == mark {
+		n++
+	}
+	if n < run {
+		return false
+	}
+	return strings.Trim(line[n:], " \t") == ""
+}
+
+// sectionModel builds the outline entries for the split chunks: ids unique
+// within the run, the heading level and plain-text title, and the chunk's
+// char count.
+func sectionModel(raw []mdSection) []Section {
 	sections := make([]Section, len(raw))
 	ids := newIDSink()
 	for i, s := range raw {
@@ -113,14 +508,7 @@ func buildExtraction(fr *FetchResult) (*extraction, error) {
 			Chars: runeCount(s.chunk),
 		}
 	}
-
-	return &extraction{
-		meta:     meta,
-		preamble: preamble,
-		sections: raw,
-		outline:  sections,
-		links:    articleLinks(article.Node, pageURL),
-	}, nil
+	return sections
 }
 
 // document is the payload shell every view fills in: the metadata, the
@@ -135,6 +523,7 @@ func (ex *extraction) document(rawURL string, fr *FetchResult) *Document {
 		Lang:        ex.meta.lang,
 		ContentType: fr.ContentType,
 		Extraction:  "http",
+		NeedsJS:     ex.needsJS,
 		Outline:     ex.outline,
 		Sections:    []Section{},
 		Links:       []Link{},
@@ -300,8 +689,9 @@ func extractionFailure(meta pageInfo, message string) *Error {
 	return &Error{Code: CodeEmpty, Message: message}
 }
 
-// decodeBody turns the fetched body into UTF-8, honouring the response
-// Content-Type and the document's meta charset. A body that cannot be
+// decodeBody turns an HTML body into UTF-8, honouring the response
+// Content-Type and the document's meta charset: charset.NewReader and its
+// meta prescan belong to the HTML branch alone. A body that cannot be
 // decoded is used as fetched rather than failing the fetch.
 func decodeBody(fr *FetchResult) []byte {
 	reader, err := charset.NewReader(bytes.NewReader(fr.Body), fr.ContentType)
@@ -317,6 +707,50 @@ func decodeBody(fr *FetchResult) []byte {
 
 // guardStartTags is the hostile-page pre-scan: count start tags with the
 // tokenizer and refuse a page with more than maxStartTags of them.
+// decodePassthrough turns a passthrough body into UTF-8, honouring the
+// declared charset parameter only: a label charset.Lookup decodes is decoded
+// with charset.NewReaderLabel; anything else - absent, empty, unknown - is
+// UTF-8 as fetched, invalid runs included, with no HTML meta prescan and no
+// windows-1252 fallback (DESIGN §7 content types, DECISIONS 2026-11-28). A
+// leading BOM is stripped after either path, before any sniff, split or
+// preamble.
+func decodePassthrough(fr *FetchResult) []byte {
+	body := fr.Body
+	if label := declaredCharset(fr.ContentType); label != "" {
+		if _, name := charset.Lookup(label); name != "" {
+			if reader, err := charset.NewReaderLabel(label, bytes.NewReader(body)); err == nil {
+				if decoded, err := io.ReadAll(reader); err == nil {
+					body = decoded
+				}
+			}
+		}
+	}
+	return bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
+}
+
+// declaredCharset returns the charset parameter's label from a Content-Type:
+// the value of a case-insensitive charset= in one of the header's
+// semicolon-separated parameters, trimmed and stripped of its surrounding
+// double quotes. Absent or empty means no declared label.
+func declaredCharset(contentType string) string {
+	i := strings.IndexByte(contentType, ';')
+	if i < 0 {
+		return ""
+	}
+	for _, param := range strings.Split(contentType[i+1:], ";") {
+		name, value, ok := strings.Cut(param, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(name), "charset") {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if len(value) > 1 && value[0] == '"' && value[len(value)-1] == '"' {
+			value = value[1 : len(value)-1]
+		}
+		return strings.TrimSpace(value)
+	}
+	return ""
+}
+
 func guardStartTags(body []byte) error {
 	tokenizer := html.NewTokenizer(bytes.NewReader(body))
 	count := 0
@@ -334,12 +768,24 @@ func guardStartTags(body []byte) error {
 	}
 }
 
+// markdownConverter is the one converter every extraction shares: base,
+// CommonMark and the table plugin at minimal padding, so a <table> renders
+// as a GFM table - a delimiter row, then one row per line with its cells
+// separated - instead of the stock render's single collapsed line. The
+// plugin set is the stock one plus the table plugin, so non-table output
+// stays byte-identical.
+var markdownConverter = converter.NewConverter(converter.WithPlugins(
+	base.NewBasePlugin(),
+	commonmark.NewCommonmarkPlugin(),
+	table.NewTablePlugin(table.WithCellPaddingBehavior(table.CellPaddingBehaviorMinimal)),
+))
+
 // articleMarkdown converts the extracted article subtree to markdown.
 func articleMarkdown(article readability.Article) (string, error) {
 	if article.Node == nil {
 		return "", nil
 	}
-	b, err := html2md.ConvertNode(article.Node)
+	b, err := markdownConverter.ConvertNode(article.Node)
 	if err != nil {
 		return "", err
 	}

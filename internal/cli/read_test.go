@@ -11,15 +11,21 @@ import (
 	"testing"
 )
 
-// readPage serves body as UTF-8 HTML and returns its URL.
-func readPage(t *testing.T, body string) string {
+// readPageType serves body under the given Content-Type and returns its URL.
+func readPageType(t *testing.T, contentType, body string) string {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Type", contentType)
 		fmt.Fprint(w, body)
 	}))
 	t.Cleanup(srv.Close)
 	return srv.URL
+}
+
+// readPage serves body as UTF-8 HTML and returns its URL.
+func readPage(t *testing.T, body string) string {
+	t.Helper()
+	return readPageType(t, "text/html; charset=utf-8", body)
 }
 
 // deadURL returns a loopback URL that nothing listens on.
@@ -149,6 +155,337 @@ func TestReadEmptyExit(t *testing.T) {
 	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
 	if errCode != "empty" {
 		t.Fatalf("error code %q, want empty", errCode)
+	}
+}
+
+// needsJSArticlePage is the needs_js A/B fixture: one complete short
+// article (305 plain runes measured through the read pipeline) whose page
+// carries an analytics script tag or does not. The flag keys on the tag,
+// never on the body, and the extracted content is the same either way.
+func needsJSArticlePage(withScript bool) string {
+	script := ""
+	if withScript {
+		script = `<script src="/analytics.js"></script>`
+	}
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Release Notes</title>` + script + `</head>
+<body><article>
+<h2>Version 2.4</h2>
+<p>The scheduler now retries a failed fetch twice, reports the attempt count in the log, and keeps the previous result when both attempts fail, so one flaky request no longer clears the cache. Operators can raise the budget with the fetch_retries setting. A dashboard chart shows the retry count.</p>
+</article></body></html>`
+}
+
+func TestReadNeedsJSReturnsContent(t *testing.T) {
+	// A complete short article with an analytics script returns exit 0, its
+	// content, and needs_js: true on the URL object — never the exit-3
+	// discard with a false "built by scripts" message.
+	page := readPage(t, needsJSArticlePage(true))
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 (a short article is content, not a failure)", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	doc := arr[0]
+	if doc["needs_js"] != true {
+		t.Fatalf("needs_js %v, want true on the URL object", doc["needs_js"])
+	}
+	if c, _ := doc["content"].(string); !strings.Contains(c, "one flaky request no longer clears the cache.") {
+		t.Fatalf("content %q must carry the article prose", c)
+	}
+	if _, ok := doc["error"]; ok {
+		t.Fatal("a successful entry carries no error key")
+	}
+	if errb.Len() != 0 {
+		t.Fatalf("read wrote to stderr: %q", errb.String())
+	}
+}
+
+func TestReadNeedsJSCleanTwin(t *testing.T) {
+	// The same article without the script tag: exit 0, needs_js false, and
+	// content byte-identical to the scripted twin's — the tag is the A/B
+	// pages' only difference.
+	cleanURL := readPage(t, needsJSArticlePage(false))
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", cleanURL)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 for an unscripted short article", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	clean := arr[0]
+	if clean["needs_js"] != false {
+		t.Fatalf("needs_js %v, want false on a page that carries no script", clean["needs_js"])
+	}
+
+	scriptedURL := readPage(t, needsJSArticlePage(true))
+	var sout, serrb bytes.Buffer
+	code = runCLI(t, &sout, &serrb, "read", "--allow-private", scriptedURL)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 for the scripted twin", code)
+	}
+	sarr := decodeReadArray(t, sout.String())
+	if len(sarr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(sarr))
+	}
+	if sarr[0]["content"] != clean["content"] {
+		t.Fatalf("content differs with the script tag:\nscripted %q\nclean    %q", sarr[0]["content"], clean["content"])
+	}
+}
+
+func TestReadNeedsJSShellExit(t *testing.T) {
+	// An empty article plus a script src leaves no extracted body, so the
+	// taxonomy error stays (TestReadNeedsJSExit pins the loader shell beside
+	// it).
+	page := readPage(t, `<!doctype html><html><head><meta charset="utf-8"><title>Shell</title><script src="/app.js"></script></head>`+
+		`<body><article></article></body></html>`)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 3 {
+		t.Fatalf("read: exit code %d, want 3 for a scripted placeholder shell", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a single-URL needs_js failure writes nothing to stdout, got %q", out.String())
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "needs_js" {
+		t.Fatalf("error code %q, want needs_js", errCode)
+	}
+}
+
+func TestReadNeedsJSMultiMixed(t *testing.T) {
+	// A flagged short article beside a clean ordinary page: exit 0, both
+	// entries in input order, needs_js true on the article's entry only.
+	flagged := readPage(t, needsJSArticlePage(true))
+	clean := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", flagged, clean)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 (both URLs produced content)", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 2 {
+		t.Fatalf("every URL is an entry, got %d", len(arr))
+	}
+	if arr[0]["url"] != flagged || arr[1]["url"] != clean {
+		t.Fatalf("entries keep input order: got %v then %v, want %q then %q", arr[0]["url"], arr[1]["url"], flagged, clean)
+	}
+	if arr[0]["needs_js"] != true {
+		t.Fatalf("needs_js %v, want true for the flagged article", arr[0]["needs_js"])
+	}
+	if arr[1]["needs_js"] != false {
+		t.Fatalf("needs_js %v, want false for the clean page", arr[1]["needs_js"])
+	}
+	if c, _ := arr[0]["content"].(string); !strings.Contains(c, "one flaky request no longer clears the cache.") {
+		t.Fatalf("the flagged entry must carry its content, got %q", c)
+	}
+	if _, ok := arr[0]["error"]; ok {
+		t.Fatal("the flagged entry is a document, not a failure entry")
+	}
+}
+
+func TestReadNeedsJSKeyPresentAndFalse(t *testing.T) {
+	// The needs_js key is fixed on every URL object: present and false on an
+	// ordinary page in both payload shapes, the single-URL array and the
+	// multi-URL one.
+	page := readPage(t, readBodyPage)
+	second := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	v, ok := arr[0]["needs_js"]
+	if !ok {
+		t.Fatal("the needs_js key must be present on a single-URL entry")
+	}
+	if v != false {
+		t.Fatalf("needs_js %v, want false on an ordinary page", v)
+	}
+
+	out.Reset()
+	errb.Reset()
+	code = runCLI(t, &out, &errb, "read", "--allow-private", page, second)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0", code)
+	}
+	multi := decodeReadArray(t, out.String())
+	if len(multi) != 2 {
+		t.Fatalf("every URL is an entry, got %d", len(multi))
+	}
+	for i, entry := range multi {
+		v, ok := entry["needs_js"]
+		if !ok {
+			t.Fatalf("entry %d must carry the needs_js key", i)
+		}
+		if v != false {
+			t.Fatalf("entry %d needs_js %v, want false on an ordinary page", i, v)
+		}
+	}
+}
+
+func TestReadNeedsJSPlaceholderShellStaysError(t *testing.T) {
+	// The placeholder-shell cut, measured from the clean twin: this page's
+	// extracted prose is exactly 20 plain runes ("Waiting for the app."),
+	// the inclusive edge of the shell rule. A scripted body at most that
+	// short is a shell, so the taxonomy error stays.
+	page := readPage(t, `<!doctype html><html><head><meta charset="utf-8"><title>Wait</title><script src="/app.js"></script></head>`+
+		`<body><article><p>Waiting for the app.</p></article></body></html>`)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 3 {
+		t.Fatalf("read: exit code %d, want 3 for a scripted 20-plain-rune shell", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "needs_js" {
+		t.Fatalf("error code %q, want needs_js", errCode)
+	}
+}
+
+func TestReadNeedsJSPlaceholderNoScriptReturns(t *testing.T) {
+	// The pinned 20-plain-rune shell with no script tag anywhere: the shell
+	// error keys on a script src alone, so the page returns its body — exit
+	// 0, needs_js false, content present, no error (measured: content
+	// "Waiting for the app.\n", chars 21).
+	page := readPage(t, `<!doctype html><html><head><meta charset="utf-8"><title>Wait</title></head>`+
+		`<body><article><p>Waiting for the app.</p></article></body></html>`)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 for an unscripted 20-plain-rune body", code)
+	}
+	if errb.Len() != 0 {
+		t.Fatalf("read wrote to stderr: %q", errb.String())
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	doc := arr[0]
+	v, ok := doc["needs_js"]
+	if !ok {
+		t.Fatal("the needs_js key must be present on an unscripted placeholder page")
+	}
+	if v != false {
+		t.Fatalf("needs_js %v, want false: no script carries a src", v)
+	}
+	if c, _ := doc["content"].(string); !strings.Contains(c, "Waiting for the app.") {
+		t.Fatalf("content %q must carry the placeholder body", c)
+	}
+	if chars, _ := doc["chars"].(float64); chars != 21 {
+		t.Fatalf("chars %v, want the measured 21", doc["chars"])
+	}
+	if _, ok := doc["error"]; ok {
+		t.Fatal("a successful entry carries no error key")
+	}
+}
+
+func TestReadNeedsJSPlaceholderAboveCutReturns(t *testing.T) {
+	// One step above the cut: this status stub's extracted prose is 23
+	// plain runes (measured clean twin: content "All systems are normal.\n",
+	// chars 24 with the terminating newline), so the same page shape is
+	// content on a scripted page — exit 0, needs_js true, the sentence
+	// present.
+	page := readPage(t, `<!doctype html><html><head><meta charset="utf-8"><title>Status</title><script src="/app.js"></script></head>`+
+		`<body><article><p>All systems are normal.</p></article></body></html>`)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 for a 23-plain-rune scripted stub", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	doc := arr[0]
+	if doc["needs_js"] != true {
+		t.Fatalf("needs_js %v, want true for a scripted stub above the shell cut", doc["needs_js"])
+	}
+	if c, _ := doc["content"].(string); !strings.Contains(c, "All systems are normal.") {
+		t.Fatalf("content %q must carry the stub sentence", c)
+	}
+	if chars, _ := doc["chars"].(float64); chars != 24 {
+		t.Fatalf("chars %v, want the measured 24 (23 plain runes plus the terminating newline)", doc["chars"])
+	}
+}
+
+func TestReadInlineScriptNeedsJSFalse(t *testing.T) {
+	// The flag and the shell error key on a script src alone: an inline
+	// (src-less) script leaves the short body in place, so the page returns
+	// its content at exit 0 with needs_js false (measured: content
+	// "Loading\n", chars 8, 7 plain runes).
+	page := readPage(t, `<!doctype html><html><head><meta charset="utf-8"><title>App</title></head>`+
+		`<body><div id="root">Loading</div><script>render()</script></body></html>`)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 for an inline-script page with a short body", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	doc := arr[0]
+	v, ok := doc["needs_js"]
+	if !ok {
+		t.Fatal("the needs_js key must be present on an inline-script page")
+	}
+	if v != false {
+		t.Fatalf("needs_js %v, want false: no script carries a src", v)
+	}
+	if c, _ := doc["content"].(string); c != "Loading\n" {
+		t.Fatalf("content %q, want the measured %q", c, "Loading\n")
+	}
+	if chars, _ := doc["chars"].(float64); chars != 8 {
+		t.Fatalf("chars %v, want the measured 8", doc["chars"])
+	}
+}
+
+func TestReadPassthroughNeedsJSKeyPresentAndFalse(t *testing.T) {
+	// A text/plain body cannot carry a script, so the passthrough branch
+	// emits the same fixed key false (measured: exit 0, content
+	// "Release notes are plain text.\n", chars 30, content_type echoed).
+	page := readPageType(t, "text/plain; charset=utf-8", "Release notes are plain text.")
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0 for a text/plain body", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	doc := arr[0]
+	v, ok := doc["needs_js"]
+	if !ok {
+		t.Fatal("the needs_js key must be present on a passthrough entry")
+	}
+	if v != false {
+		t.Fatalf("needs_js %v, want false for a body that cannot carry a script", v)
+	}
+	if c, _ := doc["content"].(string); c != "Release notes are plain text.\n" {
+		t.Fatalf("content %q, want the body emitted verbatim", c)
+	}
+	if ct, _ := doc["content_type"].(string); ct != "text/plain; charset=utf-8" {
+		t.Fatalf("content_type %q, want the declared type echoed", doc["content_type"])
 	}
 }
 
@@ -771,8 +1108,10 @@ func TestReadViewMaxCharsComposes(t *testing.T) {
 	page := readPage(t, readLinksCapPage)
 
 	var out, errb bytes.Buffer
-	// 41 chars per link: a 90-char cap keeps two and drops three.
-	code := runCLI(t, &out, &errb, "read", "--allow-private", "--links", "--max-chars", "90", page)
+	// 41 chars per link: a 90-char links budget keeps two and drops three.
+	// The shared budget charges readLinksCapPage's one-entry outline (22
+	// runes, measured, probe 0223) first, so the cap is 90 + 22.
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--links", "--max-chars", "112", page)
 	if code != 0 {
 		t.Fatalf("read --links --max-chars 90: exit code %d, want 0", code)
 	}
@@ -1031,5 +1370,544 @@ func TestReadForBlankRefusedMultiURL(t *testing.T) {
 	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
 	if errCode != "invalid_flag" {
 		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+}
+
+// --- M9 task 1 (job 0223): the shared output budget ---
+
+// readHeadingFarmPage is bigPage's shape for this package (the extract
+// tests' helper is in another package): 5000 headings, each with one 54-rune
+// paragraph. Its outline weighs 62 786 runes (measured, probe 0223) and the
+// page carries no links.
+func readHeadingFarmPage() string {
+	var b strings.Builder
+	b.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Big</title></head><body><article>`)
+	for i := 1; i <= 5000; i++ {
+		fmt.Fprintf(&b, "<h2>S%d</h2><p>", i)
+		b.WriteString(strings.Repeat("a", 54))
+		fmt.Fprintf(&b, " end%d</p>", i)
+	}
+	b.WriteString(`</article></body></html>`)
+	return b.String()
+}
+
+// readShortSectionPage builds n short sections: the 60-heading outline
+// weighs 1122 runes (measured, probe 0223); the title is not similar to any
+// heading, so none is stripped as a title repeat.
+func readShortSectionPage(n int) string {
+	var b strings.Builder
+	b.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Index Page</title></head><body><article>`)
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&b, "<h2>Topic %d</h2><p>Paragraph text for topic %d, with a few words about it.</p>", i, i)
+	}
+	b.WriteString(`</article></body></html>`)
+	return b.String()
+}
+
+func TestReadLinksViewPayloadBounded(t *testing.T) {
+	// Case 1: the cap bounds the whole payload. The 5000-heading fixture's
+	// outline weighs 62 786 runes (5000 entries of 7-11 runes each, measured,
+	// probe 0223); before the shared budget it rode outside the cap and this
+	// call answered 258 060 bytes on stdout with chars 0 and truncated false
+	// (measured on the untouched tree). Under the shared budget the outline
+	// drops to its marker first and the links take the remainder - here
+	// none, because a 1-char cap leaves nothing and the page has no links.
+	page := readPage(t, readHeadingFarmPage())
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--links", "--max-chars", "1", page)
+	if code != 0 {
+		t.Fatalf("read --links --max-chars 1: exit code %d, want 0", code)
+	}
+	if len(out.Bytes()) > 2000 {
+		t.Fatalf("stdout is %d bytes, want the whole payload bounded well under 2000: the outline may not ride outside the cap", len(out.Bytes()))
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("one URL yields a one-element array, got %d entries", len(arr))
+	}
+	doc := arr[0]
+	if outline, _ := doc["outline"].([]any); len(outline) != 0 {
+		t.Fatalf("outline has %d entries, want none: not one entry fits a 1-char cap", len(outline))
+	}
+	if doc["truncated"] != true {
+		t.Fatalf("truncated %v, want true: the whole outline was dropped", doc["truncated"])
+	}
+	c, _ := doc["content"].(string)
+	if !strings.Contains(c, "… 5000 outline entries omitted (62786 chars)") {
+		t.Fatalf("content %q, want the outline-entry marker counting all 5000 dropped entries", c)
+	}
+	if links, _ := doc["links"].([]any); len(links) != 0 {
+		t.Fatalf("links %v, want empty: the page carries no links", links)
+	}
+}
+
+func TestReadExplicitFalseViewFlag(t *testing.T) {
+	// Case 8: an explicitly false view flag selects nothing. Before the fix
+	// any changed flag counted as a selected view, so --outline=false with
+	// --links was exit 2.
+	linksPage := readPage(t, readLinksPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--outline=false", "--links", linksPage)
+	if code != 0 {
+		t.Fatalf("--outline=false --links: exit code %d, want 0: a false flag selects nothing", code)
+	}
+	doc := decodeReadArray(t, out.String())[0]
+	if links, _ := doc["links"].([]any); len(links) != 1 {
+		t.Fatalf("links %v, want the one main-content link: the call is the links view", links)
+	}
+	if c, _ := doc["content"].(string); c != "" {
+		t.Fatalf("content %q, want empty for the links view", c)
+	}
+
+	bodyPage := readPage(t, readBodyPage)
+	var out2, errb2 bytes.Buffer
+	code = runCLI(t, &out2, &errb2, "read", "--allow-private", "--outline=false", "--section", "service", bodyPage)
+	if code != 0 {
+		t.Fatalf("--outline=false --section service: exit code %d, want 0", code)
+	}
+	secDoc := decodeReadArray(t, out2.String())[0]
+	sections, _ := secDoc["sections"].([]any)
+	if len(sections) != 1 {
+		t.Fatalf("sections %v, want the one match: the call is the section view", sections)
+	}
+	if first, _ := sections[0].(map[string]any); first["id"] != "service" {
+		t.Fatalf("section id %v, want service", first["id"])
+	}
+
+	// A false flag alone selects nothing, so the default view stands.
+	var out3, errb3 bytes.Buffer
+	code = runCLI(t, &out3, &errb3, "read", "--allow-private", "--outline=false", bodyPage)
+	if code != 0 {
+		t.Fatalf("--outline=false alone: exit code %d, want 0", code)
+	}
+	defDoc := decodeReadArray(t, out3.String())[0]
+	if c, _ := defDoc["content"].(string); !strings.HasPrefix(c, "## Service") {
+		t.Fatalf("content %q, want the default view's markdown body", c)
+	}
+	if outline, _ := defDoc["outline"].([]any); len(outline) != 2 {
+		t.Fatalf("outline %v, want the populated outline of the default view", outline)
+	}
+
+	// A truthy flag still selects a view: two of them stay exclusive.
+	var out4, errb4 bytes.Buffer
+	code = runCLI(t, &out4, &errb4, "read", "--allow-private", "--outline=true", "--links", linksPage)
+	if code != 2 {
+		t.Fatalf("--outline=true --links: exit code %d, want 2: truthy view flags stay exclusive", code)
+	}
+	errCode, errMsg := decodeErr(t, strings.TrimSpace(errb4.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+	if !strings.Contains(errMsg, "--outline") || !strings.Contains(errMsg, "--links") {
+		t.Fatalf("message %q, want both flags named", errMsg)
+	}
+}
+
+func TestReadOutlineMaxCharsZeroIsDefault(t *testing.T) {
+	// Case 9: --max-chars 0 is the 20000 default, and the outline view draws
+	// that whole cap. The 60-heading page's outline weighs 1122 runes
+	// (measured, probe 0223), so the default keeps every entry; a smaller cap
+	// bites, which is the budget dimension the zero pin needs.
+	page := readPage(t, readShortSectionPage(60))
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--outline", "--max-chars", "0", page)
+	if code != 0 {
+		t.Fatalf("read --outline --max-chars 0: exit code %d, want 0", code)
+	}
+	doc := decodeReadArray(t, out.String())[0]
+	if outline, _ := doc["outline"].([]any); len(outline) != 60 {
+		t.Fatalf("outline has %d entries, want all 60 under the 20000 default", len(outline))
+	}
+	if doc["truncated"] != false {
+		t.Fatalf("truncated %v, want false: 1122 runes of entries fit 20000", doc["truncated"])
+	}
+
+	var small, smallErr bytes.Buffer
+	code = runCLI(t, &small, &smallErr, "read", "--allow-private", "--outline", "--max-chars", "400", page)
+	if code != 0 {
+		t.Fatalf("read --outline --max-chars 400: exit code %d, want 0", code)
+	}
+	smallDoc := decodeReadArray(t, small.String())[0]
+	smallOutline, _ := smallDoc["outline"].([]any)
+	if len(smallOutline) >= 60 {
+		t.Fatalf("outline has %d entries at cap 400, want the trailing entries dropped", len(smallOutline))
+	}
+	if smallDoc["truncated"] != true {
+		t.Fatalf("truncated %v, want true at cap 400", smallDoc["truncated"])
+	}
+	if c, _ := smallDoc["content"].(string); !strings.Contains(c, "outline entries omitted (") {
+		t.Fatalf("content %q, want the outline-entry marker", c)
+	}
+}
+
+// Cases frozen by job 0256 (architect 0221 task 5): the CLI-level guard
+// refusal and the payload's userinfo-stripped url.
+
+func TestReadRefusesPinnedNonPublicTarget(t *testing.T) {
+	// Today the CGNAT literal reaches the dial and answers exit 4
+	// unreachable; the guard must refuse it as blocked_target (exit 2).
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "http://100.64.0.1/")
+	if code != 2 {
+		t.Fatalf("read: exit code %d, want 2", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a single-URL guard refusal writes nothing to stdout, got %q", out.String())
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "blocked_target" {
+		t.Fatalf("error code %q, want blocked_target", errCode)
+	}
+}
+
+func TestReadPayloadURLNameVerbatim(t *testing.T) {
+	// The named URL carries no userinfo: stripping leaves it exactly as
+	// written, so the payload's url is the caller's spelling rather than a
+	// re-rendering through url.String(). Today a non-ASCII path reaches
+	// the payload percent-encoded (/Café-Menu becomes /Caf%C3%A9-Menu).
+	page := readPage(t, readBodyPage) + "/Café-Menu"
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	if arr[0]["url"] != page {
+		t.Fatalf("url %v, want the named URL verbatim %q", arr[0]["url"], page)
+	}
+}
+
+func TestReadStripsUserinfoFromPayload(t *testing.T) {
+	// A successful single-URL read of a credentialed loopback URL: the
+	// payload's url and final_url are both stripped, and no credential
+	// reaches stdout or stderr. Today the payload's url echoes it.
+	page := readPage(t, readBodyPage)
+
+	t.Run("single-success", func(t *testing.T) {
+		raw := strings.Replace(page, "http://", "http://user:sekret@", 1)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "read", "--allow-private", raw)
+		if code != 0 {
+			t.Fatalf("read: exit code %d, want 0", code)
+		}
+		if strings.Contains(out.String(), "sekret") {
+			t.Fatalf("stdout must not carry the named URL's credentials: %q", out.String())
+		}
+		if strings.Contains(errb.String(), "sekret") {
+			t.Fatalf("stderr must not carry the named URL's credentials: %q", errb.String())
+		}
+		arr := decodeReadArray(t, out.String())
+		if len(arr) != 1 {
+			t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+		}
+		if arr[0]["url"] != page {
+			t.Fatalf("url %v, want the userinfo-stripped %q", arr[0]["url"], page)
+		}
+		if arr[0]["final_url"] != page {
+			t.Fatalf("final_url %v, want the userinfo-stripped %q", arr[0]["final_url"], page)
+		}
+	})
+
+	t.Run("multi-failure-entry", func(t *testing.T) {
+		// A failing credentialed URL beside a live one: the failure
+		// entry's url is stripped too.
+		dead := deadURL(t)
+		deadRaw := strings.Replace(dead, "http://", "http://user:sekret@", 1)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "read", "--allow-private", page, deadRaw)
+		if code != 0 {
+			t.Fatalf("read with one live URL: exit code %d, want 0", code)
+		}
+		if strings.Contains(out.String(), "sekret") {
+			t.Fatalf("stdout must not carry the failing URL's credentials: %q", out.String())
+		}
+		if strings.Contains(errb.String(), "sekret") {
+			t.Fatalf("stderr must not carry the failing URL's credentials: %q", errb.String())
+		}
+		multi := decodeReadArray(t, out.String())
+		if len(multi) != 2 {
+			t.Fatalf("every URL is an entry, got %d", len(multi))
+		}
+		if multi[1]["url"] != dead {
+			t.Fatalf("failure entry url %v, want the userinfo-stripped %q", multi[1]["url"], dead)
+		}
+		e, ok := multi[1]["error"].(map[string]any)
+		if !ok || e["code"] != "unreachable" {
+			t.Fatalf("the failed entry must carry an unreachable error, got %v", multi[1])
+		}
+	})
+}
+
+func TestReadStripsUserinfoKeepsPathVerbatim(t *testing.T) {
+	// A credentialed named URL whose path is non-ASCII: the payload's url
+	// is the named URL with exactly "user:pw@" removed and everything else
+	// verbatim, so the path stays /Café-Menu rather than the re-escaped
+	// /Caf%C3%A9-Menu, and no credential reaches stdout or stderr. Today
+	// stripping re-renders the URL through url.String() and the path is
+	// percent-encoded.
+	page := readPage(t, readBodyPage) + "/Café-Menu"
+	raw := strings.Replace(page, "http://", "http://user:pw@", 1)
+	want := strings.Replace(raw, "user:pw@", "", 1)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", raw)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0", code)
+	}
+	if strings.Contains(out.String(), "user:pw@") {
+		t.Fatalf("stdout must not carry the named URL's credentials: %q", out.String())
+	}
+	if strings.Contains(errb.String(), "user:pw@") {
+		t.Fatalf("stderr must not carry the named URL's credentials: %q", errb.String())
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	if arr[0]["url"] != want {
+		t.Fatalf("url %v, want the named URL with exactly \"user:pw@\" removed %q", arr[0]["url"], want)
+	}
+}
+
+// Cases frozen by job 0266 (round 4): the textual userinfo cut's own
+// boundary rules.
+
+func TestReadStripsUserinfoKeepsAtOutsideAuthority(t *testing.T) {
+	// The cut removes the authority's userinfo only: an '@' after the first
+	// '/', '?' or '#' belongs to the path, query or fragment and survives,
+	// alongside the verbatim non-ASCII path.
+	page := readPage(t, readBodyPage) + "/Café-Menu"
+	raw := strings.Replace(page, "http://", "http://user:pw@", 1) + "?to=a@b#f@g"
+	want := strings.Replace(raw, "user:pw@", "", 1)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", raw)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0", code)
+	}
+	if strings.Contains(out.String(), "user:pw@") {
+		t.Fatalf("stdout must not carry the named URL's credentials: %q", out.String())
+	}
+	if strings.Contains(errb.String(), "user:pw@") {
+		t.Fatalf("stderr must not carry the named URL's credentials: %q", errb.String())
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	if arr[0]["url"] != want {
+		t.Fatalf("url %v, want the named URL with exactly \"user:pw@\" removed and the query and fragment intact %q", arr[0]["url"], want)
+	}
+}
+
+func TestReadStripsUserinfoCutsAtLastAt(t *testing.T) {
+	// A second '@' inside the userinfo: net/url treats the last '@' of the
+	// authority as the delimiter, so the cut removes everything before it
+	// and neither the password nor the host-like userinfo tail survives.
+	page := readPage(t, readBodyPage)
+	host := strings.TrimPrefix(page, "http://")
+	raw := "http://user:pw@evil@" + host + "/x"
+	want := "http://" + host + "/x"
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", raw)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0", code)
+	}
+	for _, credential := range []string{"pw", "evil"} {
+		if strings.Contains(out.String(), credential) {
+			t.Fatalf("stdout must not carry %q from the userinfo: %q", credential, out.String())
+		}
+		if strings.Contains(errb.String(), credential) {
+			t.Fatalf("stderr must not carry %q from the userinfo: %q", credential, errb.String())
+		}
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	if arr[0]["url"] != want {
+		t.Fatalf("url %v, want the cut at the last '@' %q", arr[0]["url"], want)
+	}
+}
+
+// Cases pinned by job 0270 for the M9 task 6 diff (DESIGN §6–§7,
+// 2026-11-28): read's stdin cap and the bounded `--for` no_match echo.
+
+func TestReadStdinOverCap(t *testing.T) {
+	page := readPage(t, readBodyPage)
+
+	// One byte over the 1 MiB URL-list stdin cap. The blank padding is what
+	// makes the list a usable batch today: the URL itself resolves, so the
+	// only reason to refuse the call is the size of stdin.
+	content := strings.Repeat("\n", (1<<20)+1) + page
+	t.Logf("fixture: %d-byte stdin URL list, %d bytes over the 1 MiB cap", len(content), len(content)-(1<<20))
+	stdinOf(t, content)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "-")
+	if code != 2 {
+		t.Fatalf("stdin URL list over 1 MiB: exit code %d, want 2", code)
+	}
+	errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("stdin URL list over 1 MiB: error code %q, want invalid_flag", errCode)
+	}
+	if !strings.Contains(message, "1048576") &&
+		!strings.Contains(message, "1 MiB") && !strings.Contains(message, "1 MB") &&
+		!strings.Contains(message, "1MiB") && !strings.Contains(message, "1MB") {
+		t.Fatalf("stdin URL list over 1 MiB: message %q does not name the 1 MiB stdin cap", message)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("refused stdin URL list wrote %d bytes to stdout, want none", out.Len())
+	}
+}
+
+func TestReadForNoMatchEchoBounded(t *testing.T) {
+	// A 1000-term query that matches nothing: every failed entry echoes it,
+	// so an unbounded echo multiplies the query by the batch size.
+	terms := make([]string, 1000)
+	for i := range terms {
+		terms[i] = "zterm"
+	}
+	terms[300] = "MARKERNEEDLE" // rune 1800 of the query: past the 200-rune echo
+	query := strings.Join(terms, " ")
+	t.Logf("fixture: %d-term query, %d runes", len(terms), len([]rune(query)))
+
+	urls := make([]string, 5)
+	for i := range urls {
+		urls[i] = readPage(t, readBodyPage)
+	}
+	args := append([]string{"read", "--allow-private", "--for", query}, urls...)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, args...)
+	if code != 7 {
+		t.Fatalf("read --for over %d URLs with no match: exit code %d, want 7", len(urls), code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != len(urls) {
+		t.Fatalf("%d payload entries, want %d", len(arr), len(urls))
+	}
+
+	// The echo is truncated at 200 runes; the fixed wording around it adds a
+	// handful, so every message stays far under the query's own length.
+	const messageBound = 500
+	const echoRunes = 200
+	echo := string([]rune(query)[:echoRunes])
+	for i, entry := range arr {
+		body, _ := entry["error"].(map[string]any)
+		msg, _ := body["message"].(string)
+		if msg == "" {
+			t.Fatalf("entry %d carries no error.message: %v", i, entry)
+		}
+		if n := len([]rune(msg)); n > messageBound {
+			t.Fatalf("entry %d error.message is %d runes, want %d at most (the 200-rune echo plus its wording)", i, n, messageBound)
+		}
+		if !strings.Contains(msg, echo) {
+			t.Fatalf("entry %d error.message does not carry the query echo truncated at %d runes", i, echoRunes)
+		}
+		if strings.Contains(msg, "MARKERNEEDLE") {
+			t.Fatalf("entry %d error.message carries the query past the %d-rune echo: %q", i, echoRunes, msg)
+		}
+	}
+	if n := len(out.String()); n > 20000 {
+		t.Fatalf("stdout is %d bytes for %d no_match entries, want bounded by the truncated echo", n, len(urls))
+	}
+}
+
+// Cases pinned by job 0274 (DESIGN §6's 200-rune echo rule, reviewer 0273):
+// the `--section` no_section message's echo of the unmatched value.
+
+func TestReadSectionNoSectionEchoBounded(t *testing.T) {
+	// A 300-rune --section value that matches nothing: the no_section
+	// message must carry the value's first 200 runes and nothing past them.
+	// The MARKER starts at rune 201, so any echo longer than the 200-rune
+	// bound carries it. Today the whole value is echoed: 319 runes
+	// (measured, probe 0274, against the readBodyPage fixture).
+	const echoRunes = 200
+	value := strings.Repeat("q", echoRunes) + "MARKER" + strings.Repeat("q", 94)
+	t.Logf("fixture: %d-rune --section value, MARKER at runes 201-206", len([]rune(value)))
+
+	// `no section named "` (18) + the 200-rune echo + the closing quote is
+	// 219 runes; the bound leaves room for a truncation note. Today's whole
+	// value echo is 319 runes, 39 over this bound.
+	const messageBound = 280
+
+	page := readPage(t, readBodyPage)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--section", value, page)
+	if code != 3 {
+		t.Fatalf("read --section with an unmatched long value: exit code %d, want 3", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a single-URL failure writes nothing to stdout, got %q", out.String())
+	}
+	errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "no_section" {
+		t.Fatalf("error code %q, want no_section", errCode)
+	}
+	if !strings.Contains(message, strings.Repeat("q", echoRunes)) {
+		t.Fatalf("error.message does not carry the value's first %d runes", echoRunes)
+	}
+	if strings.Contains(message, "MARKER") {
+		t.Fatalf("error.message carries the value past the %d-rune echo: %d runes", echoRunes, len([]rune(message)))
+	}
+	if n := len([]rune(message)); n > messageBound {
+		t.Fatalf("error.message is %d runes, want %d at most (the 200-rune echo plus its wording)", n, messageBound)
+	}
+}
+
+func TestReadSectionNoSectionEchoBoundedMultiURL(t *testing.T) {
+	// The same 300-rune value over a batch: every failed entry echoes it, so
+	// an unbounded echo multiplies the value by the batch size. All five
+	// URLs are the same fixture, so the call is all-failed (exit 7) and each
+	// entry's error.message carries the truncated echo alone.
+	const echoRunes = 200
+	value := strings.Repeat("q", echoRunes) + "MARKER" + strings.Repeat("q", 94)
+	t.Logf("fixture: %d-rune --section value, MARKER at runes 201-206, 5-URL batch", len([]rune(value)))
+
+	const messageBound = 280
+
+	urls := make([]string, 5)
+	for i := range urls {
+		urls[i] = readPage(t, readBodyPage)
+	}
+	args := append([]string{"read", "--allow-private", "--section", value}, urls...)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, args...)
+	if code != 7 {
+		t.Fatalf("read --section over %d URLs with no match: exit code %d, want 7", len(urls), code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != len(urls) {
+		t.Fatalf("%d payload entries, want %d", len(arr), len(urls))
+	}
+	for i, entry := range arr {
+		body, _ := entry["error"].(map[string]any)
+		msg, _ := body["message"].(string)
+		if msg == "" {
+			t.Fatalf("entry %d carries no error.message: %v", i, entry)
+		}
+		if !strings.Contains(msg, strings.Repeat("q", echoRunes)) {
+			t.Fatalf("entry %d error.message does not carry the value's first %d runes", i, echoRunes)
+		}
+		if strings.Contains(msg, "MARKER") {
+			t.Fatalf("entry %d error.message carries the value past the %d-rune echo: %d runes", i, echoRunes, len([]rune(msg)))
+		}
+		if n := len([]rune(msg)); n > messageBound {
+			t.Fatalf("entry %d error.message is %d runes, want %d at most (the 200-rune echo plus its wording)", i, n, messageBound)
+		}
 	}
 }

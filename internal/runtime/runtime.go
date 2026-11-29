@@ -1,24 +1,19 @@
 // Package runtime is blip's container layer (DESIGN §2, §9): the Backend
-// interface `instance up|down` drives, the Docker Engine API client docker
-// and podman share (docker.go), §9's detection order, and an in-memory Fake
-// for the instance tests (fake.go).
+// interface `instance up|down` drives, the one managed backend nerdctl
+// (nerdctl.go), PATH detection, and an in-memory Fake for the instance tests
+// (fake.go). M7 (2026-11-27) reduced blip to nerdctl alone: there is no
+// Engine API client, and detection is exec.LookPath finding the binary.
 package runtime
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
-	"net"
-	"os"
 	"os/exec"
-	"path/filepath"
-	"strings"
-	"time"
 )
 
-// Backend is one container runtime. docker and podman are the same Engine
-// API client differing only in Name; nerdctl is the CLI backend.
+// Backend is one container runtime. nerdctl is the only managed one (DESIGN
+// §9); the Fake implements the same interface for the instance tests.
 type Backend interface {
 	Name() string
 	ListByLabel(ctx context.Context, key, value string) ([]string, error)
@@ -28,6 +23,21 @@ type Backend interface {
 	Start(ctx context.Context, id string) error
 	Stop(ctx context.Context, id string, seconds int) error
 	Remove(ctx context.Context, id string) error
+}
+
+// The container-side wire names nerdctl's own CLI and inspect JSON use: the
+// port SearXNG listens on in `port/proto` form, and the label carrying the
+// image ref (nerdctl's `.Image` is a sha).
+const (
+	searxngPort = "8080/tcp"
+	labelImage  = "com.blip.image"
+)
+
+// enginePort is one published-port binding as nerdctl's docker-shape inspect
+// JSON renders it: the host address and the host port as strings.
+type enginePort struct {
+	HostIP   string `json:"HostIp"`
+	HostPort string `json:"HostPort"`
 }
 
 // Container is the container shape the instance flow reads back from a
@@ -43,10 +53,10 @@ type Container struct {
 	HostPort int
 }
 
-// Spec is one container to create. HostPort 0 means the daemon picks the
-// port (read back via Inspect after Start); a nonzero HostPort is the
-// nerdctl mode, where blip allocates the loopback port in Go and passes it
-// in. BindSource is mounted read-only at BindTarget.
+// Spec is one container to create. HostPort 0 means the runtime picks the
+// port (read back via Inspect after Start) — the Fake's test seam; a nonzero
+// HostPort is how blip drives nerdctl, allocating the loopback port in Go and
+// passing it in. BindSource is mounted read-only at BindTarget.
 type Spec struct {
 	Name       string
 	Image      string
@@ -57,172 +67,22 @@ type Spec struct {
 	BindTarget string
 }
 
-// NotFound is the sentinel for a container or image a runtime does not
-// have: Engine API 404s and nerdctl's no-such-object stderr wrap it, so
-// callers treat "already gone" as a case, not a failure.
+// NotFound is the sentinel for a container or image a runtime does not have:
+// nerdctl's no-such-object stderr wraps it, so callers treat "already gone" as
+// a case, not a failure.
 var NotFound = errors.New("runtime: not found")
 
-// ErrNoRuntime is the sentinel for detection finding no backend. Its
+// ErrNoRuntime is the sentinel for detection finding no nerdctl in PATH. Its
 // message suggests --url, the escape hatch to a user-run instance.
-var ErrNoRuntime = errors.New("runtime: no container runtime detected (start docker, podman or nerdctl, or pass --url to use an existing instance)")
+var ErrNoRuntime = errors.New("runtime: no nerdctl in PATH (install nerdctl, or pass --url to use an existing instance)")
 
-// candidate is one entry in §9's detection order. An empty socket is the
-// nerdctl candidate, which counts when exec.LookPath finds the binary.
-type candidate struct {
-	name   string
-	socket string
-}
-
-// Detect finds a runtime in §9's order: DOCKER_HOST, /var/run/docker.sock
-// and ~/.docker/run/docker.sock (all docker), then
-// $XDG_RUNTIME_DIR/podman/podman.sock (podman), then nerdctl in PATH. A
-// candidate counts when its socket dials; an undialable one falls through.
-// name empty or "auto" runs the whole chain; "docker", "podman" and
-// "nerdctl" filter to that candidate, and a named-but-missing one is
-// ErrNoRuntime naming it. Any other name is an error naming it.
-func Detect(ctx context.Context, name string) (Backend, error) {
-	switch name {
-	case "", "auto":
-		backend, err := scan(ctx, allCandidates())
-		if err != nil {
-			return nil, err
-		}
-		if backend != nil {
-			return backend, nil
-		}
+// Detect returns the managed backend: nerdctl when exec.LookPath finds it in
+// PATH, ErrNoRuntime when it does not. Detection is that lookup and nothing
+// else — no context, no name, no dial — so a docker or podman socket on the
+// machine is invisible to blip (DESIGN §9, 2026-11-27).
+func Detect() (Backend, error) {
+	if _, err := exec.LookPath("nerdctl"); err != nil {
 		return nil, ErrNoRuntime
-	case "docker", "podman", "nerdctl":
-		backend, err := scan(ctx, namedCandidates(name))
-		if err != nil {
-			return nil, err
-		}
-		if backend != nil {
-			return backend, nil
-		}
-		return nil, fmt.Errorf("%w: %s not detected", ErrNoRuntime, name)
-	default:
-		return nil, fmt.Errorf("runtime: unknown runtime %q (want auto, docker, podman or nerdctl)", name)
 	}
-}
-
-// scan returns the first candidate that answers, or nil when none does. The
-// caller passes the candidates already filtered to the requested backend.
-// A cancelled or expired caller context is an error, never "no candidate
-// answered": otherwise every dial fails and Detect reports ErrNoRuntime for
-// a runtime that is there.
-func scan(ctx context.Context, candidates []candidate) (Backend, error) {
-	for _, c := range candidates {
-		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("runtime: detect: %w", err)
-		}
-		if c.socket == "" {
-			if _, err := exec.LookPath("nerdctl"); err == nil {
-				return &nerdctlBackend{}, nil
-			}
-			continue
-		}
-		found, err := dialable(ctx, c.socket)
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			return newEngineClient(c.name, c.socket), nil
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("runtime: detect: %w", err)
-	}
-	return nil, nil
-}
-
-// allCandidates is §9's whole order, docker first, podman, then nerdctl.
-func allCandidates() []candidate {
-	candidates := dockerCandidates()
-	candidates = append(candidates, podmanCandidates()...)
-	return append(candidates, candidate{name: "nerdctl"})
-}
-
-// namedCandidates filters the order to one named backend.
-func namedCandidates(name string) []candidate {
-	switch name {
-	case "docker":
-		return dockerCandidates()
-	case "podman":
-		return podmanCandidates()
-	default:
-		return []candidate{{name: "nerdctl"}}
-	}
-}
-
-// dockerCandidates is the docker half of the order: DOCKER_HOST when it
-// names a unix socket, then the two well-known socket paths.
-func dockerCandidates() []candidate {
-	var candidates []candidate
-	if socket := dockerHostSocket(os.Getenv("DOCKER_HOST")); socket != "" {
-		candidates = append(candidates, candidate{name: "docker", socket: socket})
-	}
-	candidates = append(candidates, candidate{name: "docker", socket: "/var/run/docker.sock"})
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		candidates = append(candidates, candidate{name: "docker", socket: filepath.Join(home, ".docker", "run", "docker.sock")})
-	}
-	return candidates
-}
-
-// podmanCandidates is the podman half: the rootless service socket under
-// XDG_RUNTIME_DIR. Without XDG_RUNTIME_DIR there is no candidate.
-func podmanCandidates() []candidate {
-	dir := os.Getenv("XDG_RUNTIME_DIR")
-	if dir == "" {
-		return nil
-	}
-	return []candidate{{name: "podman", socket: filepath.Join(dir, "podman", "podman.sock")}}
-}
-
-// dockerHostSocket returns the unix socket DOCKER_HOST names. A bare
-// absolute path and unix://<path> are candidates; an empty value or any
-// other scheme (tcp://, npipe://, ssh://) is not.
-func dockerHostSocket(value string) string {
-	if value == "" {
-		return ""
-	}
-	if path, ok := strings.CutPrefix(value, "unix://"); ok {
-		if filepath.IsAbs(path) {
-			return path
-		}
-		return ""
-	}
-	if strings.Contains(value, "://") {
-		return ""
-	}
-	if filepath.IsAbs(value) {
-		return value
-	}
-	return ""
-}
-
-// detectDialTimeout bounds one candidate's liveness dial. A dead socket
-// refuses in ~35 µs and an absent one fails in ~8 µs (measured); the
-// timeout is only a ceiling for a socket that holds the connection open.
-const detectDialTimeout = 250 * time.Millisecond
-
-// dialable reports whether a connection to the unix socket at path is
-// accepted. §9's pin: a candidate counts when its socket dials, so a stale,
-// absent or non-socket path simply falls through to the next one. A failure
-// caused by the caller's context being cancelled or expired is an error, not
-// an absent candidate; the dial timeout's own expiry is still just absent.
-func dialable(ctx context.Context, path string) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, fmt.Errorf("runtime: detect: %w", err)
-	}
-	dialCtx, cancel := context.WithTimeout(ctx, detectDialTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "unix", path)
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return false, fmt.Errorf("runtime: detect: %w", ctxErr)
-		}
-		return false, nil
-	}
-	conn.Close()
-	return true, nil
+	return &nerdctlBackend{}, nil
 }

@@ -136,7 +136,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runRead(ctx, positional[1:], *url, fs.Changed("url"), stdout, stderr)
 	case "instance":
 		// A direct subcommand word owns the arguments after it: up and down
-		// parse their own flagsets, so their own flags (--runtime, --image)
+		// parse their own flagsets, so their own flags (--image, --url)
 		// are not mistaken for globals here.
 		rest := positional[1:]
 		if len(rest) > 0 && (rest[0] == "up" || rest[0] == "down") {

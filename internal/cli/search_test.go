@@ -3,6 +3,7 @@ package cli_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -458,6 +459,24 @@ func TestSearchFailureTaxonomy(t *testing.T) {
 		if !strings.Contains(message, "search.formats") {
 			t.Fatalf("403: message %q does not hint search.formats", message)
 		}
+		// The 403 states the fact and its advice is conditional: the cause
+		// is not knowable from the status itself (DESIGN §6, 2026-11-28),
+		// so an unconditional settings.yml instruction is the guess this
+		// case forbids.
+		if !strings.Contains(message, "403") {
+			t.Fatalf("403: message %q does not state the 403", message)
+		}
+		low := strings.ToLower(message)
+		conditional := func(s string) bool {
+			return strings.Contains(s, "if ") || strings.Contains(s, "when ") || strings.Contains(s, "unless ")
+		}
+		if at := strings.Index(low, "settings.yml"); at >= 0 {
+			if !conditional(low[:at]) {
+				t.Fatalf("403: message %q gives the settings.yml advice unconditionally", message)
+			}
+		} else if !conditional(low) {
+			t.Fatalf("403: message %q carries no conditional advice", message)
+		}
 	})
 
 	t.Run("http_error", func(t *testing.T) {
@@ -476,6 +495,58 @@ func TestSearchFailureTaxonomy(t *testing.T) {
 		}
 		if !strings.Contains(message, "500") {
 			t.Fatalf("500: message %q does not name the status", message)
+		}
+	})
+
+	t.Run("unexpected_redirect", func(t *testing.T) {
+		s := testutil.Start(t)
+		const target = "/search2?q=x"
+		s.Respond(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", target)
+			w.WriteHeader(http.StatusFound)
+		})
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "search", "x", "--url", s.URL)
+		if code != 4 {
+			t.Fatalf("same-origin 302: exit code %d, want 4", code)
+		}
+		errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "unexpected_redirect" {
+			t.Fatalf("same-origin 302: error code %q, want unexpected_redirect", errCode)
+		}
+		if !strings.Contains(message, target) {
+			t.Fatalf("same-origin 302: message %q does not name the target %q", message, target)
+		}
+		if !strings.Contains(message, "not followed") {
+			t.Fatalf("same-origin 302: message %q does not state that the redirect was not followed", message)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("same-origin 302 wrote to stdout: %q", out.String())
+		}
+	})
+
+	t.Run("invalid_response", func(t *testing.T) {
+		s := testutil.Start(t)
+		s.Respond(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte("{}"))
+		})
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "search", "x", "--url", s.URL)
+		if code != 5 {
+			t.Fatalf("200 {}: exit code %d, want 5", code)
+		}
+		errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "invalid_response" {
+			t.Fatalf("200 {}: error code %q, want invalid_response", errCode)
+		}
+		// The body failure for `{}` is the missing upstream results key: the
+		// message names what failed rather than claiming the instance is down.
+		if !strings.Contains(strings.ToLower(message), "results") {
+			t.Fatalf("200 {}: message %q does not name the body failure (no results key)", message)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("200 {} wrote to stdout: %q", out.String())
 		}
 	})
 }
@@ -605,7 +676,11 @@ func TestHelpWinsOverURLValidation(t *testing.T) {
 	}
 }
 
-func TestExternalBangNoLocation(t *testing.T) {
+func TestRedirectNoLocationIsUnexpectedRedirect(t *testing.T) {
+	// A 3xx with no Location is the instance redirecting without naming a
+	// target — external_bang only ever answers an absolute foreign
+	// Location (DESIGN §6, 2026-11-28), so this is unexpected_redirect (4)
+	// with the status named and the redirect not followed.
 	isolate(t)
 	s := testutil.Start(t)
 	s.Respond(func(w http.ResponseWriter, r *http.Request) {
@@ -614,15 +689,18 @@ func TestExternalBangNoLocation(t *testing.T) {
 
 	var out, errb bytes.Buffer
 	code := runCLI(t, &out, &errb, "search", "!!g", "x", "--url", s.URL)
-	if code != 2 {
-		t.Fatalf("302 without Location: exit code %d, want 2", code)
+	if code != 4 {
+		t.Fatalf("302 without Location: exit code %d, want 4", code)
 	}
 	errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
-	if errCode != "external_bang" {
-		t.Fatalf("302 without Location: error code %q, want external_bang", errCode)
+	if errCode != "unexpected_redirect" {
+		t.Fatalf("302 without Location: error code %q, want unexpected_redirect", errCode)
 	}
 	if !strings.Contains(message, "302") {
 		t.Fatalf("302 without Location: message %q does not name the status", message)
+	}
+	if !strings.Contains(message, "not followed") {
+		t.Fatalf("302 without Location: message %q does not state that the redirect was not followed", message)
 	}
 }
 
@@ -1041,5 +1119,162 @@ func TestUnresponsiveEmptyEntrySkips(t *testing.T) {
 	}
 	if want := "blip: unresponsive engine brave: Suspended: too many requests\n"; errb.String() != want {
 		t.Fatalf("stderr:\n got: %q\nwant: %q (the empty entry is skipped)", errb.String(), want)
+	}
+}
+
+// Cases pinned by job 0270 for the M9 task 6 diff (DESIGN §6, 2026-11-28):
+// search's own bounds — the 8 MiB instance-facing body cap, the 64 KiB
+// stdin query cap, and the capped stderr warnings.
+
+func TestSearchBodyOverCapIsTooLarge(t *testing.T) {
+	isolate(t)
+	s := testutil.Start(t)
+	body := `{"query":"x","results":[{"title":"t","url":"https://example.com/x","content":"` +
+		strings.Repeat("a", (8<<20)+1024) + `"}]}`
+	t.Logf("fixture: %d-byte valid /search body, %d bytes over the 8 MiB cap", len(body), len(body)-(8<<20))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(body))
+	})
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "search", "x", "--url", s.URL)
+	if code != 5 {
+		t.Fatalf("body over the 8 MiB cap: exit code %d, want 5", code)
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "too_large" {
+		t.Fatalf("body over the 8 MiB cap: error code %q, want too_large", errCode)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("body over the 8 MiB cap wrote %d bytes to stdout, want none", out.Len())
+	}
+}
+
+func TestSearchQueryStdinOverCap(t *testing.T) {
+	isolate(t)
+	s := testutil.Start(t)
+	canned(s)
+
+	// A marker plus filler: 70 000 bytes is over the 64 KiB stdin cap, and
+	// the marker makes an echo of the query detectable.
+	const stdinBytes = 70000
+	content := "NEEDLEQUERY" + strings.Repeat("q", stdinBytes-len("NEEDLEQUERY"))
+	t.Logf("fixture: %d-byte stdin query, %d bytes over the 64 KiB cap", len(content), len(content)-65536)
+	stdinOf(t, content)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "search", "--query", "-", "--url", s.URL)
+	if code != 2 {
+		t.Fatalf("stdin query over 64 KiB: exit code %d, want 2", code)
+	}
+	errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("stdin query over 64 KiB: error code %q, want invalid_flag", errCode)
+	}
+	if strings.Contains(message, "NEEDLEQUERY") {
+		t.Fatalf("stdin query over 64 KiB: message %q echoes the query", message)
+	}
+	if !strings.Contains(message, "65536") &&
+		!strings.Contains(message, "64 KiB") && !strings.Contains(message, "64 KB") &&
+		!strings.Contains(message, "64KiB") && !strings.Contains(message, "64KB") {
+		t.Fatalf("stdin query over 64 KiB: message %q does not name the 64 KiB stdin cap", message)
+	}
+	if n := len(s.Requests()); n != 0 {
+		t.Fatalf("%d search requests sent for a refused stdin query, want none", n)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("refused stdin query wrote %d bytes to stdout, want none", out.Len())
+	}
+}
+
+func TestUnresponsiveWarningsCapped(t *testing.T) {
+	isolate(t)
+	s := testutil.Start(t)
+	entries := make([][]string, 20000)
+	for i := range entries {
+		entries[i] = []string{fmt.Sprintf("engine%d", i), "Suspended"}
+	}
+	fixture := testutil.SearchBody("x", []testutil.Result{{Title: "t", URL: "https://example.com/x", Content: "c", Engines: []string{"google"}}}, entries)
+	t.Logf("fixture: %d unresponsive_engines entries, %d-byte /search body", len(entries), len(fixture))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(fixture))
+	})
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "search", "x", "--url", s.URL)
+	if code != 0 {
+		t.Fatalf("exit code %d, want 0", code)
+	}
+
+	// The envelope still carries the whole array: the body cap is its bound,
+	// not the warning cap.
+	var env map[string]any
+	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+		t.Fatalf("stdout is not the envelope: %v", err)
+	}
+	if got, _ := env["unresponsive_engines"].([]any); len(got) != len(entries) {
+		t.Fatalf("envelope unresponsive_engines = %d entries, want all %d", len(got), len(entries))
+	}
+
+	// stderr: exactly ten warnings plus one summary line naming the count.
+	lines := strings.Split(strings.TrimSuffix(errb.String(), "\n"), "\n")
+	if len(lines) != 11 {
+		t.Fatalf("stderr carries %d lines, want 10 warnings plus one summary line (11)", len(lines))
+	}
+	for i := 0; i < 10; i++ {
+		if !strings.Contains(lines[i], "unresponsive engine") {
+			t.Fatalf("stderr line %d = %q, want an unresponsive-engine warning", i, lines[i])
+		}
+	}
+	if !strings.Contains(lines[10], "20000") && !strings.Contains(lines[10], "20 000") {
+		t.Fatalf("summary line %q does not name the count 20000", lines[10])
+	}
+}
+
+// Cases pinned by job 0274 (DESIGN §6's 200-rune echo rule, reviewer 0273):
+// the flag-value echo in an invalid_flag message. The invalid `--query %q`
+// message at internal/cli/search.go is the same rule at another call site;
+// this pin represents it and does not pin that one separately.
+
+func TestSearchTimeRangeEchoBounded(t *testing.T) {
+	isolate(t)
+
+	// A 300-rune --time-range value is refused before any request: no
+	// instance is needed and the fake URL below is never contacted. The
+	// message must carry the value's first 200 runes and nothing past them;
+	// the MARKER starts at rune 201. Today the whole value is echoed: 354
+	// runes (measured, probe 0274).
+	const echoRunes = 200
+	value := strings.Repeat("z", echoRunes) + "MARKER" + strings.Repeat("z", 94)
+	t.Logf("fixture: %d-rune --time-range value, MARKER at runes 201-206", len([]rune(value)))
+
+	// `invalid --time-range "` (22) + the 200-rune echo + the closing quote
+	// and the `: want day, week, month or year` wording (32) is 254 runes;
+	// the bound leaves room for a truncation note. Today's whole value echo
+	// is 354 runes, 54 over this bound.
+	const messageBound = 300
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "search", "x", "--time-range", value, "--url", "http://127.0.0.1:1/")
+	if code != 2 {
+		t.Fatalf("search --time-range with an invalid long value: exit code %d, want 2", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a refused flag value writes nothing to stdout, got %q", out.String())
+	}
+	errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "invalid_flag" {
+		t.Fatalf("error code %q, want invalid_flag", errCode)
+	}
+	if !strings.Contains(message, strings.Repeat("z", echoRunes)) {
+		t.Fatalf("error.message does not carry the value's first %d runes", echoRunes)
+	}
+	if strings.Contains(message, "MARKER") {
+		t.Fatalf("error.message carries the value past the %d-rune echo: %d runes", echoRunes, len([]rune(message)))
+	}
+	if n := len([]rune(message)); n > messageBound {
+		t.Fatalf("error.message is %d runes, want %d at most (the 200-rune echo plus its wording)", n, messageBound)
 	}
 }

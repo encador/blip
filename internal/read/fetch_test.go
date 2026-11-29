@@ -10,18 +10,20 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
-	"github.com/encador/blip/internal/build"
 	"github.com/encador/blip/internal/read"
 )
 
-// probe records hits, the last User-Agent and the last Referer. When next
-// is non-empty it serves a 302 there instead of a body.
+// probe records hits, the request header set of every hit and the last
+// Referer. When next is non-empty it serves a 302 there instead of a body.
 type probe struct {
 	hits    int64
-	ua      atomic.Value
+	mu      sync.Mutex
+	headers []http.Header
 	referer atomic.Value
 	next    string
 	status  int
@@ -30,7 +32,9 @@ type probe struct {
 
 func (p *probe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	atomic.AddInt64(&p.hits, 1)
-	p.ua.Store(r.UserAgent())
+	p.mu.Lock()
+	p.headers = append(p.headers, r.Header.Clone())
+	p.mu.Unlock()
 	p.referer.Store(r.Referer())
 	if p.next != "" {
 		// Single-use: the hop target serves a body instead of
@@ -48,7 +52,61 @@ func (p *probe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Write(p.body)
 }
 
-func uaOf(p *probe) string { got, _ := p.ua.Load().(string); return got }
+// headersOf returns the header set the probe saw on hit i (0-based); a
+// hit it never recorded fails the test rather than reading a stale one.
+func headersOf(t *testing.T, p *probe, i int) http.Header {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if i >= len(p.headers) {
+		t.Fatalf("probe hit %d was not observed (%d hits)", i+1, len(p.headers))
+	}
+	return p.headers[i]
+}
+
+// pinnedReadHeaders is the browser header set every read request carries,
+// first hop and redirect hop alike (DESIGN §7, DECISIONS 2026-11-27): the
+// pinned Chrome UA and the accept/sec-fetch set. Measured through Fetch:
+// on the wire Go adds its own Accept-Encoding (gzip) and puts Host in
+// r.Host; nothing else appears.
+var pinnedReadHeaders = [][2]string{
+	{"User-Agent", "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"},
+	{"Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+	{"Accept-Language", "en-US,en;q=0.9"},
+	{"Sec-Fetch-Dest", "document"},
+	{"Sec-Fetch-Mode", "navigate"},
+	{"Sec-Fetch-Site", "none"},
+	{"Sec-Fetch-User", "?1"},
+	{"Upgrade-Insecure-Requests", "1"},
+}
+
+// assertReadHeaders pins the browser header set on one observed read
+// request: every pinned header at its exact value, the Referer the hop
+// rule calls for ("" when the hop must carry none), and no header beyond
+// the set but Go's own Accept-Encoding and Host.
+func assertReadHeaders(t *testing.T, where string, h http.Header, wantReferer string) {
+	t.Helper()
+	for _, kv := range pinnedReadHeaders {
+		if got := h.Get(kv[0]); got != kv[1] {
+			t.Fatalf("%s: %s = %q, want %q: a read request carries the pinned browser header set, not blip's UA", where, kv[0], got, kv[1])
+		}
+	}
+	if got := h.Get("Referer"); got != wantReferer {
+		t.Fatalf("%s: Referer = %q, want %q", where, got, wantReferer)
+	}
+	pinned := make(map[string]bool, len(pinnedReadHeaders))
+	for _, kv := range pinnedReadHeaders {
+		pinned[kv[0]] = true
+	}
+	for name := range h {
+		// Accept-Encoding is Go's own gzip, never set by hand; Host is
+		// r.Host, not a header; Referer is the hop rule's, checked above.
+		if name == "Accept-Encoding" || name == "Referer" || pinned[name] {
+			continue
+		}
+		t.Fatalf("%s: unexpected header %s = %q beyond the pinned browser set", where, name, h.Get(name))
+	}
+}
 
 // fetchErr asserts err is a *read.Error and returns it.
 func fetchErr(t *testing.T, err error) *read.Error {
@@ -92,10 +150,9 @@ func TestFetchFollowsSameHostRedirect(t *testing.T) {
 	if string(res.Body) != "ok" {
 		t.Fatalf("body %q, want %q", res.Body, "ok")
 	}
-	wantUA := "blip/" + build.Version
-	if uaOf(first) != wantUA || uaOf(second) != wantUA {
-		t.Fatalf("User-Agent must be %q on every request, got %q / %q", wantUA, uaOf(first), uaOf(second))
-	}
+	// The full browser set on the first hop and on the redirect hop.
+	assertReadHeaders(t, "first hop", headersOf(t, first, 0), "")
+	assertReadHeaders(t, "redirect hop", headersOf(t, second, 0), "")
 	// Different port: a different origin, so no Referer on the hop.
 	if ref, _ := second.referer.Load().(string); ref != "" {
 		t.Fatalf("a cross-origin hop must carry no Referer, got %q", ref)
@@ -122,6 +179,10 @@ func TestFetchSendsRefererOnSameOriginHop(t *testing.T) {
 	if atomic.LoadInt64(&p.hits) != 2 {
 		t.Fatalf("hits %d, want 2", p.hits)
 	}
+	// The same full browser set on the first hop and the same-origin hop;
+	// the hop alone carries the Referer.
+	assertReadHeaders(t, "first hop", headersOf(t, p, 0), "")
+	assertReadHeaders(t, "same-origin hop", headersOf(t, p, 1), srv.URL+"/from")
 	if ref, _ := p.referer.Load().(string); ref != srv.URL+"/from" {
 		t.Fatalf("same-origin hop must carry Referer %q, got %q", srv.URL+"/from", ref)
 	}
@@ -956,5 +1017,296 @@ func TestFetchHTTPErrorWithTruncatedBody(t *testing.T) {
 	}
 	if rerr.Status != http.StatusNotFound {
 		t.Fatalf("status %d, want 404", rerr.Status)
+	}
+}
+
+// Cases pinned by review 0209 (browser-shaped read requests, DESIGN §7).
+
+func TestFetchNegotiatesHTTP2(t *testing.T) {
+	// The pinned browser shape is HTTP/2 too (DESIGN §7): a custom dialer
+	// otherwise leaves the transport on HTTP/1.1, so the read wire must
+	// negotiate h2 over TLS and carry the pinned set there exactly as
+	// over h1.
+	type wire struct {
+		proto      string
+		protoMajor int
+	}
+	p := &probe{body: []byte("ok")}
+	var seen atomic.Value
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen.Store(wire{proto: r.Proto, protoMajor: r.ProtoMajor})
+		p.ServeHTTP(w, r)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+
+	f, err := read.NewFetcherWithTLSRoot(pool, true, srv.URL+"/x")
+	if err != nil {
+		t.Fatalf("NewFetcherWithTLSRoot: %v", err)
+	}
+	res, ferr := f.Fetch(context.Background(), srv.URL+"/x")
+	if ferr != nil {
+		t.Fatalf("a read over an h2 server must succeed: %v", ferr)
+	}
+	if res.Status != http.StatusOK {
+		t.Fatalf("status %d, want 200", res.Status)
+	}
+	if string(res.Body) != "ok" {
+		t.Fatalf("body %q, want %q", res.Body, "ok")
+	}
+	observed, _ := seen.Load().(wire)
+	if observed.protoMajor != 2 {
+		t.Fatalf("the server saw %q (ProtoMajor %d), want HTTP/2: the read transport must negotiate h2 over TLS", observed.proto, observed.protoMajor)
+	}
+	// The same pinned browser set over h2.
+	assertReadHeaders(t, "h2 request", headersOf(t, p, 0), "")
+}
+
+// Cases frozen by job 0256 (architect 0221 task 5): the read-level twins
+// of the guard, credentials stripped from Referer and payload, and
+// control-byte Locations.
+
+func TestFetchRefusesPinnedNonPublicSet(t *testing.T) {
+	// Without allowPrivate the read-level code is blocked_target; with
+	// it the dial is attempted and the code is the transport failure
+	// unreachable, never blocked_target.
+	for _, host := range []string{"100.64.0.1", "100.100.100.200"} {
+		raw := "http://" + host + "/"
+
+		t.Run(host+"/without-allow", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+			defer cancel()
+			f, err := read.NewFetcher(false, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, ferr := f.Fetch(ctx, raw)
+			rerr := fetchErr(t, ferr)
+			if rerr.Code != read.CodeBlockedTarget {
+				t.Fatalf("code %q, want blocked_target for %s without allowPrivate", rerr.Code, host)
+			}
+		})
+
+		t.Run(host+"/with-allow", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+			defer cancel()
+			f, err := read.NewFetcher(true, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, ferr := f.Fetch(ctx, raw)
+			rerr := fetchErr(t, ferr)
+			if rerr.Code == read.CodeBlockedTarget {
+				t.Fatalf("allowPrivate must permit the %s dial, got blocked_target: %v", host, rerr)
+			}
+			if rerr.Code != read.CodeUnreachable {
+				t.Fatalf("code %q, want unreachable (the dial was attempted)", rerr.Code)
+			}
+		})
+	}
+}
+
+func TestFetchStripsUserinfoFromSameOriginReferer(t *testing.T) {
+	// A credentialed named URL redirected same-origin: the hop's Referer
+	// is the userinfo-stripped URL, and final_url is stripped as well.
+	p := &probe{body: []byte("ok")}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+	p.next = srv.URL + "/hop2"
+
+	raw := strings.Replace(srv.URL, "http://", "http://user:sekret@", 1) + "/start"
+	f := mustFetcher(t, srv.URL+"/start")
+	res, ferr := f.Fetch(context.Background(), raw)
+	if ferr != nil {
+		t.Fatalf("a same-origin credentialed hop must be followed: %v", ferr)
+	}
+	if res.FinalURL != srv.URL+"/hop2" {
+		t.Fatalf("final_url %q, want %q", res.FinalURL, srv.URL+"/hop2")
+	}
+	if atomic.LoadInt64(&p.hits) != 2 {
+		t.Fatalf("hits %d, want 2", p.hits)
+	}
+	want := srv.URL + "/start"
+	assertReadHeaders(t, "same-origin hop", headersOf(t, p, 1), want)
+	if ref, _ := p.referer.Load().(string); ref != want {
+		t.Fatalf("same-origin hop must carry Referer %q, got %q", want, ref)
+	}
+	if strings.Contains(headersOf(t, p, 1).Get("Referer"), "sekret") {
+		t.Fatal("the hop's Referer must not carry the named URL's credentials")
+	}
+}
+
+// controlByteLocationServer serves one raw redirect whose Location carries
+// control bytes. net/http's own response writer refuses to put a control
+// byte on the wire, so the fixture writes the response bytes itself.
+func controlByteLocationServer(t *testing.T, location string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				c.Read(buf)
+				fmt.Fprintf(c, "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", location)
+			}(conn)
+		}
+	}()
+	return "http://" + ln.Addr().String() + "/a"
+}
+
+// lowercaseControlByteLocationServer is controlByteLocationServer with the
+// header name written lowercase: a header name is case-insensitive, so the
+// same refusal must follow whatever the case of the name on the wire.
+func lowercaseControlByteLocationServer(t *testing.T, location string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				c.Read(buf)
+				fmt.Fprintf(c, "HTTP/1.1 302 Found\r\nlocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", location)
+			}(conn)
+		}
+	}()
+	return "http://" + ln.Addr().String() + "/a"
+}
+
+// rawHeaderLineServer serves one raw redirect whose whole header line is
+// written verbatim. net/textproto's noCanon path (a space before the colon,
+// go.dev/issue/34540) keeps the header name as written on the wire, so the
+// fixture must be able to name a header the response writer would refuse.
+func rawHeaderLineServer(t *testing.T, line string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				c.Read(buf)
+				fmt.Fprintf(c, "HTTP/1.1 302 Found\r\n%s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", line)
+			}(conn)
+		}
+	}()
+	return "http://" + ln.Addr().String() + "/a"
+}
+
+func TestFetchControlByteLocationRefused(t *testing.T) {
+	// Every row must carry its own wantCode (redirect_blocked unless the
+	// row says otherwise), name the referring URL, and echo neither the raw
+	// control byte nor the header's host. The tab row is
+	// the unchanged shape; DEL and NUL are green today on the capital
+	// header name (the transport rejects the line and the classifier
+	// matches that shape); the lowercase rows pin that the header name's
+	// case is irrelevant to the refusal. The raw-line rows pin the
+	// noCanon shape (a space before the colon), where the name reaches the
+	// classifier as written: a malformed Location line is still the
+	// refusal, a malformed non-Location line is not (there is no Location
+	// to refuse, so the response is simply unreachable). The tab-name-del
+	// row has a real tab in the name, which noCanon cannot keep on the
+	// wire: textproto rejects the line and %q-quotes the tab as the two
+	// characters `\t`, so the name the classifier sees is not the name on
+	// the wire and the refusal must match it anyway. The round-4 rows take
+	// one representative per remaining escape shape: del-name-del is a
+	// lowercase name carrying a DEL (quoted `location\x7f`) and
+	// space-tab-name-del is a space before a real tab (quoted
+	// "Location \t", whose trailing space stays after the quoted tab is
+	// cut). Both are unreachable today: the compared name is neither
+	// "location" nor "Location ". The backslash-t-name-del row spells the
+	// name's `\t` as the two characters backslash and t, not a real tab: the
+	// unquoted name keeps the backslash, so it is not Location either and the
+	// response stays unreachable, where an escape-matching classifier would
+	// read the pair as a tab and refuse.
+	cases := []struct {
+		name      string
+		location  string
+		lowercase bool
+		rowByte   string
+		rawLine   string
+		wantCode  string
+	}{
+		{"tab", "http://attacker.invalid\t/x", false, "", "", ""},
+		{"del", "http://attacker.invalid\x7f/x", false, "", "", ""},
+		{"nul", "http://attacker.invalid\x00/x", false, "", "", ""},
+		{"ctrl-0x01", "http://attacker.invalid\x01/x", false, "\x01", "", ""},
+		{"lowercase-del", "http://attacker.invalid\x7f/x", true, "", "", ""},
+		{"lowercase-tab", "http://attacker.invalid\t/x", true, "", "", ""},
+		{"space-name-del", "", false, "", "Location : http://attacker.invalid\x7f/x", ""},
+		{"lower-space-nul", "", false, "", "location : http://attacker.invalid\x00/x", ""},
+		{"tab-name-del", "", false, "", "Location\t: http://attacker.invalid\x7f/x", ""},
+		{"del-name-del", "", false, "", "location\x7f: http://attacker.invalid\x7f/x", ""},
+		{"space-tab-name-del", "", false, "", "Location \t: http://attacker.invalid\x7f/x", ""},
+		{"other-header-del", "", false, "", "X-Where: http://attacker.invalid\x7f/x", read.CodeUnreachable},
+		{"backslash-t-name-del", "", false, "", "Location\\t: http://attacker.invalid\x7f/x", read.CodeUnreachable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srvURL := controlByteLocationServer(t, tc.location)
+			if tc.lowercase {
+				srvURL = lowercaseControlByteLocationServer(t, tc.location)
+			}
+			if tc.rawLine != "" {
+				srvURL = rawHeaderLineServer(t, tc.rawLine)
+			}
+			f := mustFetcher(t, srvURL)
+			_, ferr := f.Fetch(context.Background(), srvURL)
+			rerr := fetchErr(t, ferr)
+			wantCode := tc.wantCode
+			if wantCode == "" {
+				wantCode = read.CodeRedirectBlocked
+			}
+			if rerr.Code != wantCode {
+				t.Fatalf("code %q, want %q", rerr.Code, wantCode)
+			}
+			if !strings.Contains(rerr.Message, srvURL) {
+				t.Fatalf("the message must name the referring URL %q, got %q", srvURL, rerr.Message)
+			}
+			if tc.wantCode == read.CodeUnreachable && !strings.Contains(rerr.Message, "the request failed") {
+				t.Fatalf("a malformed non-Location header must surface as the transport failure, got %q", rerr.Message)
+			}
+			echoed := []string{"\t", "\x7f", "\x00", "attacker.invalid"}
+			if tc.rowByte != "" {
+				echoed = append(echoed, tc.rowByte)
+			}
+			for _, raw := range echoed {
+				if strings.Contains(rerr.Target, raw) {
+					t.Fatalf("Target must not echo the raw Location, got %q", rerr.Target)
+				}
+				if strings.Contains(rerr.Message, raw) {
+					t.Fatalf("Message must not echo the raw Location, got %q", rerr.Message)
+				}
+			}
+		})
 	}
 }

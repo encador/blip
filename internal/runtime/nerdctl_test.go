@@ -36,6 +36,9 @@ import (
 	"github.com/encador/blip/internal/runtime"
 )
 
+// imageRef is the image every create and pull case names.
+const imageRef = "docker.io/searxng/searxng:2026.11.23-a7163d091"
+
 // nerdctlStep is one invocation's scripted answer: stdout and stderr are
 // written verbatim, then the script exits with code.
 type nerdctlStep struct {
@@ -130,7 +133,7 @@ func shellQuote(s string) string {
 func (f *fakeNerdctl) backend(t *testing.T) runtime.Backend {
 	t.Helper()
 	t.Setenv("PATH", f.dir)
-	backend, err := runtime.Detect(context.Background(), "nerdctl")
+	backend, err := runtime.Detect()
 	if err != nil {
 		t.Fatalf("Detect(nerdctl) with the fake on PATH: %v", err)
 	}
@@ -583,7 +586,7 @@ func TestNerdctlDetect(t *testing.T) {
 		fake := startFakeNerdctlInDir(t, env.bin)
 		t.Setenv("PATH", env.bin)
 
-		backend, err := runtime.Detect(context.Background(), "nerdctl")
+		backend, err := runtime.Detect()
 		if err != nil {
 			t.Fatalf("Detect(nerdctl) with the fake on PATH: %v", err)
 		}
@@ -601,7 +604,7 @@ func TestNerdctlDetect(t *testing.T) {
 	t.Run("absent from PATH", func(t *testing.T) {
 		isolateDetectEnv(t)
 
-		_, err := runtime.Detect(context.Background(), "nerdctl")
+		_, err := runtime.Detect()
 		if !errors.Is(err, runtime.ErrNoRuntime) {
 			t.Fatalf("Detect(nerdctl) without nerdctl error %v, want errors.Is(err, runtime.ErrNoRuntime)", err)
 		}

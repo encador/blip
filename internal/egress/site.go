@@ -19,8 +19,8 @@ import (
 )
 
 // ErrPrivate marks a dial refused by the private-address guard: the target
-// resolved to an unspecified, loopback, private or link-local address and
-// the call did not allow private targets.
+// resolved to a non-public address in the pinned refused set (DESIGN §11.3)
+// and the call did not allow private targets.
 var ErrPrivate = errors.New("egress: private address refused")
 
 // SiteRule derives the read allowlist from the hosts the caller named
@@ -99,6 +99,9 @@ func newSiteClient(dial, total time.Duration, rootCAs *x509.CertPool, setRoots, 
 		dialer.Control = guardPrivate
 	}
 	transport := &http.Transport{
+		// HTTP/2 is part of the measured browser shape (DESIGN §7):
+		// a custom dialer otherwise leaves the transport on HTTP/1.1.
+		ForceAttemptHTTP2: true,
 		// No proxy: HTTP(S)_PROXY must not divert or break a request.
 		Proxy: nil,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -138,11 +141,45 @@ func guardPrivate(network, address string, _ syscall.RawConn) error {
 	return nil
 }
 
-// isPrivateIP reports whether ip is a target the guard refuses:
-// unspecified (0.0.0.0, :: — on Linux a dial there reaches the local host),
-// loopback, RFC 1918 or IPv6 ULA (IsPrivate), and link-local unicast or
-// multicast.
+// isPrivateIP reports whether ip is a target the guard refuses (DESIGN
+// §11.3). The pinned set is exact, not wider: everything that is not global
+// unicast, plus the IANA special-purpose blocks an IPv4 dial can reach.
+//
+// Not global unicast covers unspecified (0.0.0.0, :: — on Linux a dial there
+// reaches the local host), loopback, all multicast (link-local multicast
+// included), and link-local unicast. The special-purpose blocks are:
+//
+//   - RFC 1918 private space and IPv6 ULA (IsPrivate)
+//   - CGNAT 100.64.0.0/10 (cloud metadata endpoints such as 100.100.100.200
+//     live inside it)
+//   - benchmarking 198.18.0.0/15
+//   - IETF protocol assignments 192.0.0.0/24
+//   - deprecated 6to4 relay anycast 192.88.99.0/24
+//   - reserved 240.0.0.0/4, the broadcast address 255.255.255.255 included
+//
+// IPv4-mapped addresses are unmapped first, so the check holds for a direct
+// call as well as guardPrivate's. A global-unicast address outside those
+// blocks — TEST-NET's 192.0.2.1, for example — is not refused and is dialled.
 func isPrivateIP(ip netip.Addr) bool {
-	return ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return true
+	}
+	if !ip.Is4() {
+		return false
+	}
+	b := ip.As4()
+	switch {
+	case b[0] == 100 && b[1]&0xc0 == 64: // 100.64.0.0/10, CGNAT
+		return true
+	case b[0] == 198 && b[1]&0xfe == 18: // 198.18.0.0/15, benchmarking
+		return true
+	case b[0] == 192 && b[1] == 0 && b[2] == 0: // 192.0.0.0/24
+		return true
+	case b[0] == 192 && b[1] == 88 && b[2] == 99: // 192.88.99.0/24
+		return true
+	case b[0] >= 240: // 240.0.0.0/4, broadcast included
+		return true
+	}
+	return false
 }

@@ -12,6 +12,9 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 | M4 | `read` views | `--outline`, `--section`, `--for`, `--links` per DESIGN §7 | done |
 | M5 | `doctor` | offline diagnosis + `--probe` per DESIGN §8 | done |
 | M6 | `instance up\|down` | runtime backends, settings provisioning, state, lock per DESIGN §9–10 | done |
+| M7 | Single managed runtime | drop docker/podman and `--runtime`; nerdctl-only detection, Fake wire flip per DESIGN §9 (2026-11-27) | done |
+| M8 | measured-defect fixes | absolute `--max-chars` cascade; content-type branch with `unsupported_type`; heading-wrapper unwrap; GFM tables and row chunking; browser-shaped read headers; six-key search envelope with hostless-URL drops; engine pruning to the measured green set per DESIGN §6–§8, §11, §13 (2026-11-27) | done |
+| M9 | bounded output, truthful signals | the shared payload budget; verbatim passthrough with a markdown sniff; splitter fence truths; `needs_js` returns content; the §11.3 guard set and credential redaction; search/doctor bounds with an honest taxonomy; instance pull-first, backend compare, interruptible lock per the stress-test review and verification runs (2026-11-28, DESIGN §3, §6–§9, §11) | done |
 
 ## M1 — Skeleton & configuration
 
@@ -131,3 +134,109 @@ file bind mount not directory).
 Acceptance: `go test ./...` with the fake runtime; live smoke on this machine
 against nerdctl or podman: `up` → URL, `search` against it green, `down`
 clean, `up` again idempotent.
+
+## M7 — single managed runtime
+
+nerdctl-only per DESIGN §9 (2026-11-27): `internal/runtime` loses
+docker.go and the socket-detection machinery; `Detect` is a
+parameterless PATH lookup; the `--runtime` flag is removed from
+`up`/`down` (any value is an unknown flag, exit 2); the Fake's
+default listing becomes nerdctl's short-id wire.
+
+Cases: Detect PATH-stripped → `no_runtime` naming nerdctl and
+suggesting `--url`; a planted nerdctl shim is detected and never
+executed, `DOCKER_HOST` with a live listener ignored; `--runtime`
+unknown-flag refusal on both commands; every existing instance flow
+pin re-measured with the Fake's short-id default (full recorded /
+short listed → 0; short recorded of a stored full id → 0; a
+non-prefix short id → 5 stands); help texts carry no `--runtime`.
+
+Acceptance: `go build ./...` + `go vet ./...` + `gofmt -l .` +
+`go test ./... -count=1`; greps: no `newEngineClient` /
+`PortBindings` / `dockerCandidates` / `podmanCandidates` /
+`DOCKER_HOST` / `podman.sock` / `--runtime` under `internal/`;
+live smoke on nerdctl with podman's socket deliberately active:
+up → search → doctor → down → idempotent up.
+
+## M8 — measured-defect fixes
+
+The external measurement run (`~/plans/blip/defects.md`, 2026-11-27, every
+row re-verified) diffed blip against `web`'s HTTP path. blip is the
+replacement standing alone: no fix may assume `web` exists, and the
+acceptance runs blip only, against the frozen numbers in the defects file.
+Deliberate, kept (no change): strict cross-domain redirects (the refusal
+names the target); no text view for HTML pages.
+
+Tasks (DESIGN §6–§8, §11, §13, DECISIONS 2026-11-27):
+
+1. the absolute cap (D1, D2) — whole items drop first, then the
+   within-item cascade (paragraphs, lines, runes), mixed markers;
+2. the content-type branch (D4, D5) — passthrough for non-HTML `text/*`
+   and `application/json`, `text/markdown` feeds the section model,
+   `unsupported_type` (exit 5) for everything else, PDFs refused;
+3. the heading-wrapper unwrap (D3) — generic div/section unwrap before
+   readability, no class names, no site list;
+4. tables and row chunking (D6) — stock table plugin, minimal cell
+   padding, `--for` rows as split units;
+5. browser-shaped reads (D8, user decision) — headers only: the pinned
+   Chrome UA and header set on every read hop, blip UA stays on
+   instance-facing requests;
+6. search envelope hygiene (D10, D11) — six-key results, hostless URLs
+   dropped before limit slicing;
+7. engine pruning and the doctor budget (D12, D13) — measurement-first:
+   probe candidates live, prune to the green set, settings bytes
+   re-pinned, §8 budget restated at the fold-in.
+
+Cases: per task in `work/0173-m8-defects.architect/job.md` — every fixture
+measured through the real pipeline before pinning.
+
+Acceptance: the project gate at every task close and at the milestone
+close; my closing run, blip alone, over the defects file's §6 corpus with
+its frozen numbers as the bar: RFC/plain and raw-markdown URLs → newlines
+preserved, no escapes, the markdown outline populated; the headingless
+awesome list at `--max-chars 5000` → chars ≤ cap + marker,
+`truncated:true`; the comparison table at `--max-chars 5000` → chars ≤
+cap + marker (not 60 211); HN → multi-line body, `--for` passages, not
+the page; the GitHub blob URL → `--outline` non-empty; the arXiv PDF →
+exit 5 `unsupported_type`; `golang.org/doc/effective_go` → exit 5
+`redirect_blocked` naming go.dev; npmjs and medium → 200 with content;
+discord → 403 accepted; a search envelope → six-key results, no hostless
+urls; `doctor --probe` live ≤ 25 s.
+
+## M9 — bounded output, truthful signals
+
+The design stress test (`~/plans/blip/stress-test.md`, 2026-11-27, every
+row re-verified) and a two-run verification (2026-11-28, fixtures and
+measured numbers frozen into the job) measured blip's contract against
+its own pins: the output budget is not a bound (a 1-char request
+carried 398 KB of arrays), the passthrough branch is not verbatim
+(HTML charset sniffing on non-HTML bodies), the taxonomy guesses
+(a deployment 302 is an "external bang"), the guard dials CGNAT and
+cloud metadata, and the instance commands destroy before the step that
+can fail and ignore SIGTERM on the lock.
+
+Owner decisions (2026-11-28): the budget is **shared** — one number
+for the whole payload, allocated navigation-first (outline first, main
+field from the remainder); `needs_js` **returns content** with a flag,
+the error only for shells (the flag is the escalation hint for the
+planned chromedp browser path, a future version). Deliberate, kept and
+recorded in DESIGN: setext headings, h1→level-2, `<base href>`, no
+total read/probe deadlines.
+
+Cases: per task in `work/0221-m9-bounded-truths.architect/job.md` —
+every fixture measured through the real pipeline before pinning; the
+stress report's reproduction commands and the verification runs'
+measured numbers are the frozen bars.
+
+Acceptance: the project gate at every task close and at the milestone
+close; my closing run over the stress corpus: the 5000-heading fixture
+bounded at `--max-chars 1` with an outline-omitted marker and
+`truncated:true`; the 60-section page's outline whole at the default
+cap; the needs_js A/B both returned, the scripted one flagged; the
+text/plain markdown URL outlined; no fake or hidden sections on the
+fence fixtures; the search mock rows answered by `unexpected_redirect`,
+an honest 403, `invalid_response`, `too_large` with bounded RSS; a
+clean `Referer` and stripped `url` on a credentialed hop; CGNAT and the
+special-purpose ranges refused; the live instance smoke `up` →
+`search` → `down` → idempotent `up`, a typo'd `--image` leaving the
+healthy instance standing.

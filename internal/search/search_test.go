@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/encador/blip/internal/search"
 	"github.com/encador/blip/internal/testutil"
@@ -36,6 +39,24 @@ func okDo(t *testing.T, base string, p search.Params) *search.Envelope {
 		t.Fatal("search.Do returned no envelope (stub)")
 	}
 	return env
+}
+
+// failedKind asserts that a search failed with the kind the contract names.
+// The kind is compared as a string, so a case pinned before the kind exists
+// compiles today and fails on the value, not on a missing constant.
+func failedKind(t *testing.T, err error, want string) *search.Error {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("no error, want %q", want)
+	}
+	var se *search.Error
+	if !errors.As(err, &se) {
+		t.Fatalf("error %T, want *search.Error carrying %q", err, want)
+	}
+	if string(se.Kind) != want {
+		t.Fatalf("kind %q, want %q", se.Kind, want)
+	}
+	return se
 }
 
 func TestRequestShape(t *testing.T) {
@@ -102,8 +123,8 @@ func TestEnvelopeShapeAndKeys(t *testing.T) {
 	if r.Title != "nerdctl" || r.URL != "https://example.com/nerdctl" || r.Content != "Docker-compatible CLI for containerd." {
 		t.Fatalf("result 0 = %+v", r)
 	}
-	if r.Engines[0] != "google" || r.Score != 3.2 {
-		t.Fatalf("result 0 engines/score = %v/%g", r.Engines, r.Score)
+	if r.Engines[0] != "google" {
+		t.Fatalf("result 0 engines = %v", r.Engines)
 	}
 	if r.Published != nil {
 		t.Fatalf("published = %v, want null when upstream omits publishedDate", r.Published)
@@ -116,7 +137,7 @@ func TestEnvelopeShapeAndKeys(t *testing.T) {
 		t.Fatalf("unresponsive_engines = %v, want %v passed through unmodified", env.UnresponsiveEngines, want)
 	}
 
-	// The emitted JSON carries exactly the seven result keys — the fake's
+	// The emitted JSON carries exactly the six result keys — the fake's
 	// UI-only keys (positions, category, template, parsed_url, engine)
 	// must be gone, and the envelope exactly the five envelope keys.
 	blob, err := json.Marshal(env)
@@ -141,7 +162,7 @@ func TestEnvelopeShapeAndKeys(t *testing.T) {
 		t.Fatalf("results in JSON: %v", out["results"])
 	} else {
 		r0 = res[0].(map[string]any)
-		wantResKeys := []string{"title", "url", "content", "truncated", "engines", "published", "score"}
+		wantResKeys := []string{"title", "url", "content", "truncated", "engines", "published"}
 		if len(r0) != len(wantResKeys) {
 			t.Fatalf("result keys = %v, want exactly %v", r0, wantResKeys)
 		}
@@ -387,7 +408,9 @@ func TestBaseWithPathPrefix(t *testing.T) {
 	}
 }
 
-func TestHTMLOnly200IsUnreachable(t *testing.T) {
+func TestHTMLOnly200IsInvalidResponse(t *testing.T) {
+	// The instance answered; the body is not a format=json search response.
+	// That is invalid_response, never unreachable (DESIGN §6, 2026-11-28).
 	s := testutil.Start(t)
 	s.Respond(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -395,16 +418,10 @@ func TestHTMLOnly200IsUnreachable(t *testing.T) {
 	})
 
 	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
-	if err == nil {
-		t.Fatal("html-only 200: no error, want unreachable (not a usable format=json response)")
-	}
-	var se *search.Error
-	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
-		t.Fatalf("error %v, want unreachable", err)
-	}
+	failedKind(t, err, "invalid_response")
 }
 
-func TestNonSearchJSON200IsUnreachable(t *testing.T) {
+func TestNonSearchJSON200IsInvalidResponse(t *testing.T) {
 	for _, body := range []string{"{}", "null", `{"query":"x"}`} {
 		s := testutil.Start(t)
 		s.Respond(func(w http.ResponseWriter, r *http.Request) {
@@ -414,12 +431,9 @@ func TestNonSearchJSON200IsUnreachable(t *testing.T) {
 
 		_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
 		if err == nil {
-			t.Fatalf("200 body %s: no error, want unreachable (a usable search response carries results)", body)
+			t.Fatalf("200 body %s: no error, want invalid_response (a usable search response carries results)", body)
 		}
-		var se *search.Error
-		if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
-			t.Fatalf("200 body %s: error %v, want unreachable", body, err)
-		}
+		failedKind(t, err, "invalid_response")
 	}
 }
 
@@ -521,11 +535,11 @@ func TestC1CSIIsStripped(t *testing.T) {
 
 // Cases pinned by review 0018 for the fix-forward 0017 diff.
 
-func TestResultsNullIsUnreachable(t *testing.T) {
+func TestResultsNullIsInvalidResponse(t *testing.T) {
 	// The key is present but null: an instance anomaly, not an empty
-	// search. blip distinguishes "no results" (exit 3) from "instance
-	// did not answer a usable response" (exit 4); a null results value
-	// is the latter.
+	// search. blip distinguishes "no results" (exit 3) from "the body is
+	// not a usable search response" (exit 5, invalid_response); a null
+	// results value is the latter.
 	s := testutil.Start(t)
 	s.Respond(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -534,15 +548,12 @@ func TestResultsNullIsUnreachable(t *testing.T) {
 
 	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
 	if err == nil {
-		t.Fatal(`200 with "results":null: no error, want unreachable`)
+		t.Fatal(`200 with "results":null: no error, want invalid_response`)
 	}
-	var se *search.Error
-	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
-		t.Fatalf(`200 with "results":null: error %v, want unreachable`, err)
-	}
+	failedKind(t, err, "invalid_response")
 }
 
-func TestResultsWrongShapeIsUnreachable(t *testing.T) {
+func TestResultsWrongShapeIsInvalidResponse(t *testing.T) {
 	s := testutil.Start(t)
 	s.Respond(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -551,12 +562,9 @@ func TestResultsWrongShapeIsUnreachable(t *testing.T) {
 
 	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
 	if err == nil {
-		t.Fatal(`200 with "results":5: no error, want unreachable`)
+		t.Fatal(`200 with "results":5: no error, want invalid_response`)
 	}
-	var se *search.Error
-	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
-		t.Fatalf(`200 with "results":5: error %v, want unreachable`, err)
-	}
+	failedKind(t, err, "invalid_response")
 }
 
 func TestBareAngleBracketStaysVisible(t *testing.T) {
@@ -656,7 +664,9 @@ func TestUnterminatedCSIConsumesTrailingText(t *testing.T) {
 func TestResultsKeyIsCaseSensitive(t *testing.T) {
 	// encoding/json matches field names case-insensitively; a response
 	// spelling "Results" is not a SearXNG format=json response, and
-	// usability requires the upstream key as the instance writes it.
+	// usability requires the upstream key as the instance writes it. A 2xx
+	// whose body is not a usable search response is invalid_response, never
+	// unreachable (DESIGN §6, 2026-11-28).
 	s := testutil.Start(t)
 	s.Respond(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -665,15 +675,12 @@ func TestResultsKeyIsCaseSensitive(t *testing.T) {
 
 	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
 	if err == nil {
-		t.Fatal(`200 with "Results": no error, want unreachable (not the upstream key)`)
+		t.Fatal(`200 with "Results": no error, want invalid_response (not the upstream key)`)
 	}
-	var se *search.Error
-	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
-		t.Fatalf(`200 with "Results": error %v, want unreachable`, err)
-	}
+	failedKind(t, err, "invalid_response")
 }
 
-func TestWhitespaceAroundNullResultsIsUnreachable(t *testing.T) {
+func TestWhitespaceAroundNullResultsIsInvalidResponse(t *testing.T) {
 	s := testutil.Start(t)
 	s.Respond(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -682,20 +689,18 @@ func TestWhitespaceAroundNullResultsIsUnreachable(t *testing.T) {
 
 	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
 	if err == nil {
-		t.Fatal("200 with whitespace-padded null results: no error, want unreachable")
+		t.Fatal("200 with whitespace-padded null results: no error, want invalid_response")
 	}
-	var se *search.Error
-	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
-		t.Fatalf("200 with whitespace-padded null results: error %v, want unreachable", err)
-	}
+	failedKind(t, err, "invalid_response")
 }
 
 // Cases pinned by review 0022 for the fix-forward 0021 diff.
 
-func TestTrailingJunkAfterJSONIsUnreachable(t *testing.T) {
+func TestTrailingJunkAfterJSONIsInvalidResponse(t *testing.T) {
 	// The body is read once and unmarshalled strictly: one JSON value is
 	// the whole response, and bytes after it mean the instance did not
-	// answer a clean format=json response.
+	// answer a clean format=json response — invalid_response, not
+	// unreachable.
 	s := testutil.Start(t)
 	s.Respond(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -704,12 +709,9 @@ func TestTrailingJunkAfterJSONIsUnreachable(t *testing.T) {
 
 	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
 	if err == nil {
-		t.Fatal("200 with trailing junk after the JSON value: no error, want unreachable")
+		t.Fatal("200 with trailing junk after the JSON value: no error, want invalid_response")
 	}
-	var se *search.Error
-	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
-		t.Fatalf("trailing junk: error %v, want unreachable", err)
-	}
+	failedKind(t, err, "invalid_response")
 }
 
 func TestEntityEncodedIntroducerStrips(t *testing.T) {
@@ -743,9 +745,10 @@ func TestTerminatedC1KeepsMultibyteText(t *testing.T) {
 	}
 }
 
-func TestShortBodyIsUnreachable(t *testing.T) {
-	// The transport lies about Content-Length and closes early: the
-	// body read fails, which is an unreachable instance, not a search.
+func TestShortBodyIsInvalidResponse(t *testing.T) {
+	// The transport lies about Content-Length and closes early: the body
+	// read fails, so the instance answered but the body is not a usable
+	// search response — invalid_response, not unreachable.
 	s := testutil.Start(t)
 	s.Respond(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "100")
@@ -754,12 +757,9 @@ func TestShortBodyIsUnreachable(t *testing.T) {
 
 	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
 	if err == nil {
-		t.Fatal("short body: no error, want unreachable")
+		t.Fatal("short body: no error, want invalid_response")
 	}
-	var se *search.Error
-	if !errors.As(err, &se) || se.Kind != search.KindUnreachable {
-		t.Fatalf("short body: error %v, want unreachable", err)
-	}
+	failedKind(t, err, "invalid_response")
 }
 
 // Cases pinned by job 0092 for the M5 task 1 diff: the instance surface
@@ -1322,5 +1322,838 @@ func TestInstanceSurfaceBadBase(t *testing.T) {
 	}
 	if seen := s.Requests(); len(seen) != 0 {
 		t.Fatalf("hostless base: %d requests recorded, want none", len(seen))
+	}
+}
+
+// Cases pinned by job 0277 for the M9 task 7 diff (DESIGN §8, revised
+// 2026-11-28): the doctor instance surface's body and echo bounds. The wire
+// shapes were measured through the real pipeline before pinning: the over-cap
+// fixtures are valid bodies today (they decode), so the failures below are the
+// missing bound, not a malformed shape.
+
+// doctorCap is the instance-facing body cap (maxBodyBytes in search.go,
+// unexported from this external test package). doctorEchoRunes is the bound on
+// both echoed engine fields, engines[].name and engines[].error.
+const (
+	doctorCap       = 8 << 20
+	doctorEchoRunes = 500
+)
+
+func TestConfigBodyOverCapIsUnusable(t *testing.T) {
+	// A valid /config over the 8 MiB cap is not a success: the CLI maps the
+	// error to config.unreadable and omits the probe-only keys.
+	s := testutil.Start(t)
+	body := testutil.ConfigBody(strings.Repeat("v", doctorCap+1024), false, false,
+		[]testutil.Engine{{Name: "brave", Enabled: true}})
+	t.Logf("fixture: %d-byte valid /config, %d bytes over the 8 MiB cap", len(body), len(body)-doctorCap)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	cfg, err := search.Config(context.Background(), s.URL)
+	if err == nil {
+		t.Fatal("a /config over the 8 MiB cap: no error, want an error (not a success)")
+	}
+	if cfg != nil {
+		t.Fatal("a /config over the 8 MiB cap returned a config alongside the error, want nil")
+	}
+	onlyRequest(t, s, "/config")
+}
+
+func TestPreflightBodyOverCapIsUnreachable(t *testing.T) {
+	// A body over the cap is one more way a 2xx body is unusable for the
+	// preflight: search.unavailable, the existing KindUnreachable. The
+	// fixture carries the results key, so today it passes the results-key
+	// check; the missing bound is what this pin measures.
+	s := testutil.Start(t)
+	body := `{"query":"blip-doctor","results":[{"title":"t","url":"https://example.com/x","content":"` +
+		strings.Repeat("a", doctorCap+1024) + `"}]}`
+	t.Logf("fixture: %d-byte valid /search body, %d bytes over the 8 MiB cap", len(body), len(body)-doctorCap)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	err := search.Preflight(context.Background(), s.URL)
+	failedKind(t, err, "unreachable")
+	onlyRequest(t, s, "/search")
+}
+
+func TestProbeBodyOverCapIsNotOK(t *testing.T) {
+	// A per-engine probe body over the cap is not ok, and its error names the
+	// cap. The wording is the writer's; the structure is the pin.
+	s := testutil.Start(t)
+	body := `{"query":"blip-doctor","results":[{"title":"t","url":"https://example.com/x","content":"` +
+		strings.Repeat("a", doctorCap+1024) + `"}]}`
+	t.Logf("fixture: %d-byte valid /search body, %d bytes over the 8 MiB cap", len(body), len(body)-doctorCap)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	res := search.Probe(context.Background(), s.URL, "brave")
+	if res.OK {
+		t.Fatal("a probe body over the 8 MiB cap: OK = true, want false")
+	}
+	if !strings.Contains(res.Error, "8 MiB") {
+		t.Fatalf("probe error %q does not name the 8 MiB cap", res.Error)
+	}
+	onlyRequest(t, s, "/search")
+}
+
+func TestConfigEngineNameCappedAtFiveHundredRunes(t *testing.T) {
+	// A huge engine name rides in a /config body exactly at the cap, so the
+	// body bound cuts nothing here: the echo alone is capped at 500 runes.
+	s := testutil.Start(t)
+	base := testutil.ConfigBody("", false, false, []testutil.Engine{{Name: "", Enabled: true}})
+	name := "engine-" + strings.Repeat("n", doctorCap-len(base)-len("engine-"))
+	body := testutil.ConfigBody("", false, false, []testutil.Engine{{Name: name, Enabled: true}})
+	if len(body) != doctorCap {
+		t.Fatalf("fixture: %d-byte /config, want exactly the 8 MiB cap (%d)", len(body), doctorCap)
+	}
+	t.Logf("fixture: %d-rune engine name, %d-byte /config exactly at the 8 MiB cap", len([]rune(name)), len(body))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	cfg, err := search.Config(context.Background(), s.URL)
+	if err != nil {
+		t.Fatalf("at-cap /config: unexpected error: %v (the bound cuts, it does not error)", err)
+	}
+	if len(cfg.Engines) != 1 {
+		t.Fatalf("%d engines, want 1", len(cfg.Engines))
+	}
+	got := cfg.Engines[0].Name
+	want := string([]rune(name)[:doctorEchoRunes])
+	if got != want {
+		t.Fatalf("engine name echoed as %d runes (prefix %.20q), want exactly the upstream name's first %d runes",
+			len([]rune(got)), got, doctorEchoRunes)
+	}
+	onlyRequest(t, s, "/config")
+}
+
+func TestProbeUnresponsiveReasonCappedAtFiveHundredRunes(t *testing.T) {
+	// The reason rides in a probe body exactly at the cap: the body bound cuts
+	// nothing, the error echo alone is capped at 500 runes.
+	s := testutil.Start(t)
+	results := []testutil.Result{{
+		Title: "t", URL: "https://example.com/x", Content: "c", Engines: []string{"google"},
+	}}
+	base := testutil.SearchBody("blip-doctor", results, [][]string{{"brave", ""}})
+	reason := "Suspended: " + strings.Repeat("r", doctorCap-len(base)-len("Suspended: "))
+	body := testutil.SearchBody("blip-doctor", results, [][]string{{"brave", reason}})
+	if len(body) != doctorCap {
+		t.Fatalf("fixture: %d-byte /search body, want exactly the 8 MiB cap (%d)", len(body), doctorCap)
+	}
+	t.Logf("fixture: %d-rune unresponsive reason, %d-byte /search body exactly at the 8 MiB cap", len([]rune(reason)), len(body))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	res := search.Probe(context.Background(), s.URL, "brave")
+	if res.OK {
+		t.Fatal("a probe naming the engine unresponsive: OK = true, want false")
+	}
+	want := string([]rune(reason)[:doctorEchoRunes])
+	if res.Error != want {
+		t.Fatalf("error echoed as %d runes, want exactly the reason's first %d runes",
+			len([]rune(res.Error)), doctorEchoRunes)
+	}
+	onlyRequest(t, s, "/search")
+}
+
+func TestProbeTransportErrorBoundedAtFiveHundredRunes(t *testing.T) {
+	// An unreachable instance whose URL embeds an over-cap engine name: the
+	// transport error is the double echo, so it is bounded at 500 runes.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+
+	name := strings.Repeat("e", doctorCap)
+	res := search.Probe(context.Background(), "http://"+addr, name)
+	if res.OK {
+		t.Fatal("unreachable instance: OK = true, want false")
+	}
+	t.Logf("fixture: %d-rune engine name in the URL; measured transport error %d runes",
+		len([]rune(name)), utf8.RuneCountInString(res.Error))
+	if res.Error == "" {
+		t.Fatal("unreachable instance: error empty, want the transport error")
+	}
+	if got := utf8.RuneCountInString(res.Error); got > doctorEchoRunes {
+		t.Fatalf("transport error %d runes, want at most %d (the URL's engine-name echo is bounded)", got, doctorEchoRunes)
+	}
+}
+
+func TestConfigAtCapStillDecodes(t *testing.T) {
+	// The bound cuts, it does not error: a minimal valid /config padded to
+	// exactly 8 MiB still decodes.
+	s := testutil.Start(t)
+	base := testutil.ConfigBody("", false, false, []testutil.Engine{{Name: "brave", Enabled: true}})
+	version := strings.Repeat("v", doctorCap-len(base))
+	body := testutil.ConfigBody(version, false, false, []testutil.Engine{{Name: "brave", Enabled: true}})
+	if len(body) != doctorCap {
+		t.Fatalf("fixture: %d-byte /config, want exactly the 8 MiB cap (%d)", len(body), doctorCap)
+	}
+	t.Logf("fixture: %d-byte /config exactly at the 8 MiB cap (%d-rune version)", len(body), len([]rune(version)))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	cfg, err := search.Config(context.Background(), s.URL)
+	if err != nil {
+		t.Fatalf("at-cap /config: unexpected error: %v (the bound cuts, it does not error)", err)
+	}
+	if cfg.Version != version {
+		t.Fatalf("version echoed as %d runes, want the upstream %d runes", len([]rune(cfg.Version)), len([]rune(version)))
+	}
+	if len(cfg.Engines) != 1 || cfg.Engines[0].Name != "brave" {
+		t.Fatalf("engines = %+v, want the one short upstream engine", cfg.Engines)
+	}
+	onlyRequest(t, s, "/config")
+}
+
+// Cases pinned by job 0280 from reviewer job 0279's uncovered list:
+// compositions of the same body and echo bounds that the 0277 pins above
+// measure one at a time.
+
+func TestProbeReasonCappedByRunesNotBytes(t *testing.T) {
+	// A 600-rune reason of two-byte runes: the echo is the first 500 runes,
+	// 1000 bytes, still valid UTF-8. A byte-based cut at 500 or 1000 bytes
+	// would leave 250 runes or split a rune, so this pins the unit too.
+	s := testutil.Start(t)
+	reason := strings.Repeat("é", 600)
+	body := testutil.SearchBody("blip-doctor", testutil.Fill(1), [][]string{{"brave", reason}})
+	if len(body) > doctorCap {
+		t.Fatalf("fixture: %d-byte /search body, want under the 8 MiB cap (%d)", len(body), doctorCap)
+	}
+	t.Logf("fixture: %d-byte /search body under the 8 MiB cap, %d-rune (%d-byte) reason",
+		len(body), len([]rune(reason)), len(reason))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	res := search.Probe(context.Background(), s.URL, "brave")
+	if res.OK {
+		t.Fatal("a probe naming the engine unresponsive: OK = true, want false")
+	}
+	t.Logf("measured: error %d runes / %d bytes, valid UTF-8 %v",
+		len([]rune(res.Error)), len(res.Error), utf8.ValidString(res.Error))
+	want := string([]rune(reason)[:doctorEchoRunes])
+	if res.Error != want {
+		t.Fatalf("error echoed as %d runes, want exactly the reason's first %d runes",
+			len([]rune(res.Error)), doctorEchoRunes)
+	}
+	if got := len([]rune(res.Error)); got != doctorEchoRunes {
+		t.Fatalf("error is %d runes, want %d", got, doctorEchoRunes)
+	}
+	if got := len(res.Error); got != 2*doctorEchoRunes {
+		t.Fatalf("error is %d bytes, want %d (500 two-byte runes)", got, 2*doctorEchoRunes)
+	}
+	if !utf8.ValidString(res.Error) {
+		t.Fatal("error is not valid UTF-8: the cut split a rune")
+	}
+	onlyRequest(t, s, "/search")
+}
+
+func TestConfigTwoEnginesWithOverCapName(t *testing.T) {
+	// A 501-rune name in the first of two engines: the list keeps the body's
+	// order and the second entry is untouched, so the cap is per name.
+	s := testutil.Start(t)
+	overCap := strings.Repeat("n", 501)
+	engines := []testutil.Engine{
+		{Name: overCap, Enabled: true},
+		{Name: "brave", Enabled: false},
+	}
+	body := testutil.ConfigBody("", false, false, engines)
+	t.Logf("fixture: %d-byte /config under the 8 MiB cap, engines[0].name %d runes, engines[1] {%q, false}",
+		len(body), len([]rune(overCap)), "brave")
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	cfg, err := search.Config(context.Background(), s.URL)
+	if err != nil {
+		t.Fatalf("/config with a 501-rune name: unexpected error: %v", err)
+	}
+	if len(cfg.Engines) != 2 {
+		t.Fatalf("%d engines, want 2 in the body's order", len(cfg.Engines))
+	}
+	want := string([]rune(overCap)[:doctorEchoRunes])
+	if got := cfg.Engines[0].Name; got != want {
+		t.Fatalf("engines[0].name echoed as %d runes, want exactly the upstream name's first %d runes",
+			len([]rune(got)), doctorEchoRunes)
+	}
+	if !cfg.Engines[0].Enabled {
+		t.Fatal("engines[0].enabled = false, want the upstream true")
+	}
+	if cfg.Engines[1].Name != "brave" || cfg.Engines[1].Enabled {
+		t.Fatalf("engines[1] = {%q, %v}, want {\"brave\", false} unchanged",
+			cfg.Engines[1].Name, cfg.Engines[1].Enabled)
+	}
+	onlyRequest(t, s, "/config")
+}
+
+func TestProbeBodyOverCapPrecedesUnresponsiveReason(t *testing.T) {
+	// The body bound is read before the unresponsive decode: a body over the
+	// cap that also names the probed engine is a cap failure, not the reason.
+	s := testutil.Start(t)
+	results := []testutil.Result{{
+		Title: "t", URL: "https://example.com/x",
+		Content: strings.Repeat("a", doctorCap+1024), Engines: []string{"google"},
+	}}
+	body := testutil.SearchBody("blip-doctor", results, [][]string{{"brave", "Suspended"}})
+	if len(body) <= doctorCap {
+		t.Fatalf("fixture: %d-byte /search body, want over the 8 MiB cap (%d)", len(body), doctorCap)
+	}
+	t.Logf("fixture: %d-byte valid /search body, %d bytes over the 8 MiB cap, unresponsive_engines [brave, Suspended]",
+		len(body), len(body)-doctorCap)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	res := search.Probe(context.Background(), s.URL, "brave")
+	if res.OK {
+		t.Fatal("a probe body over the 8 MiB cap: OK = true, want false")
+	}
+	t.Logf("measured: error %q", res.Error)
+	if !strings.Contains(res.Error, "8 MiB") {
+		t.Fatalf("probe error %q does not name the 8 MiB cap", res.Error)
+	}
+	if strings.Contains(res.Error, "Suspended") {
+		t.Fatalf("probe error %q carries the unresponsive reason; the body bound precedes the unresponsive decode", res.Error)
+	}
+	onlyRequest(t, s, "/search")
+}
+
+func TestPreflightAndProbeAtCapStillSucceed(t *testing.T) {
+	// The bound cuts, it does not error: one valid /search body padded to
+	// exactly 8 MiB passes both surfaces (the at-cap decode was pinned only
+	// for /config above).
+	results := []testutil.Result{{
+		Title: "t", URL: "https://example.com/x", Content: "", Engines: []string{"google"},
+	}}
+	base := testutil.SearchBody("blip-doctor", results, nil)
+	results[0].Content = strings.Repeat("a", doctorCap-len(base))
+	body := testutil.SearchBody("blip-doctor", results, nil)
+	if len(body) != doctorCap {
+		t.Fatalf("fixture: %d-byte /search body, want exactly the 8 MiB cap (%d)", len(body), doctorCap)
+	}
+	t.Logf("fixture: %d-byte valid /search body exactly at the 8 MiB cap, one result", len(body))
+
+	pre := testutil.Start(t)
+	pre.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+	if err := search.Preflight(context.Background(), pre.URL); err != nil {
+		t.Fatalf("at-cap /search preflight: unexpected error: %v (the bound cuts, it does not error)", err)
+	}
+	onlyRequest(t, pre, "/search")
+
+	probe := testutil.Start(t)
+	probe.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+	res := search.Probe(context.Background(), probe.URL, "brave")
+	t.Logf("measured: preflight error nil, probe ok=%v results=%d error=%q", res.OK, res.Results, res.Error)
+	if !res.OK {
+		t.Fatalf("at-cap /search probe: OK = false (error %q), want true", res.Error)
+	}
+	if res.Results != 1 {
+		t.Fatalf("results = %d, want the body's one result", res.Results)
+	}
+	onlyRequest(t, probe, "/search")
+}
+
+func TestProbeMatchesUncappedEngineName(t *testing.T) {
+	// The unresponsive match uses the name as requested; only the echoed
+	// Error is capped. A 600-rune name with the short reason "Suspended"
+	// must fail the probe with exactly that reason.
+	s := testutil.Start(t)
+	name := strings.Repeat("e", 600)
+	body := testutil.SearchBody("blip-doctor", testutil.Fill(1), [][]string{{name, "Suspended"}})
+	t.Logf("fixture: %d-rune engine name, %d-byte /search body under the 8 MiB cap listing it as unresponsive",
+		len([]rune(name)), len(body))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	})
+
+	res := search.Probe(context.Background(), s.URL, name)
+	if res.OK {
+		t.Fatal("a probe naming the engine unresponsive: OK = true, want false")
+	}
+	t.Logf("measured: error %q (%d runes)", res.Error, len([]rune(res.Error)))
+	if res.Error != "Suspended" {
+		t.Fatalf("error %q, want the unresponsive reason verbatim %q", res.Error, "Suspended")
+	}
+	seen := onlyRequest(t, s, "/search")
+	t.Logf("fixture: the probe sent engines=%d runes, matching the body's entry",
+		len([]rune(seen.Params.Get("engines"))))
+}
+
+// Cases pinned by job 0212 from architect job 0173 task 6 (D10/D11): the
+// envelope's result set is exactly six keys — score is deleted, not
+// renamed, the array position is the rank — and a result whose url is not
+// a parseable http(s) URL with a non-empty host is dropped before limit
+// slicing, so a drop never consumes the limit (DESIGN §6, DECISIONS
+// 2026-11-27).
+
+// hostlessResult is one canned result whose upstream url is set verbatim:
+// the fake passes the url through, exactly as a real instance sends the
+// brave-shell class.
+func hostlessResult(url string) testutil.Result {
+	return testutil.Result{Title: "shell", URL: url, Content: "hostless shell", Engines: []string{"brave"}}
+}
+
+func TestHostlessResultsEmptyEnvelope(t *testing.T) {
+	s := testutil.Start(t)
+	// Ten results, every url outside the rule: the brave-shell class, the
+	// empty url, a host under a non-http(s) scheme, a relative path and a
+	// protocol-relative url. The exit-3 half of the case is the CLI's — it
+	// already exits 3 when the envelope carries no results — so this pins
+	// the empty envelope.
+	shells := []string{
+		"http:///go/v1/dest?x=1",
+		"http:///go/v1/dest?x=2",
+		"https:///go/v1/dest?x=3",
+		"http://",
+		"https://",
+		"",
+		"ftp://example.com/x",
+		"/path",
+		"//example.com/x",
+		"mailto:agent@example.com",
+	}
+	rs := make([]testutil.Result, len(shells))
+	for i, u := range shells {
+		rs[i] = hostlessResult(u)
+	}
+	s.RespondSearch("!brave nerdctl", rs, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "!brave nerdctl"})
+
+	if env.Results == nil {
+		t.Fatal("every result dropped: results is nil, want an empty (non-nil) slice")
+	}
+	if len(env.Results) != 0 {
+		t.Fatalf("%d results survived, want all 10 hostless shells dropped", len(env.Results))
+	}
+
+	blob, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(blob, &out); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	res, ok := out["results"].([]any)
+	if !ok || len(res) != 0 {
+		t.Fatalf("results marshalled as %#v, want an empty array", out["results"])
+	}
+	if !strings.Contains(string(blob), `"results":[]`) {
+		t.Fatalf("envelope marshals %s, want results:[]", blob)
+	}
+}
+
+func TestHostlessResultDroppedAmongGood(t *testing.T) {
+	s := testutil.Start(t)
+	good := testutil.Fill(3)
+	s.RespondSearch("nerdctl", []testutil.Result{
+		good[0],
+		hostlessResult("http:///go/v1/dest?x=1"),
+		good[1],
+		good[2],
+	}, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "nerdctl"})
+
+	if len(env.Results) != len(good) {
+		t.Fatalf("%d results, want the %d good ones (the hostless shell dropped)", len(env.Results), len(good))
+	}
+	for i, want := range good {
+		if env.Results[i].URL != want.URL || env.Results[i].Title != want.Title {
+			t.Fatalf("result %d = {%q, %q}, want the good result {%q, %q} in upstream order", i,
+				env.Results[i].Title, env.Results[i].URL, want.Title, want.URL)
+		}
+	}
+}
+
+func TestDropDoesNotConsumeLimit(t *testing.T) {
+	s := testutil.Start(t)
+	good := testutil.Fill(4)
+	// The hostless shell is first upstream: without the pre-limit drop it
+	// would take one of the three slots.
+	rs := append([]testutil.Result{hostlessResult("http:///go/v1/dest?x=1")}, good...)
+	s.RespondSearch("nerdctl", rs, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "nerdctl", Limit: 3})
+
+	want := good[:3]
+	if len(env.Results) != len(want) {
+		t.Fatalf("--limit 3 with one dropped among four good: %d results, want exactly %d (a drop never consumes the limit)", len(env.Results), len(want))
+	}
+	for i, w := range want {
+		if env.Results[i].URL != w.URL || env.Results[i].Title != w.Title {
+			t.Fatalf("--limit 3 result %d = {%q, %q}, want the good result {%q, %q} in upstream order", i,
+				env.Results[i].Title, env.Results[i].URL, w.Title, w.URL)
+		}
+	}
+}
+
+func TestResultKeySetExactlySix(t *testing.T) {
+	s := testutil.Start(t)
+	canned(s)
+
+	env := okDo(t, s.URL, search.Params{Query: "!gh nerdctl"})
+
+	blob, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(blob, &out); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	res, ok := out["results"].([]any)
+	if !ok || len(res) != 3 {
+		t.Fatalf("results in JSON: %#v, want the three canned results", out["results"])
+	}
+	want := []string{"title", "url", "content", "truncated", "engines", "published"}
+	sort.Strings(want)
+	for i, raw := range res {
+		r, ok := raw.(map[string]any)
+		if !ok {
+			t.Fatalf("result %d in JSON: %T, want an object", i, raw)
+		}
+		if _, ok := r["score"]; ok {
+			t.Fatalf("result %d carries a score key (%v); score is deleted, not renamed — the array position is the rank", i, r)
+		}
+		got := make([]string, 0, len(r))
+		for k := range r {
+			got = append(got, k)
+		}
+		sort.Strings(got)
+		if !slices.Equal(got, want) {
+			t.Fatalf("result %d keys = %v, want exactly %v", i, got, want)
+		}
+	}
+}
+
+// Cases pinned by job 0215 from review 0214's uncovered list: the drop and
+// limit rules of job 0212 measured through the cases the suite left out.
+
+func TestDefaultLimitWithPreLimitDrop(t *testing.T) {
+	s := testutil.Start(t)
+	good := testutil.Fill(11)
+	// The hostless shell is first upstream: the default limit's ten slots
+	// are filled from the eleven good results, never by the drop.
+	rs := append([]testutil.Result{hostlessResult("http:///go/v1/dest?x=1")}, good...)
+	s.RespondSearch("nerdctl", rs, nil)
+
+	env := okDo(t, s.URL, search.Params{Query: "nerdctl"})
+
+	want := good[:10]
+	if len(env.Results) != len(want) {
+		t.Fatalf("default limit with one drop among eleven good: %d results, want exactly %d", len(env.Results), len(want))
+	}
+	for i, w := range want {
+		if env.Results[i].URL != w.URL || env.Results[i].Title != w.Title {
+			t.Fatalf("result %d = {%q, %q}, want the good result {%q, %q} in upstream order", i,
+				env.Results[i].Title, env.Results[i].URL, w.Title, w.URL)
+		}
+	}
+}
+
+func TestDropPredicateShapes(t *testing.T) {
+	// The three url shapes the hostless shell list misses: userinfo with an
+	// empty host, a port-only authority (Hostname empty), and a url that
+	// does not parse at all. Each is dropped as one result; an unparseable
+	// url is not an unreachable whole search.
+	for _, tt := range []struct {
+		name string
+		url  string
+	}{
+		{"userinfo empty host", "https://user:pw@/go/x"},
+		{"port-only authority", "http://:8080/x"},
+		{"unparseable host", "https://exa mple.com/x"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := testutil.Start(t)
+			good := testutil.Fill(2)
+			s.RespondSearch("nerdctl", []testutil.Result{good[0], hostlessResult(tt.url), good[1]}, nil)
+
+			env := okDo(t, s.URL, search.Params{Query: "nerdctl"})
+
+			if len(env.Results) != len(good) {
+				t.Fatalf("%s among two good: %d results, want the two good ones (one result dropped)", tt.name, len(env.Results))
+			}
+			for i, w := range good {
+				if env.Results[i].URL != w.URL || env.Results[i].Title != w.Title {
+					t.Fatalf("%s: result %d = {%q, %q}, want the good result {%q, %q} in upstream order", tt.name, i,
+						env.Results[i].Title, env.Results[i].URL, w.Title, w.URL)
+				}
+			}
+		})
+	}
+}
+
+func TestStringScoreIsNotASearchFailure(t *testing.T) {
+	s := testutil.Start(t)
+	// The fake's SearchBody renders score as a number, so the body is
+	// hand-written in the same shape; rawResult never decodes score, so a
+	// string there is dropped like every other unknown key.
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"query":"nerdctl","number_of_results":999,"results":[`+
+			`{"title":"good","url":"https://example.com/good","content":"good","engine":"google","engines":["google"],"score":3.2,"positions":[1],"category":"general","template":"default.html","parsed_url":["https","example.com","/good","","",""]},`+
+			`{"title":"odd score","url":"https://example.com/odd","content":"odd","engine":"brave","engines":["brave"],"score":"n/a","positions":[2],"category":"general","template":"default.html","parsed_url":["https","example.com","/odd","","",""]}`+
+			`],"answers":[],"corrections":[],"infoboxes":[],"suggestions":[],"unresponsive_engines":[]}`)
+	})
+
+	env := okDo(t, s.URL, search.Params{Query: "nerdctl"})
+
+	wantURLs := []string{"https://example.com/good", "https://example.com/odd"}
+	if len(env.Results) != len(wantURLs) {
+		t.Fatalf(`a string score: %d results, want both %d (a non-numeric score is not a search failure)`, len(env.Results), len(wantURLs))
+	}
+	for i, want := range wantURLs {
+		if env.Results[i].URL != want {
+			t.Fatalf("result %d url = %q, want %q in upstream order", i, env.Results[i].URL, want)
+		}
+	}
+
+	blob, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(blob, &out); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	res, ok := out["results"].([]any)
+	if !ok || len(res) != len(wantURLs) {
+		t.Fatalf("results in JSON: %#v, want both results", out["results"])
+	}
+	want := []string{"title", "url", "content", "truncated", "engines", "published"}
+	sort.Strings(want)
+	for i, raw := range res {
+		r, ok := raw.(map[string]any)
+		if !ok {
+			t.Fatalf("result %d in JSON: %T, want an object", i, raw)
+		}
+		if _, ok := r["score"]; ok {
+			t.Fatalf("result %d carries a score key (%v); score is deleted from the envelope", i, r)
+		}
+		got := make([]string, 0, len(r))
+		for k := range r {
+			got = append(got, k)
+		}
+		sort.Strings(got)
+		if !slices.Equal(got, want) {
+			t.Fatalf("result %d keys = %v, want exactly %v", i, got, want)
+		}
+	}
+}
+
+// Cases pinned by job 0270 for the M9 task 6 diff (DESIGN §6, 2026-11-28):
+// the instance-facing body cap, the instance's own redirect, and the
+// envelope's field bounds. Every oversized-field fixture stays under the
+// 8 MiB body cap — an oversized field rides inside the largest body the cap
+// admits, because a body over the cap is itself too_large.
+
+func TestSameOriginRedirectIsUnexpectedRedirect(t *testing.T) {
+	// The instance redirecting is not a `!!` bang: a relative Location is
+	// unexpected_redirect (4) and is never followed.
+	s := testutil.Start(t)
+	const target = "/search2?q=x"
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", target)
+		w.WriteHeader(http.StatusFound)
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	failedKind(t, err, "unexpected_redirect")
+	if n := len(s.Requests()); n != 1 {
+		t.Fatalf("%d requests after a same-origin 302, want exactly 1 (the target is not followed)", n)
+	}
+}
+
+func TestBodyOverCapIsTooLarge(t *testing.T) {
+	// A valid search response over the 8 MiB cap is refused rather than
+	// decoded: too_large (5), never a parsed envelope.
+	s := testutil.Start(t)
+	body := `{"query":"x","results":[{"title":"t","url":"https://example.com/x","content":"` +
+		strings.Repeat("a", (8<<20)+1024) + `"}]}`
+	t.Logf("fixture: %d-byte valid /search body, %d bytes over the 8 MiB cap", len(body), len(body)-(8<<20))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(body))
+	})
+
+	_, err := search.Do(context.Background(), s.URL, search.Params{Query: "x"})
+	failedKind(t, err, "too_large")
+}
+
+// bodyFieldRunes is the size of an oversized result field in the envelope
+// cases: as large as the field can be while the whole response still fits
+// the 8 MiB body cap (the JSON wrapper adds a few hundred bytes).
+const bodyFieldRunes = (8 << 20) - (64 << 10)
+
+func TestTitleCappedAtFiveHundredRunes(t *testing.T) {
+	s := testutil.Start(t)
+	fixture := testutil.SearchBody("x", []testutil.Result{{
+		Title:   strings.Repeat("t", bodyFieldRunes),
+		URL:     "https://example.com/x",
+		Content: "c",
+		Engines: []string{"google"},
+	}}, nil)
+	t.Logf("fixture: %d-rune title, %d-byte /search body (under the 8 MiB cap)", bodyFieldRunes, len(fixture))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(fixture))
+	})
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+
+	if got := len([]rune(env.Results[0].Title)); got != 500 {
+		t.Fatalf("oversized title capped to %d runes, want 500", got)
+	}
+	if !env.Results[0].Truncated {
+		t.Fatal("oversized title: truncated = false, want true (the flag covers title as well as content)")
+	}
+	if env.Results[0].Content != "c" {
+		t.Fatalf("content %q, want the short content untouched", env.Results[0].Content)
+	}
+}
+
+func TestOversizedResultURLDroppedBeforeLimit(t *testing.T) {
+	// A url over 4096 runes is dropped by the usability rule before the
+	// limit is sliced: the oversized result consumes no slot.
+	s := testutil.Start(t)
+	oversized := "https://example.com/" + strings.Repeat("u", bodyFieldRunes)
+	fillers := testutil.Fill(10)
+	upstream := append([]testutil.Result{{Title: "oversized", URL: oversized, Content: "c", Engines: []string{"google"}}}, fillers...)
+	fixture := testutil.SearchBody("x", upstream, nil)
+	t.Logf("fixture: %d-rune url, %d-byte /search body, %d fillers", len([]rune(oversized)), len(fixture), len(fillers))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(fixture))
+	})
+
+	env := okDo(t, s.URL, search.Params{Query: "x", Limit: 10})
+
+	if len(env.Results) != len(fillers) {
+		t.Fatalf("%d results, want the %d fillers: the dropped result consumes no limit slot", len(env.Results), len(fillers))
+	}
+	for i, want := range fillers {
+		if env.Results[i].URL != want.URL || env.Results[i].Title != want.Title {
+			t.Fatalf("result %d = {%q, %d-rune url}, want the filler {%q, %q} in upstream order", i,
+				env.Results[i].Title, len([]rune(env.Results[i].URL)), want.Title, want.URL)
+		}
+	}
+}
+
+func TestPublishedPassesScalarsOnly(t *testing.T) {
+	// published is upstream "publishedDate" passed through as a JSON scalar
+	// only: a number and a short string survive, an array or an object is
+	// null.
+	s := testutil.Start(t)
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"query":"x","results":[`+
+			`{"title":"num","url":"https://example.com/num","content":"c","engines":["google"],"publishedDate":42},`+
+			`{"title":"str","url":"https://example.com/str","content":"c","engines":["google"],"publishedDate":"2024-01-02"},`+
+			`{"title":"arr","url":"https://example.com/arr","content":"c","engines":["google"],"publishedDate":[1,2]},`+
+			`{"title":"obj","url":"https://example.com/obj","content":"c","engines":["google"],"publishedDate":{"y":2024}}`+
+			`]}`)
+	})
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+
+	if len(env.Results) != 4 {
+		t.Fatalf("%d results, want 4", len(env.Results))
+	}
+	// The envelope's JSON is the contract: a scalar passes through as it
+	// arrived, an array or an object is null.
+	blob, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	var out struct {
+		Results []struct {
+			Published json.RawMessage `json:"published"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(blob, &out); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	want := []string{"42", `"2024-01-02"`, "null", "null"}
+	for i, w := range want {
+		got := string(out.Results[i].Published)
+		if got != w {
+			t.Fatalf("result %d published marshals as %s, want %s (a JSON scalar passes through; an array or object is null)", i, got, w)
+		}
+	}
+}
+
+func TestOversizedPublishedStringIsNull(t *testing.T) {
+	s := testutil.Start(t)
+	fixture := testutil.SearchBody("x", []testutil.Result{{
+		Title:         "t",
+		URL:           "https://example.com/x",
+		Content:       "c",
+		Engines:       []string{"google"},
+		PublishedDate: strings.Repeat("p", bodyFieldRunes),
+	}}, nil)
+	t.Logf("fixture: %d-rune published string, %d-byte /search body (under the 8 MiB cap)", bodyFieldRunes, len(fixture))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(fixture))
+	})
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+
+	if got := env.Results[0].Published; got != nil {
+		s, _ := got.(string)
+		t.Fatalf("an oversized published string stays a %T of %d runes, want null", got, len([]rune(s)))
+	}
+	if env.Results[0].Title != "t" || env.Results[0].Content != "c" {
+		t.Fatalf("result = {%q, %q}, want the rest of the result untouched", env.Results[0].Title, env.Results[0].Content)
+	}
+}
+
+func TestUnresponsiveEnginesEmittedWhole(t *testing.T) {
+	// 20 000 small entries are well under the 8 MiB body cap: the array is
+	// passed through whole, bounded by the body cap and not truncated by the
+	// stderr warning cap.
+	s := testutil.Start(t)
+	entries := make([][]string, 20000)
+	for i := range entries {
+		entries[i] = []string{fmt.Sprintf("engine%d", i), "Suspended"}
+	}
+	fixture := testutil.SearchBody("x", []testutil.Result{{Title: "t", URL: "https://example.com/x", Content: "c", Engines: []string{"google"}}}, entries)
+	t.Logf("fixture: %d unresponsive_engines entries, %d-byte /search body (under the 8 MiB cap)", len(entries), len(fixture))
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(fixture))
+	})
+
+	env := okDo(t, s.URL, search.Params{Query: "x"})
+
+	if len(env.UnresponsiveEngines) != len(entries) {
+		t.Fatalf("unresponsive_engines carries %d entries, want all %d (bounded by the body cap)", len(env.UnresponsiveEngines), len(entries))
 	}
 }

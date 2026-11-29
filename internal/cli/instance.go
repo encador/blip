@@ -24,9 +24,8 @@ const instanceUpUsage = `Usage:
 Start — or verify — the local instance and print its URL.
 
 Flags:
-      --runtime string  container runtime: auto, docker, podman or nerdctl (default auto)
       --image string    image ref (default the pinned build)
-      --url string      instance URL (overrides $BLIP_SEARXNG_URL and state)
+      --url string      instance URL (validated, not used by this command)
       --help            show this help
       --version         print build information
 `
@@ -39,8 +38,7 @@ const instanceDownUsage = `Usage:
 Stop and remove the local instance, delete its state and sweep leftovers.
 
 Flags:
-      --runtime string  container runtime: auto, docker, podman or nerdctl (default auto)
-      --url string      instance URL (overrides $BLIP_SEARXNG_URL and state)
+      --url string      instance URL (validated, not used by this command)
       --help            show this help
       --version         print build information
 `
@@ -54,7 +52,6 @@ func runInstanceUp(ctx context.Context, args []string, globalURL string, globalU
 	fs := pflag.NewFlagSet("instance up", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.SortFlags = false
-	runtimeName := fs.String("runtime", "auto", "container runtime: auto, docker, podman or nerdctl")
 	image := fs.String("image", "", "image ref")
 	url := fs.String("url", "", "instance URL")
 	help := fs.Bool("help", false, "show help")
@@ -94,19 +91,17 @@ func runInstanceUp(ctx context.Context, args []string, globalURL string, globalU
 	}
 
 	return instance.Up(ctx, instance.UpOptions{
-		Runtime: *runtimeName,
 		Image:   *image,
 		Backend: InstanceBackend,
 	}, stdout, stderr)
 }
 
 // runInstanceDown implements `blip instance down`, symmetric to up but with
-// down's flag set: --runtime and --url only, so an --image is an unknown flag.
+// down's flag set: --url only, so an --image is an unknown flag.
 func runInstanceDown(ctx context.Context, args []string, globalURL string, globalURLSet bool, stdout, stderr io.Writer) int {
 	fs := pflag.NewFlagSet("instance down", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.SortFlags = false
-	runtimeName := fs.String("runtime", "auto", "container runtime: auto, docker, podman or nerdctl")
 	url := fs.String("url", "", "instance URL")
 	help := fs.Bool("help", false, "show help")
 	version := fs.Bool("version", false, "print build information")
@@ -135,7 +130,6 @@ func runInstanceDown(ctx context.Context, args []string, globalURL string, globa
 	}
 
 	return instance.Down(ctx, instance.DownOptions{
-		Runtime: *runtimeName,
 		Backend: InstanceBackend,
 	}, stdout, stderr)
 }
