@@ -25,7 +25,7 @@ Start — or verify — the local instance and print its URL.
 
 Flags:
       --image string    image ref (default the pinned build)
-      --url string      instance URL (overrides $BLIP_SEARXNG_URL and state)
+      --url string      instance URL (validated, not used by this command)
       --help            show this help
       --version         print build information
 `
@@ -38,7 +38,7 @@ const instanceDownUsage = `Usage:
 Stop and remove the local instance, delete its state and sweep leftovers.
 
 Flags:
-      --url string      instance URL (overrides $BLIP_SEARXNG_URL and state)
+      --url string      instance URL (validated, not used by this command)
       --help            show this help
       --version         print build information
 `

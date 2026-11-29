@@ -709,3 +709,90 @@ func TestInstanceDownCLISuccess(t *testing.T) {
 		t.Fatalf("labelled containers %v survived down", ids)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Task 8 of architect job 0221 (DESIGN §9, revised 2026-11-28): the stale
+// record a failed up must delete, and the --url help text on both commands.
+// ---------------------------------------------------------------------------
+
+// Case 2, the CLI composition: a failed up whose recorded container is gone
+// deletes instance.json, and search in the same isolated environment — no
+// BLIP_SEARXNG_URL — then answers the honest exit-4 no_url hint instead of
+// dialling the dead URL the stale record named.
+func TestInstanceFailedUpLeavesSearchUnconfigured(t *testing.T) {
+	testCLIIsolate(t)
+	// The stale record: the backend does not know the id it names, so the
+	// failed up must not leave it behind.
+	if err := state.Save(testCLIStatePath(t), state.Instance{
+		URL:         "http://127.0.0.1:1",
+		ContainerID: "gone-1",
+		Backend:     "fake",
+		Version:     cliDefaultImage,
+		StartedAt:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("write the stale state record: %v", err)
+	}
+	fake := &runtime.Fake{}
+	fake.Fail("pull", errors.New("registry unreachable"))
+	testCLIWithBackend(t, fake)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "instance", "up")
+	testCLIWantError(t, code, out.String(), errb.String(), 4, "pull_failed")
+
+	if _, err := os.Stat(testCLIStatePath(t)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s survived a failed up whose recorded container is gone (stat err %v); search would resolve its dead URL", testCLIStatePath(t), err)
+	}
+
+	// No BLIP_SEARXNG_URL (isolate scrubbed it) and no record: nothing is
+	// configured, so search must say so rather than dial a dead URL.
+	var searchOut, searchErr bytes.Buffer
+	searchCode := runCLI(t, &searchOut, &searchErr, "search", "test", "query")
+	message := testCLIWantError(t, searchCode, searchOut.String(), searchErr.String(), 4, "no_url")
+	for _, want := range []string{"no SearXNG instance configured", "BLIP_SEARXNG_URL", "blip instance up"} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("no_url message %q does not carry the hint's %q", message, want)
+		}
+	}
+}
+
+// Case 6: both commands' help text describes --url as validated and not used
+// — the flag is checked where it is passed and otherwise ignored.
+func TestInstanceURLFlagHelpSaysValidatedNotUsed(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "up", args: []string{"instance", "up", "--help"}},
+		{name: "down", args: []string{"instance", "down", "--help"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testCLIIsolate(t)
+			testCLIWithBackend(t, &runtime.Fake{})
+
+			var out, errb bytes.Buffer
+			code := runCLI(t, &out, &errb, tc.args...)
+			if code != 0 {
+				t.Fatalf("instance %s --help: exit %d, want 0; stderr %q", tc.name, code, errb.String())
+			}
+			text := out.String()
+			line := ""
+			for _, candidate := range strings.Split(text, "\n") {
+				if strings.Contains(candidate, "--url") {
+					line = candidate
+					break
+				}
+			}
+			if line == "" {
+				t.Fatalf("instance %s --help does not describe --url: %q", tc.name, text)
+			}
+			lowered := strings.ToLower(line)
+			for _, want := range []string{"validated", "not used"} {
+				if !strings.Contains(lowered, want) {
+					t.Fatalf("instance %s --help's --url line %q does not describe the flag as %q: %q", tc.name, line, want, text)
+				}
+			}
+		})
+	}
+}

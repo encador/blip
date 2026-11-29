@@ -29,7 +29,7 @@ type DownOptions struct {
 // sweeps labelled leftovers, returning the process exit code. stdout stays
 // empty; one plain-text line per mutation goes to stderr, in `up`'s wording.
 func Down(ctx context.Context, opts DownOptions, stdout, stderr io.Writer) int {
-	lock, err := acquireLock()
+	lock, err := acquireLock(ctx)
 	if err != nil {
 		return failAs(stderr, exitFailure, codeRuntimeError, err.Error())
 	}
