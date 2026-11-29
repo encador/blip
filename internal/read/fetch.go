@@ -13,8 +13,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/encador/blip/internal/egress"
 )
@@ -183,7 +185,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 			}
 			referer = ""
 			if sameOrigin(u, next) {
-				referer = u.String()
+				referer = strippedURLName(u)
 			}
 			u = next
 			continue
@@ -254,11 +256,57 @@ func targetName(u *url.URL) string {
 // finalURLName renders the URL after the chain for FetchResult.FinalURL:
 // the URL with its userinfo stripped and everything else intact — path,
 // query and fragment. A fragment is informational and never transmitted,
-// but final_url reports the URL as it was named.
+// but final_url reports the URL as it was named. The same-origin Referer
+// uses the same credential-free rendering.
 func finalURLName(u *url.URL) string {
+	return strippedURLName(u)
+}
+
+// strippedURLName renders u with its userinfo removed and everything else
+// intact: the one credential-free rendering shared by final_url and the
+// same-origin Referer, so a bearer token in userinfo never reaches either.
+func strippedURLName(u *url.URL) string {
 	c := *u
 	c.User = nil
 	return c.String()
+}
+
+// StripUserinfo returns raw with its userinfo removed, the payload's
+// credential-free url (DESIGN §7). The userinfo is cut out of the raw text
+// rather than re-rendered through url.String(), which would re-escape a path
+// the caller spelled differently: the named URL is echoed as named, with
+// exactly the user:pw@ part removed and every other byte intact. A URL that
+// carries no userinfo is returned verbatim. Input that does not parse is
+// returned unchanged; the CLI layer has already refused an unusable URL, so
+// there is nothing safe to render.
+func StripUserinfo(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	if u.User == nil {
+		return raw
+	}
+
+	// The raw authority runs from after "://" to the first '/', '?' or '#';
+	// the userinfo inside it ends at the last '@' (a literal '@' in the
+	// userinfo must be escaped, so the last one is the delimiter). Without
+	// "://" there is no authority to cut, so the input is left as parsed.
+	schemeEnd := strings.Index(raw, "://")
+	if schemeEnd < 0 {
+		return raw
+	}
+	authStart := schemeEnd + len("://")
+	authEnd := len(raw)
+	if i := strings.IndexAny(raw[authStart:], "/?#"); i >= 0 {
+		authEnd = authStart + i
+	}
+	authority := raw[authStart:authEnd]
+	at := strings.LastIndex(authority, "@")
+	if at < 0 {
+		return raw
+	}
+	return raw[:authStart] + authority[at+1:] + raw[authEnd:]
 }
 
 // badLocationRefusal is the one refusal for a Location that does not parse or
@@ -272,16 +320,60 @@ func badLocationRefusal(cur *url.URL) *Error {
 }
 
 // isBadLocationError reports whether err is net/http's refusal of a redirect
-// whose Location header does not parse. The client parses Location before it
-// consults CheckRedirect, so the response never reaches Fetch; the error is
-// the only signal, and its text (which carries the raw header) is matched,
-// never surfaced.
+// whose Location header does not parse or cannot be put on the wire. The
+// client parses Location before it consults CheckRedirect, so the response
+// never reaches Fetch; the error is the only signal, and its text (which
+// carries the raw header) is matched, never surfaced.
+//
+// Two shapes are the same refusal: blip's own parse failure ("failed to parse
+// Location header …", the tab case) and the transport's rejection of the
+// header line before parsing ("malformed MIME header line: …", the DEL/NUL
+// case, wrapped in a broken-connection error). The MIME error quotes the raw
+// line, and net/textproto canonicalizes a valid header name in place but
+// leaves a noCanon one (a space before the colon) as written, so the name is
+// compared up to its colon, case-insensitively and with noCanon's spaces
+// tolerated. Only a malformed *Location* line is this refusal: a malformed
+// other header breaks the response before any redirect exists to refuse, so
+// it stays the transport failure.
 func isBadLocationError(err error) bool {
 	var uerr *url.Error
 	if !errors.As(err, &uerr) || uerr.Err == nil {
 		return false
 	}
-	return strings.HasPrefix(uerr.Err.Error(), "failed to parse Location header ")
+	msg := uerr.Err.Error()
+	return strings.HasPrefix(msg, "failed to parse Location header ") || isMalformedLocationLine(msg)
+}
+
+// mimeErrorPrefix introduces net/textproto's malformed-header error, whose
+// quoted line follows it.
+const mimeErrorPrefix = `malformed MIME header line: "`
+
+// isMalformedLocationLine reports whether msg carries a malformed MIME header
+// line whose header name is Location, whatever its case and whatever trailing
+// bytes the name carries. The line is %q-quoted through to the end of the
+// message, so unquoting restores the raw line: a real tab, DEL or NUL in the
+// name comes back as that byte rather than as its escape shape. Cutting the
+// raw line at its first colon and trimming the trailing spaces and control
+// bytes leaves the name as written before the noCanon space or the byte that
+// made the line malformed.
+func isMalformedLocationLine(msg string) bool {
+	i := strings.Index(msg, mimeErrorPrefix)
+	if i < 0 {
+		return false
+	}
+	// The prefix ends with the opening quote; Unquote needs both quotes.
+	line, err := strconv.Unquote(msg[i+len(mimeErrorPrefix)-1:])
+	if err != nil {
+		return false
+	}
+	name, _, ok := strings.Cut(line, ":")
+	if !ok {
+		return false
+	}
+	name = strings.TrimRightFunc(name, func(r rune) bool {
+		return r == ' ' || unicode.IsControl(r)
+	})
+	return strings.EqualFold(name, "location")
 }
 
 // isRedirect reports whether status is a redirect Fetch follows.

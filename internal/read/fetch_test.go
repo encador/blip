@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/encador/blip/internal/read"
 )
@@ -1063,4 +1064,249 @@ func TestFetchNegotiatesHTTP2(t *testing.T) {
 	}
 	// The same pinned browser set over h2.
 	assertReadHeaders(t, "h2 request", headersOf(t, p, 0), "")
+}
+
+// Cases frozen by job 0256 (architect 0221 task 5): the read-level twins
+// of the guard, credentials stripped from Referer and payload, and
+// control-byte Locations.
+
+func TestFetchRefusesPinnedNonPublicSet(t *testing.T) {
+	// Without allowPrivate the read-level code is blocked_target; with
+	// it the dial is attempted and the code is the transport failure
+	// unreachable, never blocked_target.
+	for _, host := range []string{"100.64.0.1", "100.100.100.200"} {
+		raw := "http://" + host + "/"
+
+		t.Run(host+"/without-allow", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+			defer cancel()
+			f, err := read.NewFetcher(false, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, ferr := f.Fetch(ctx, raw)
+			rerr := fetchErr(t, ferr)
+			if rerr.Code != read.CodeBlockedTarget {
+				t.Fatalf("code %q, want blocked_target for %s without allowPrivate", rerr.Code, host)
+			}
+		})
+
+		t.Run(host+"/with-allow", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+			defer cancel()
+			f, err := read.NewFetcher(true, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, ferr := f.Fetch(ctx, raw)
+			rerr := fetchErr(t, ferr)
+			if rerr.Code == read.CodeBlockedTarget {
+				t.Fatalf("allowPrivate must permit the %s dial, got blocked_target: %v", host, rerr)
+			}
+			if rerr.Code != read.CodeUnreachable {
+				t.Fatalf("code %q, want unreachable (the dial was attempted)", rerr.Code)
+			}
+		})
+	}
+}
+
+func TestFetchStripsUserinfoFromSameOriginReferer(t *testing.T) {
+	// A credentialed named URL redirected same-origin: the hop's Referer
+	// is the userinfo-stripped URL, and final_url is stripped as well.
+	p := &probe{body: []byte("ok")}
+	srv := httptest.NewServer(p)
+	defer srv.Close()
+	p.next = srv.URL + "/hop2"
+
+	raw := strings.Replace(srv.URL, "http://", "http://user:sekret@", 1) + "/start"
+	f := mustFetcher(t, srv.URL+"/start")
+	res, ferr := f.Fetch(context.Background(), raw)
+	if ferr != nil {
+		t.Fatalf("a same-origin credentialed hop must be followed: %v", ferr)
+	}
+	if res.FinalURL != srv.URL+"/hop2" {
+		t.Fatalf("final_url %q, want %q", res.FinalURL, srv.URL+"/hop2")
+	}
+	if atomic.LoadInt64(&p.hits) != 2 {
+		t.Fatalf("hits %d, want 2", p.hits)
+	}
+	want := srv.URL + "/start"
+	assertReadHeaders(t, "same-origin hop", headersOf(t, p, 1), want)
+	if ref, _ := p.referer.Load().(string); ref != want {
+		t.Fatalf("same-origin hop must carry Referer %q, got %q", want, ref)
+	}
+	if strings.Contains(headersOf(t, p, 1).Get("Referer"), "sekret") {
+		t.Fatal("the hop's Referer must not carry the named URL's credentials")
+	}
+}
+
+// controlByteLocationServer serves one raw redirect whose Location carries
+// control bytes. net/http's own response writer refuses to put a control
+// byte on the wire, so the fixture writes the response bytes itself.
+func controlByteLocationServer(t *testing.T, location string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				c.Read(buf)
+				fmt.Fprintf(c, "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", location)
+			}(conn)
+		}
+	}()
+	return "http://" + ln.Addr().String() + "/a"
+}
+
+// lowercaseControlByteLocationServer is controlByteLocationServer with the
+// header name written lowercase: a header name is case-insensitive, so the
+// same refusal must follow whatever the case of the name on the wire.
+func lowercaseControlByteLocationServer(t *testing.T, location string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				c.Read(buf)
+				fmt.Fprintf(c, "HTTP/1.1 302 Found\r\nlocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", location)
+			}(conn)
+		}
+	}()
+	return "http://" + ln.Addr().String() + "/a"
+}
+
+// rawHeaderLineServer serves one raw redirect whose whole header line is
+// written verbatim. net/textproto's noCanon path (a space before the colon,
+// go.dev/issue/34540) keeps the header name as written on the wire, so the
+// fixture must be able to name a header the response writer would refuse.
+func rawHeaderLineServer(t *testing.T, line string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				c.Read(buf)
+				fmt.Fprintf(c, "HTTP/1.1 302 Found\r\n%s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", line)
+			}(conn)
+		}
+	}()
+	return "http://" + ln.Addr().String() + "/a"
+}
+
+func TestFetchControlByteLocationRefused(t *testing.T) {
+	// Every row must carry its own wantCode (redirect_blocked unless the
+	// row says otherwise), name the referring URL, and echo neither the raw
+	// control byte nor the header's host. The tab row is
+	// the unchanged shape; DEL and NUL are green today on the capital
+	// header name (the transport rejects the line and the classifier
+	// matches that shape); the lowercase rows pin that the header name's
+	// case is irrelevant to the refusal. The raw-line rows pin the
+	// noCanon shape (a space before the colon), where the name reaches the
+	// classifier as written: a malformed Location line is still the
+	// refusal, a malformed non-Location line is not (there is no Location
+	// to refuse, so the response is simply unreachable). The tab-name-del
+	// row has a real tab in the name, which noCanon cannot keep on the
+	// wire: textproto rejects the line and %q-quotes the tab as the two
+	// characters `\t`, so the name the classifier sees is not the name on
+	// the wire and the refusal must match it anyway. The round-4 rows take
+	// one representative per remaining escape shape: del-name-del is a
+	// lowercase name carrying a DEL (quoted `location\x7f`) and
+	// space-tab-name-del is a space before a real tab (quoted
+	// "Location \t", whose trailing space stays after the quoted tab is
+	// cut). Both are unreachable today: the compared name is neither
+	// "location" nor "Location ". The backslash-t-name-del row spells the
+	// name's `\t` as the two characters backslash and t, not a real tab: the
+	// unquoted name keeps the backslash, so it is not Location either and the
+	// response stays unreachable, where an escape-matching classifier would
+	// read the pair as a tab and refuse.
+	cases := []struct {
+		name      string
+		location  string
+		lowercase bool
+		rowByte   string
+		rawLine   string
+		wantCode  string
+	}{
+		{"tab", "http://attacker.invalid\t/x", false, "", "", ""},
+		{"del", "http://attacker.invalid\x7f/x", false, "", "", ""},
+		{"nul", "http://attacker.invalid\x00/x", false, "", "", ""},
+		{"ctrl-0x01", "http://attacker.invalid\x01/x", false, "\x01", "", ""},
+		{"lowercase-del", "http://attacker.invalid\x7f/x", true, "", "", ""},
+		{"lowercase-tab", "http://attacker.invalid\t/x", true, "", "", ""},
+		{"space-name-del", "", false, "", "Location : http://attacker.invalid\x7f/x", ""},
+		{"lower-space-nul", "", false, "", "location : http://attacker.invalid\x00/x", ""},
+		{"tab-name-del", "", false, "", "Location\t: http://attacker.invalid\x7f/x", ""},
+		{"del-name-del", "", false, "", "location\x7f: http://attacker.invalid\x7f/x", ""},
+		{"space-tab-name-del", "", false, "", "Location \t: http://attacker.invalid\x7f/x", ""},
+		{"other-header-del", "", false, "", "X-Where: http://attacker.invalid\x7f/x", read.CodeUnreachable},
+		{"backslash-t-name-del", "", false, "", "Location\\t: http://attacker.invalid\x7f/x", read.CodeUnreachable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srvURL := controlByteLocationServer(t, tc.location)
+			if tc.lowercase {
+				srvURL = lowercaseControlByteLocationServer(t, tc.location)
+			}
+			if tc.rawLine != "" {
+				srvURL = rawHeaderLineServer(t, tc.rawLine)
+			}
+			f := mustFetcher(t, srvURL)
+			_, ferr := f.Fetch(context.Background(), srvURL)
+			rerr := fetchErr(t, ferr)
+			wantCode := tc.wantCode
+			if wantCode == "" {
+				wantCode = read.CodeRedirectBlocked
+			}
+			if rerr.Code != wantCode {
+				t.Fatalf("code %q, want %q", rerr.Code, wantCode)
+			}
+			if !strings.Contains(rerr.Message, srvURL) {
+				t.Fatalf("the message must name the referring URL %q, got %q", srvURL, rerr.Message)
+			}
+			if tc.wantCode == read.CodeUnreachable && !strings.Contains(rerr.Message, "the request failed") {
+				t.Fatalf("a malformed non-Location header must surface as the transport failure, got %q", rerr.Message)
+			}
+			echoed := []string{"\t", "\x7f", "\x00", "attacker.invalid"}
+			if tc.rowByte != "" {
+				echoed = append(echoed, tc.rowByte)
+			}
+			for _, raw := range echoed {
+				if strings.Contains(rerr.Target, raw) {
+					t.Fatalf("Target must not echo the raw Location, got %q", rerr.Target)
+				}
+				if strings.Contains(rerr.Message, raw) {
+					t.Fatalf("Message must not echo the raw Location, got %q", rerr.Message)
+				}
+			}
+		})
+	}
 }

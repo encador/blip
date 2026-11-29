@@ -40,7 +40,7 @@ Read flags:
   --section <id|heading>  one section by id or heading text; repeatable
   --for <query>           rank passages against the query
   --links                 main-content links only
-  --allow-private         permit loopback/private/link-local targets
+  --allow-private         permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)
 
 The view flags --outline, --section, --for and --links are mutually
 exclusive: any two truthy views in one call is exit 2, an explicitly
@@ -66,7 +66,7 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 	help := fs.Bool("help", false, "show help")
 	version := fs.Bool("version", false, "print build information")
 	maxChars := fs.Int("max-chars", 20000, "output cap in characters")
-	allowPrivate := fs.Bool("allow-private", false, "permit loopback/private/link-local targets")
+	allowPrivate := fs.Bool("allow-private", false, "permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)")
 	outline := fs.Bool("outline", false, "only the heading outline")
 	sections := fs.StringArray("section", nil, "one section by id or heading text; repeatable")
 	forQuery := fs.String("for", "", "rank passages against the query")
@@ -124,7 +124,11 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 	single := len(urls) == 1
 	entries := make([]any, 0, len(urls))
 	produced := 0
-	for _, named := range urls {
+	for _, raw := range urls {
+		// One credential-free name feeds the fetch, the extraction and the
+		// payload (DESIGN §7): the stripped URL is what the caller named,
+		// and no userinfo reaches stdout, stderr or the Referer.
+		named := read.StripUserinfo(raw)
 		doc, rerr := readOne(ctx, fetcher, named, view, *maxChars)
 		if rerr != nil {
 			if single {

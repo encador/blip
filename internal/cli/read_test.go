@@ -1542,3 +1542,200 @@ func TestReadOutlineMaxCharsZeroIsDefault(t *testing.T) {
 		t.Fatalf("content %q, want the outline-entry marker", c)
 	}
 }
+
+// Cases frozen by job 0256 (architect 0221 task 5): the CLI-level guard
+// refusal and the payload's userinfo-stripped url.
+
+func TestReadRefusesPinnedNonPublicTarget(t *testing.T) {
+	// Today the CGNAT literal reaches the dial and answers exit 4
+	// unreachable; the guard must refuse it as blocked_target (exit 2).
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "http://100.64.0.1/")
+	if code != 2 {
+		t.Fatalf("read: exit code %d, want 2", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a single-URL guard refusal writes nothing to stdout, got %q", out.String())
+	}
+	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+	if errCode != "blocked_target" {
+		t.Fatalf("error code %q, want blocked_target", errCode)
+	}
+}
+
+func TestReadPayloadURLNameVerbatim(t *testing.T) {
+	// The named URL carries no userinfo: stripping leaves it exactly as
+	// written, so the payload's url is the caller's spelling rather than a
+	// re-rendering through url.String(). Today a non-ASCII path reaches
+	// the payload percent-encoded (/Café-Menu becomes /Caf%C3%A9-Menu).
+	page := readPage(t, readBodyPage) + "/Café-Menu"
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", page)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0", code)
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	if arr[0]["url"] != page {
+		t.Fatalf("url %v, want the named URL verbatim %q", arr[0]["url"], page)
+	}
+}
+
+func TestReadStripsUserinfoFromPayload(t *testing.T) {
+	// A successful single-URL read of a credentialed loopback URL: the
+	// payload's url and final_url are both stripped, and no credential
+	// reaches stdout or stderr. Today the payload's url echoes it.
+	page := readPage(t, readBodyPage)
+
+	t.Run("single-success", func(t *testing.T) {
+		raw := strings.Replace(page, "http://", "http://user:sekret@", 1)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "read", "--allow-private", raw)
+		if code != 0 {
+			t.Fatalf("read: exit code %d, want 0", code)
+		}
+		if strings.Contains(out.String(), "sekret") {
+			t.Fatalf("stdout must not carry the named URL's credentials: %q", out.String())
+		}
+		if strings.Contains(errb.String(), "sekret") {
+			t.Fatalf("stderr must not carry the named URL's credentials: %q", errb.String())
+		}
+		arr := decodeReadArray(t, out.String())
+		if len(arr) != 1 {
+			t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+		}
+		if arr[0]["url"] != page {
+			t.Fatalf("url %v, want the userinfo-stripped %q", arr[0]["url"], page)
+		}
+		if arr[0]["final_url"] != page {
+			t.Fatalf("final_url %v, want the userinfo-stripped %q", arr[0]["final_url"], page)
+		}
+	})
+
+	t.Run("multi-failure-entry", func(t *testing.T) {
+		// A failing credentialed URL beside a live one: the failure
+		// entry's url is stripped too.
+		dead := deadURL(t)
+		deadRaw := strings.Replace(dead, "http://", "http://user:sekret@", 1)
+
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "read", "--allow-private", page, deadRaw)
+		if code != 0 {
+			t.Fatalf("read with one live URL: exit code %d, want 0", code)
+		}
+		if strings.Contains(out.String(), "sekret") {
+			t.Fatalf("stdout must not carry the failing URL's credentials: %q", out.String())
+		}
+		if strings.Contains(errb.String(), "sekret") {
+			t.Fatalf("stderr must not carry the failing URL's credentials: %q", errb.String())
+		}
+		multi := decodeReadArray(t, out.String())
+		if len(multi) != 2 {
+			t.Fatalf("every URL is an entry, got %d", len(multi))
+		}
+		if multi[1]["url"] != dead {
+			t.Fatalf("failure entry url %v, want the userinfo-stripped %q", multi[1]["url"], dead)
+		}
+		e, ok := multi[1]["error"].(map[string]any)
+		if !ok || e["code"] != "unreachable" {
+			t.Fatalf("the failed entry must carry an unreachable error, got %v", multi[1])
+		}
+	})
+}
+
+func TestReadStripsUserinfoKeepsPathVerbatim(t *testing.T) {
+	// A credentialed named URL whose path is non-ASCII: the payload's url
+	// is the named URL with exactly "user:pw@" removed and everything else
+	// verbatim, so the path stays /Café-Menu rather than the re-escaped
+	// /Caf%C3%A9-Menu, and no credential reaches stdout or stderr. Today
+	// stripping re-renders the URL through url.String() and the path is
+	// percent-encoded.
+	page := readPage(t, readBodyPage) + "/Café-Menu"
+	raw := strings.Replace(page, "http://", "http://user:pw@", 1)
+	want := strings.Replace(raw, "user:pw@", "", 1)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", raw)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0", code)
+	}
+	if strings.Contains(out.String(), "user:pw@") {
+		t.Fatalf("stdout must not carry the named URL's credentials: %q", out.String())
+	}
+	if strings.Contains(errb.String(), "user:pw@") {
+		t.Fatalf("stderr must not carry the named URL's credentials: %q", errb.String())
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	if arr[0]["url"] != want {
+		t.Fatalf("url %v, want the named URL with exactly \"user:pw@\" removed %q", arr[0]["url"], want)
+	}
+}
+
+// Cases frozen by job 0266 (round 4): the textual userinfo cut's own
+// boundary rules.
+
+func TestReadStripsUserinfoKeepsAtOutsideAuthority(t *testing.T) {
+	// The cut removes the authority's userinfo only: an '@' after the first
+	// '/', '?' or '#' belongs to the path, query or fragment and survives,
+	// alongside the verbatim non-ASCII path.
+	page := readPage(t, readBodyPage) + "/Café-Menu"
+	raw := strings.Replace(page, "http://", "http://user:pw@", 1) + "?to=a@b#f@g"
+	want := strings.Replace(raw, "user:pw@", "", 1)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", raw)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0", code)
+	}
+	if strings.Contains(out.String(), "user:pw@") {
+		t.Fatalf("stdout must not carry the named URL's credentials: %q", out.String())
+	}
+	if strings.Contains(errb.String(), "user:pw@") {
+		t.Fatalf("stderr must not carry the named URL's credentials: %q", errb.String())
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	if arr[0]["url"] != want {
+		t.Fatalf("url %v, want the named URL with exactly \"user:pw@\" removed and the query and fragment intact %q", arr[0]["url"], want)
+	}
+}
+
+func TestReadStripsUserinfoCutsAtLastAt(t *testing.T) {
+	// A second '@' inside the userinfo: net/url treats the last '@' of the
+	// authority as the delimiter, so the cut removes everything before it
+	// and neither the password nor the host-like userinfo tail survives.
+	page := readPage(t, readBodyPage)
+	host := strings.TrimPrefix(page, "http://")
+	raw := "http://user:pw@evil@" + host + "/x"
+	want := "http://" + host + "/x"
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", raw)
+	if code != 0 {
+		t.Fatalf("read: exit code %d, want 0", code)
+	}
+	for _, credential := range []string{"pw", "evil"} {
+		if strings.Contains(out.String(), credential) {
+			t.Fatalf("stdout must not carry %q from the userinfo: %q", credential, out.String())
+		}
+		if strings.Contains(errb.String(), credential) {
+			t.Fatalf("stderr must not carry %q from the userinfo: %q", credential, errb.String())
+		}
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	if arr[0]["url"] != want {
+		t.Fatalf("url %v, want the cut at the last '@' %q", arr[0]["url"], want)
+	}
+}
