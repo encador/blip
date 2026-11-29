@@ -4235,6 +4235,896 @@ func TestExtractContentTypeMarkdownSectionHeadingOverCap(t *testing.T) {
 	}
 }
 
+// --- M9 passthrough truths (drafter job 0231, runner 0230; architect 0221
+// task 2; DESIGN §7 content-types block, revised 2026-11-28). The verbatim
+// branch owed four truths the 2026-11-28 verification runs measured missing:
+// a text/plain body shaped like a raw markdown file (the GitHub-raw class)
+// reaches the section model through a conservative sniff, the passthrough
+// decode honours the declared charset parameter only - no HTML meta prescan,
+// no windows-1252 fallback, a leading BOM stripped - and a Content-Type that
+// is not one `type/subtype` token is unrecognized and keeps the HTML
+// pipeline. Every fixture was measured through the real read.Extract /
+// read.ExtractView before pinning: the pre-fix measurement sits on each
+// case, the post-fix numbers on each pin. ---
+
+// githubRawMarkdownBody is case 1's fixture: a rootless.md-shaped release
+// note served text/plain - three ATX headings at two levels, prose under
+// each, and one fenced shell block whose own first line opens with "# " and
+// is not a heading. 477 runes measured. Served as text/markdown the same
+// body measures outline [release-checklist 1 136, preparing-the-branch 2
+// 224, publishing-the-notes 2 112], and the publishing section's chunk 112
+// runes (113 with the payload's newline). Pre-fix, read through the verbatim
+// branch, text/plain emits the same 477 runes of content with outline [].
+const githubRawMarkdownBody = "# Release checklist\n\n" +
+	"The checklist below covers the short release of the read command and the checks an operator runs before tagging it.\n\n" +
+	"## Preparing the branch\n\n" +
+	"Tag from the branch tip after the gate passes, and record the commit hash in the release note.\n\n" +
+	"```sh\n" +
+	"# this comment line sits inside the fence and is not a heading\n" +
+	"go build ./... && go vet ./...\n" +
+	"```\n\n" +
+	"## Publishing the notes\n\n" +
+	"Publish the notes from the same commit and link the measurement table the run produced.\n"
+
+// githubRawPublishingChunk is the publishing section's chunk as splitSections
+// produces it - the heading line through to the body's end, trimmed - and the
+// chunk plus the payload's newline is the section view's whole content.
+const githubRawPublishingChunk = "## Publishing the notes\n\nPublish the notes from the same commit and link the measurement table the run produced."
+
+func TestExtractContentTypePlainMarkdownSniff(t *testing.T) {
+	// Case 1: a text/plain body that passes the conservative markdown sniff -
+	// ATX headings plus a fence - feeds the markdown branch, so the
+	// GitHub-raw class carries a section model. Measured pre-fix, the same
+	// body yields outline [] (the verbatim branch), which is the empty
+	// outline PLAN M8's acceptance line contradicted.
+	doc, err := read.Extract("http://example.org/notes.md", pageResult(githubRawMarkdownBody, "text/plain; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a sniffed text/plain body must extract: %v", err)
+	}
+	// The "# " line inside the fence is not a fourth heading: the fence is
+	// atomic, so exactly the body's three real headings reach the outline.
+	want := []read.Section{
+		{ID: "release-checklist", Level: 1, Title: "Release checklist", Chars: 136},
+		{ID: "preparing-the-branch", Level: 2, Title: "Preparing the branch", Chars: 224},
+		{ID: "publishing-the-notes", Level: 2, Title: "Publishing the notes", Chars: 112},
+	}
+	if len(doc.Outline) != len(want) {
+		t.Fatalf("outline %v, want the body's three ATX headings %v: a sniffed text/plain body carries the markdown section model", doc.Outline, want)
+	}
+	for i := range want {
+		if doc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		}
+	}
+	if doc.ContentType != "text/plain; charset=utf-8" {
+		t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+	}
+	if doc.Title != "" || doc.Lang != "" {
+		t.Fatalf("title %q / lang %q, want both empty: a passthrough body has no document metadata", doc.Title, doc.Lang)
+	}
+	checkBodyVerbatim(t, doc, githubRawMarkdownBody)
+
+	// --section addresses a sniffed heading id and returns that section's
+	// prose verbatim, unescaped - the markdown branch's own output.
+	sec := contentTypedSectionView(t, githubRawMarkdownBody, "text/plain; charset=utf-8", []string{"publishing-the-notes"}, 0)
+	if len(sec.Sections) != 1 || sec.Sections[0] != want[2] {
+		t.Fatalf("sections %v, want the one publishing-the-notes entry with the measured 112-rune chunk", sec.Sections)
+	}
+	if sec.Content != githubRawPublishingChunk+"\n" {
+		t.Fatalf("content %q, want the publishing section verbatim %q", sec.Content, githubRawPublishingChunk+"\n")
+	}
+
+	// --for answers from the same section model, its passage reported under
+	// the section entry it sits in.
+	forDoc, err := read.ExtractView("http://example.org/notes.md", pageResult(githubRawMarkdownBody, "text/plain; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "measurement table"}, 0)
+	if err != nil {
+		t.Fatalf("a sniffed text/plain body must answer --for: %v", err)
+	}
+	if len(forDoc.Sections) != 1 || forDoc.Sections[0] != want[2] {
+		t.Fatalf("sections %v, want the matched passage's publishing-the-notes parent entry", forDoc.Sections)
+	}
+	if forDoc.Content != githubRawPublishingChunk+"\n" {
+		t.Fatalf("content %q, want the passage carrying its heading line %q", forDoc.Content, githubRawPublishingChunk+"\n")
+	}
+}
+
+// plainSingleHashBody is case 2's fixture: three prose lines whose first
+// opens with "# ", no fence and no second heading, 153 runes measured.
+const plainSingleHashBody = "# plain opening line stays data\n" +
+	"Second line of prose names the endpoint and the flag it takes.\n" +
+	"Third line closes the note with a pointer to the runbook.\n"
+
+func TestExtractContentTypePlainSingleHashVerbatim(t *testing.T) {
+	// Case 2: the conservative sniff's negative. One ATX heading line with no
+	// fence and no second heading stays verbatim passthrough - the body's
+	// "# " line is data, the outline is empty, and the title and lang stay
+	// empty. Measured green on the untouched tree (the verbatim branch emits
+	// it as written) and green under the contract, which refuses to sniff it.
+	if !strings.HasPrefix(plainSingleHashBody, "# ") {
+		t.Fatalf("fixture %q must open with the one \"# \" line the case names", shortContent(plainSingleHashBody))
+	}
+	if strings.Contains(plainSingleHashBody, "```") || strings.Contains(plainSingleHashBody, "~~~") {
+		t.Fatalf("fixture %q carries a fence: the negative case must have none", shortContent(plainSingleHashBody))
+	}
+	if strings.Count(plainSingleHashBody, "\n# ") != 0 {
+		t.Fatalf("fixture %q carries a second \"# \" line: the negative case has exactly one", shortContent(plainSingleHashBody))
+	}
+	doc, err := read.Extract("http://example.org/note", pageResult(plainSingleHashBody, "text/plain; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a text/plain prose body must extract: %v", err)
+	}
+	checkBodyVerbatim(t, doc, plainSingleHashBody)
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: prose with one leading \"# \" line and no fence is not markdown", doc.Outline)
+	}
+	if doc.Title != "" || doc.Lang != "" {
+		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
+	}
+	if doc.ContentType != "text/plain; charset=utf-8" {
+		t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+	}
+}
+
+// markdownMetaCharsetBody is case 3's fixture: a text/markdown body served
+// with NO charset parameter (Content-Type exactly "text/markdown") whose prose
+// carries é, ï and a CJK run (日本語) and whose fenced html sample carries a
+// <meta charset="windows-1252"> declaration. Measured pre-fix, with no
+// parameter the decode runs the HTML meta prescan: the fence's declaration
+// wins and the body arrives mojibaked - "cafÃ©", "naÃ¯ve", "æ—¥æœ¬èªž",
+// 186 runes, the encoding-notes chunk 106 runes - which is the F2 defect this
+// case pins. Post-fix (UTF-8 strict, no prescan) the same body is 178 runes
+// with outline [encoding-notes 1 98, a-sample-that-looks-like-markup 2 77].
+// The declared-parameter variant ("text/markdown; charset=utf-8") is green
+// on both sides: the parameter decides the decode, the prescan is never
+// reached.
+const markdownMetaCharsetBody = "# Encoding notes\n\n" +
+	"The page keeps its accented prose intact: café, naïve and 日本語 all stay readable.\n\n" +
+	"## A sample that looks like markup\n\n" +
+	"```html\n" +
+	"<meta charset=\"windows-1252\">\n" +
+	"```\n"
+
+func TestExtractContentTypeMarkdownMetaCharset(t *testing.T) {
+	// Case 3: no HTML charset semantics - meta prescan, windows-1252
+	// fallback - ever run on a passthrough body. With no charset parameter
+	// the decode is UTF-8 strict, so a meta declaration inside a code sample
+	// is data; a declared parameter is honoured and decides the decode.
+	// Measured pre-fix, the undeclared header runs the prescan and yields the
+	// mojibake (186 runes) - the red half; the declared header already wins
+	// today through charset.NewReader and stays green under the contract's
+	// charset.NewReaderLabel. Both subtests pin the contract's outcome.
+	cases := []struct {
+		name        string
+		contentType string
+	}{
+		{name: "undeclared", contentType: "text/markdown"},
+		{name: "declared parameter", contentType: "text/markdown; charset=utf-8"},
+	}
+	want := []read.Section{
+		{ID: "encoding-notes", Level: 1, Title: "Encoding notes", Chars: 98},
+		{ID: "a-sample-that-looks-like-markup", Level: 2, Title: "A sample that looks like markup", Chars: 77},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := read.Extract("http://example.org/md-meta", pageResult(markdownMetaCharsetBody, tc.contentType), 0)
+			if err != nil {
+				t.Fatalf("a text/markdown body must extract: %v", err)
+			}
+			for _, mojibake := range []string{"Ã©", "Ã¯", "æ—¥", "ã"} {
+				if strings.Contains(doc.Content, mojibake) {
+					t.Fatalf("content %s carries the mojibake %q: no HTML charset semantics may run on a passthrough body, the fence's <meta> is data", shortContent(doc.Content), mojibake)
+				}
+			}
+			for _, prose := range []string{"café", "naïve", "日本語"} {
+				if !strings.Contains(doc.Content, prose) {
+					t.Fatalf("content %s must carry the prose %q decoded", shortContent(doc.Content), prose)
+				}
+			}
+			if len(doc.Outline) != len(want) {
+				t.Fatalf("outline %v, want the two ATX headings %v with their UTF-8 titles", doc.Outline, want)
+			}
+			for i := range want {
+				if doc.Outline[i] != want[i] {
+					t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+				}
+			}
+			checkBodyVerbatim(t, doc, markdownMetaCharsetBody)
+		})
+	}
+}
+
+// jsonMetaCharsetBody is case 4's fixture: an application/json body whose
+// "note" value carries a <meta charset='windows-1252'> string, with non-ASCII
+// elsewhere ("Zürich", "café"). 131 runes decoded. The tag is written in the
+// single-quoted HTML attribute form on purpose: a JSON string cannot carry an
+// unescaped double quote, and the escaped form (charset=\"windows-1252\") is
+// not a declaration the prescan reads - measured, that variant stays green on
+// the untouched tree. In the single-quoted form the prescan does read it:
+// measured pre-fix, the body decodes as windows-1252 and both values arrive
+// mojibaked ("ZÃ¼rich", "cafÃ©", 133 runes).
+const jsonMetaCharsetBody = "{\n" +
+	"  \"note\": \"a <meta charset='windows-1252'> string inside a JSON value\",\n" +
+	"  \"city\": \"Zürich\",\n" +
+	"  \"greeting\": \"café\",\n" +
+	"  \"count\": 3\n" +
+	"}\n"
+
+func TestExtractContentTypeJSONMetaCharset(t *testing.T) {
+	// Case 4: no HTML prescan runs on application/json, so a meta declaration
+	// inside a JSON string is data like the rest of the body and the decode
+	// is UTF-8 strict (no declared parameter). Measured pre-fix, the prescan
+	// reads the tag and decodes the whole body as windows-1252.
+	doc, err := read.Extract("http://example.org/doc.json", pageResult(jsonMetaCharsetBody, "application/json"), 0)
+	if err != nil {
+		t.Fatalf("an application/json body must extract: %v", err)
+	}
+	for _, mojibake := range []string{"Ã¼", "Ã©", "Ã"} {
+		if strings.Contains(doc.Content, mojibake) {
+			t.Fatalf("content %s carries the mojibake %q: a JSON string is data, never a meta declaration to prescan", shortContent(doc.Content), mojibake)
+		}
+	}
+	for _, value := range []string{"Zürich", "café", "<meta charset='windows-1252'>"} {
+		if !strings.Contains(doc.Content, value) {
+			t.Fatalf("content %s must carry %q verbatim", shortContent(doc.Content), value)
+		}
+	}
+	checkBodyVerbatim(t, doc, jsonMetaCharsetBody)
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: JSON feeds no headings into the section model", doc.Outline)
+	}
+	if doc.ContentType != "application/json" {
+		t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+	}
+	if doc.Title != "" || doc.Lang != "" {
+		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
+	}
+}
+
+// lateMarkdownBody is case 5's markdown fixture: 1270 bytes whose first 1024
+// - the charset preview window - are pure ASCII, the first non-ASCII byte at
+// offset 1231, one ATX heading and prose, the rune café after the window and
+// no declaration anywhere. Measured pre-fix through the fallback: "cafÃ©",
+// 1270 runes; decoded as UTF-8 it is 1269 runes with the heading's chunk at
+// 1268.
+func lateMarkdownBody() string {
+	var b strings.Builder
+	b.WriteString("# Late rune note\n\n")
+	for i := 0; i < 24; i++ {
+		b.WriteString("ASCII filler line before the late non-ASCII rune.\n")
+	}
+	b.WriteString("\nThe word café arrives after the first 1024 bytes.\n")
+	return b.String()
+}
+
+// lateJSONBody is case 5's JSON fixture: 1380 bytes, ASCII throughout the
+// preview window, the first non-ASCII byte at offset 1360, no declaration.
+// Measured pre-fix: "cafÃ©", 1380 runes; decoded as UTF-8, 1379 runes.
+func lateJSONBody() string {
+	var b strings.Builder
+	b.WriteString("{\n")
+	for i := 0; i < 24; i++ {
+		fmt.Fprintf(&b, "  \"filler_%02d\": \"ascii value for the late rune fixture\",\n", i)
+	}
+	b.WriteString("  \"city\": \"café\",\n  \"count\": 3\n}\n")
+	return b.String()
+}
+
+func TestExtractContentTypeLateNonASCII(t *testing.T) {
+	// Case 5: with no declaration anywhere, the decode is UTF-8 strict - the
+	// 1024-byte preview window never decides the charset. Measured pre-fix,
+	// the windows-1252 fallback corrupts both bodies' late rune while the
+	// ASCII preview decodes cleanly, so only the tail arrives mojibaked.
+	cases := []struct {
+		name        string
+		body        string
+		contentType string
+		wantOutline []read.Section
+	}{
+		{
+			name:        "markdown",
+			body:        lateMarkdownBody(),
+			contentType: "text/markdown",
+			wantOutline: []read.Section{{ID: "late-rune-note", Level: 1, Title: "Late rune note", Chars: 1268}},
+		},
+		{
+			name:        "json",
+			body:        lateJSONBody(),
+			contentType: "application/json",
+			wantOutline: []read.Section{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := strings.IndexFunc(tc.body, func(r rune) bool { return r > 127 })
+			if idx < 0 {
+				t.Fatalf("fixture carries no non-ASCII rune to place after the window")
+			}
+			if off := len(tc.body[:idx]); off <= 1024 {
+				t.Fatalf("first non-ASCII byte at offset %d, want beyond the 1024-byte preview window", off)
+			}
+			doc, err := read.Extract("http://example.org/late", pageResult(tc.body, tc.contentType), 0)
+			if err != nil {
+				t.Fatalf("a %s body must extract: %v", tc.contentType, err)
+			}
+			if strings.Contains(doc.Content, "Ã©") {
+				t.Fatalf("content %s carries the mojibake \"Ã©\": an undeclared body decodes as UTF-8, never windows-1252", shortContent(doc.Content))
+			}
+			if !strings.Contains(doc.Content, "café") {
+				t.Fatalf("content %s must carry the non-ASCII rune decoded", shortContent(doc.Content))
+			}
+			checkBodyVerbatim(t, doc, tc.body)
+			if len(doc.Outline) != len(tc.wantOutline) {
+				t.Fatalf("outline %v, want %v", doc.Outline, tc.wantOutline)
+			}
+			for i := range tc.wantOutline {
+				if doc.Outline[i] != tc.wantOutline[i] {
+					t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], tc.wantOutline[i])
+				}
+			}
+			if doc.Title != "" || doc.Lang != "" {
+				t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
+			}
+		})
+	}
+}
+
+// plainWindows1252Body is case 6's fixture: a text/plain body declaring
+// charset=windows-1252 with one raw 0xE9 byte, which is not valid UTF-8 - 52
+// bytes, 52 runes decoded.
+var plainWindows1252Body = []byte("Caf\xe9 notes for the operator: the label is honoured.\n")
+
+func TestExtractContentTypeDeclaredLabel(t *testing.T) {
+	// Case 6: a charset label charset.Lookup decodes is honoured, so the raw
+	// 0xE9 byte arrives as é. Measured green on the untouched tree (the
+	// parameter precedes any prescan in charset.NewReader) and green under
+	// the contract, which honours the same label through
+	// charset.NewReaderLabel.
+	const want = "Café notes for the operator: the label is honoured.\n"
+	if !strings.Contains(string(plainWindows1252Body), "\xe9") {
+		t.Fatalf("fixture %q carries no raw 0xE9 byte", plainWindows1252Body)
+	}
+	doc, err := read.Extract("http://example.org/w1252", &read.FetchResult{
+		FinalURL:    "http://example.org/w1252",
+		Status:      200,
+		ContentType: "text/plain; charset=windows-1252",
+		Body:        plainWindows1252Body,
+	}, 0)
+	if err != nil {
+		t.Fatalf("a declared-charset text/plain body must extract: %v", err)
+	}
+	if doc.Content != want {
+		t.Fatalf("content %q, want the declared label's decoding %q", doc.Content, want)
+	}
+	if doc.Chars != 52 {
+		t.Fatalf("chars %d, want the decoded body's 52 runes", doc.Chars)
+	}
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: single-line prose carries no heading", doc.Outline)
+	}
+	if doc.ContentType != "text/plain; charset=windows-1252" {
+		t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+	}
+}
+
+// markdownBOMBody is case 7's fixture: a UTF-8 BOM, then a first ATX heading
+// and its prose, then a second heading and its prose - 131 runes with the
+// BOM, 130 without. Measured pre-fix as text/markdown: outline holds only
+// [second-section 2 47] and content carries the U+FEFF ahead of "# First
+// section", so the BOM ate the first section. Post-fix numbers are the
+// BOM-stripped body's own: outline [first-section-after-the-bom 1 80,
+// second-section 2 47], 130 runes.
+const markdownBOMBody = "\ufeff# First section after the BOM\n\n" +
+	"Prose of the first section, long enough to count.\n\n" +
+	"## Second section\n\n" +
+	"Prose of the second section.\n"
+
+func TestExtractContentTypeBOMStripped(t *testing.T) {
+	// Case 7: a leading U+FEFF is stripped after the decode, before any
+	// sniff or split, on the markdown media type and on a text/plain body
+	// that passes the sniff. Measured pre-fix, both carry the BOM into
+	// content and lose the first section - and the text/plain variant, which
+	// never reaches the splitter at all today, has no outline to lose it
+	// from.
+	want := []read.Section{
+		{ID: "first-section-after-the-bom", Level: 1, Title: "First section after the BOM", Chars: 80},
+		{ID: "second-section", Level: 2, Title: "Second section", Chars: 47},
+	}
+	bomless := strings.TrimPrefix(markdownBOMBody, "\ufeff")
+	if bomless == markdownBOMBody {
+		t.Fatalf("fixture does not open with the UTF-8 BOM")
+	}
+	for _, contentType := range []string{"text/markdown; charset=utf-8", "text/plain; charset=utf-8"} {
+		t.Run(contentType, func(t *testing.T) {
+			doc, err := read.Extract("http://example.org/bom.md", pageResult(markdownBOMBody, contentType), 0)
+			if err != nil {
+				t.Fatalf("a BOM-led %s body must extract: %v", contentType, err)
+			}
+			if len(doc.Outline) != len(want) {
+				t.Fatalf("outline %v, want both headings %v: a stripped BOM leaves the first section in place", doc.Outline, want)
+			}
+			for i := range want {
+				if doc.Outline[i] != want[i] {
+					t.Fatalf("outline[%d] is %+v, want %+v: the section's chars count the chunk without the BOM", i, doc.Outline[i], want[i])
+				}
+			}
+			if strings.ContainsRune(doc.Content, '\ufeff') {
+				t.Fatalf("content %s carries the U+FEFF: the BOM is stripped before any content is emitted", shortContent(doc.Content))
+			}
+			// The content is the BOM-stripped body verbatim: 130 runes, the
+			// first section's heading line included.
+			checkBodyVerbatim(t, doc, bomless)
+			if doc.ContentType != contentType {
+				t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+			}
+		})
+	}
+}
+
+func TestExtractContentTypeCommaListKeepsHTML(t *testing.T) {
+	// Case 8: "text/html, text/plain" is not one type/subtype token (a comma
+	// is no token character), so the declared type is unrecognized and keeps
+	// the HTML pipeline. Measured pre-fix, the comma list slips into the
+	// verbatim branch: the 491-rune raw source is dumped as content with
+	// outline []. Measured on the HTML pipeline, the same page yields the
+	// 182-rune markdown rendering, title "Sample Page", lang "en" and the two
+	// parsed h2 sections.
+	const header = "text/html, text/plain"
+	doc, err := read.Extract("http://example.org/page", pageResult(simplePage, header), 0)
+	if err != nil {
+		t.Fatalf("a comma-list Content-Type must keep the HTML pipeline, not refuse: %v", err)
+	}
+	want := "## Service\n\n" +
+		"The service handles requests with care and answers politely every time it is called.\n\n" +
+		"## Usage\n\n" +
+		"Run the tool once, then read the output it printed on stdout for details.\n"
+	if doc.Content != want {
+		t.Fatalf("content %s, want the HTML branch's markdown rendering %s", shortContent(doc.Content), shortContent(want))
+	}
+	for _, raw := range []string{"<!doctype", "<html", "<title>", "<h2>", "<p>"} {
+		if strings.Contains(doc.Content, raw) {
+			t.Fatalf("content %s carries the raw markup %q: the HTML pipeline parses the document", shortContent(doc.Content), raw)
+		}
+	}
+	if doc.Title != "Sample Page" || doc.Lang != "en" {
+		t.Fatalf("title %q / lang %q, want the parsed document metadata", doc.Title, doc.Lang)
+	}
+	wantOutline := []read.Section{
+		{ID: "service", Level: 2, Title: "Service", Chars: 96},
+		{ID: "usage", Level: 2, Title: "Usage", Chars: 83},
+	}
+	if len(doc.Outline) != len(wantOutline) {
+		t.Fatalf("outline %v, want the page's two h2 sections %v", doc.Outline, wantOutline)
+	}
+	for i := range wantOutline {
+		if doc.Outline[i] != wantOutline[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], wantOutline[i])
+		}
+	}
+	if doc.ContentType != header {
+		t.Fatalf("content_type %q, want the raw header echoed as it arrived", doc.ContentType)
+	}
+}
+
+// --- M9 passthrough truths, review pins (drafter job 0234; reviewer job
+// 0233 on runner 0230's task-2 patch; DESIGN §7 content-types block,
+// revised 2026-11-28). The reviewer's five uncovered cases, each measured
+// through the real read.Extract on HEAD e84e93b before pinning: the
+// comma-in-parameter cases are red for finding 1's reason (the pre-";" cut
+// hides the comma, so a malformed header classifies as one media type) and
+// the span case is red for finding 2's reason (the sniff accepts a code span
+// as a fence); the fenced-heading, quoted-label, case-twin and BOM-only
+// cases measure green and are regression pins. ---
+
+// commaParamPageHeader is case 1's first header: one valid media type before
+// the ";", the comma only in the parameter section, so the media type the
+// pre-";" cut reads is text/plain while the raw header carries a comma
+// anywhere.
+const commaParamPageHeader = "text/plain; charset=utf-8, text/html"
+
+func TestExtractContentTypeCommaInParameterKeepsHTML(t *testing.T) {
+	// Case 1, first half: "text/plain; charset=utf-8, text/html" is malformed
+	// by the same measure as a bare comma list - the raw header carries a
+	// comma, so a comma in a parameter value is no valid header either - and
+	// the header is therefore unrecognized and keeps the HTML pipeline over
+	// this real document (title, two h2 sections, prose). Measured on HEAD,
+	// the ";" cut hides the comma: the body rides the passthrough branch, the
+	// 491-rune raw source is dumped as content with outline [], title "" and
+	// lang "" - red for the finding-1 reason. Under the contract the same
+	// page measures the HTML branch's payload (the numbers the frozen
+	// comma-list case pins for this page): title "Sample Page", lang "en",
+	// outline service 96 / usage 83, the 182-rune markdown rendering.
+	doc, err := read.Extract("http://example.org/page", pageResult(simplePage, commaParamPageHeader), 0)
+	if err != nil {
+		t.Fatalf("a comma-bearing Content-Type must keep the HTML pipeline, not refuse: %v", err)
+	}
+	want := "## Service\n\n" +
+		"The service handles requests with care and answers politely every time it is called.\n\n" +
+		"## Usage\n\n" +
+		"Run the tool once, then read the output it printed on stdout for details.\n"
+	if doc.Content != want {
+		t.Fatalf("content %s, want the HTML branch's markdown rendering %s", shortContent(doc.Content), shortContent(want))
+	}
+	for _, raw := range []string{"<!doctype", "<html", "<title>", "<h2>", "<p>"} {
+		if strings.Contains(doc.Content, raw) {
+			t.Fatalf("content %s carries the raw markup %q: the header is unrecognized, so the HTML pipeline parses the document", shortContent(doc.Content), raw)
+		}
+	}
+	if doc.Title != "Sample Page" || doc.Lang != "en" {
+		t.Fatalf("title %q / lang %q, want the parsed document metadata", doc.Title, doc.Lang)
+	}
+	wantOutline := []read.Section{
+		{ID: "service", Level: 2, Title: "Service", Chars: 96},
+		{ID: "usage", Level: 2, Title: "Usage", Chars: 83},
+	}
+	if len(doc.Outline) != len(wantOutline) {
+		t.Fatalf("outline %v, want the page's two h2 sections %v", doc.Outline, wantOutline)
+	}
+	for i := range wantOutline {
+		if doc.Outline[i] != wantOutline[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], wantOutline[i])
+		}
+	}
+	if doc.ContentType != commaParamPageHeader {
+		t.Fatalf("content_type %q, want the raw header echoed as it arrived", doc.ContentType)
+	}
+}
+
+// imageCommaHeader is case 1's second header: a refusal-class media type
+// before the ";", the comma only in the parameter section.
+const imageCommaHeader = "image/png; x, text/html"
+
+func TestExtractContentTypeImageCommaKeepsHTML(t *testing.T) {
+	// Case 1, second half: the same unrecognized rule applies whatever the
+	// pre-";" token reads, so "image/png; x, text/html" keeps the HTML
+	// pipeline instead of joining the refusal class. Measured on HEAD, the
+	// header is refused - unsupported_type, "read does not extract the media
+	// type \"image/png\"" - red for the finding-1 reason. Under the contract
+	// the HTML page measures the same payload as the same page served with no
+	// Content-Type at all.
+	doc, err := read.Extract("http://example.org/page", pageResult(simplePage, imageCommaHeader), 0)
+	if err != nil {
+		t.Fatalf("a comma-bearing Content-Type must keep the HTML pipeline, not refuse: %v", err)
+	}
+	absent, err := read.Extract("http://example.org/page", pageResult(simplePage, ""), 0)
+	if err != nil {
+		t.Fatalf("the same page with no Content-Type must extract: %v", err)
+	}
+	if doc.Title != "Sample Page" || doc.Lang != "en" {
+		t.Fatalf("title %q / lang %q, want the parsed document metadata", doc.Title, doc.Lang)
+	}
+	if doc.Content != absent.Content {
+		t.Fatalf("content %s, want the HTML pipeline's content %s", shortContent(doc.Content), shortContent(absent.Content))
+	}
+	if len(doc.Outline) != 2 || doc.Outline[0].ID != "service" || doc.Outline[1].ID != "usage" {
+		t.Fatalf("outline %v, want the page parsed into its two sections", doc.Outline)
+	}
+	for i := range absent.Outline {
+		if i >= len(doc.Outline) || doc.Outline[i] != absent.Outline[i] {
+			t.Fatalf("outline[%d] drifted from the HTML pipeline's %+v", i, absent.Outline[i])
+		}
+	}
+	if doc.ContentType != imageCommaHeader {
+		t.Fatalf("content_type %q, want the raw header echoed as it arrived", doc.ContentType)
+	}
+}
+
+// plainSpanNotFenceBody is case 2's fixture: one "# Setup" heading line and
+// one prose line carrying an inline code span, no fence and no second
+// heading. 40 runes measured.
+const plainSpanNotFenceBody = "# Setup\n\n```npm install``` installs it.\n"
+
+func TestExtractContentTypeSpanNotFence(t *testing.T) {
+	// Case 2: a line-start run of three backticks whose remainder carries a
+	// backtick does not open a fence - a backtick fence's info string may hold
+	// no backtick - so the body carries no fence and no second heading, the
+	// sniff refuses it, and it stays verbatim passthrough with outline [].
+	// Measured on HEAD, the sniff accepts the span as a fence and the body
+	// rides the markdown branch: outline [{setup 1 Setup 39}], content the
+	// 40-rune body (byte-identical to the verbatim branch's output here,
+	// because the span line's own ``` toggle leaves the one heading chunk
+	// whole) - red for the finding-2 reason, on the outline.
+	doc, err := read.Extract("http://example.org/span", pageResult(plainSpanNotFenceBody, "text/plain; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a text/plain body with no fence must extract: %v", err)
+	}
+	checkBodyVerbatim(t, doc, plainSpanNotFenceBody)
+	if strings.Count(doc.Content, "```") != 2 {
+		t.Fatalf("content %s carries %d backtick runs, want the inline span's one opening and one closing run", shortContent(doc.Content), strings.Count(doc.Content, "```"))
+	}
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: a code span is not a fence, so the body is not markdown", doc.Outline)
+	}
+	if doc.Title != "" || doc.Lang != "" {
+		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
+	}
+	if doc.ContentType != "text/plain; charset=utf-8" {
+		t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+	}
+}
+
+// plainFencedHeadingOnlyBody is case 3's fixture: one fenced block whose only
+// content is a "#" line, then tail prose, with no heading outside the fence.
+// 36 runes measured.
+const plainFencedHeadingOnlyBody = "```\n# not a heading\n```\n\ntail prose\n"
+
+func TestExtractContentTypeFencedHeadingOnly(t *testing.T) {
+	// Case 3: a "#" line inside a fence is not the sniff's heading, so this
+	// body fails the sniff and stays verbatim passthrough with outline [].
+	// Measured on HEAD, that outcome already holds: the fenced line passes
+	// the sniff, the body rides the markdown branch, and splitSections skips
+	// the fenced line, so the body arrives as the headingless preamble -
+	// content the 36-rune body verbatim, outline [], title "" and lang "",
+	// chars 36, truncated false. Pinned green as the contract's shape; the
+	// span case above pins the sniff fence rule the shape depends on.
+	doc, err := read.Extract("http://example.org/fenced-only", pageResult(plainFencedHeadingOnlyBody, "text/plain; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a text/plain body of one fenced block must extract: %v", err)
+	}
+	checkBodyVerbatim(t, doc, plainFencedHeadingOnlyBody)
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: a \"#\" line inside a fence is not a heading", doc.Outline)
+	}
+	if doc.Title != "" || doc.Lang != "" {
+		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
+	}
+	if doc.ContentType != "text/plain; charset=utf-8" {
+		t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+	}
+}
+
+// plainQuotedLabelBody is case 4's fixture: one raw 0xE9 byte that is not
+// valid UTF-8, with the charset label in its quoted form - 42 bytes, 42 runes
+// decoded.
+var plainQuotedLabelBody = []byte("Caf\xe9 notes: the quoted label is honoured.\n")
+
+func TestExtractContentTypeQuotedCharsetLabel(t *testing.T) {
+	// Case 4: the declared charset parameter's surrounding double quotes are
+	// stripped, so charset="windows-1252" decodes exactly as the unquoted
+	// label does. Measured on HEAD, this already holds: content "Café notes:
+	// the quoted label is honoured.\n", chars 42, outline [], title "" and
+	// lang "", the raw header echoed as it arrived.
+	const contentType = `text/plain; charset="windows-1252"`
+	const want = "Café notes: the quoted label is honoured.\n"
+	if !strings.Contains(string(plainQuotedLabelBody), "\xe9") {
+		t.Fatalf("fixture %q carries no raw 0xE9 byte", plainQuotedLabelBody)
+	}
+	doc, err := read.Extract("http://example.org/w1252-quoted", &read.FetchResult{
+		FinalURL:    "http://example.org/w1252-quoted",
+		Status:      200,
+		ContentType: contentType,
+		Body:        plainQuotedLabelBody,
+	}, 0)
+	if err != nil {
+		t.Fatalf("a quoted-label text/plain body must extract: %v", err)
+	}
+	if doc.Content != want {
+		t.Fatalf("content %q, want the quoted label's decoding %q", doc.Content, want)
+	}
+	if doc.Chars != 42 {
+		t.Fatalf("chars %d, want the decoded body's 42 runes", doc.Chars)
+	}
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: single-line prose carries no heading", doc.Outline)
+	}
+	if doc.Title != "" || doc.Lang != "" {
+		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
+	}
+	if doc.ContentType != contentType {
+		t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+	}
+}
+
+// plainTwoHeadingBody is case 5's fixture: two ATX headings at level 1 with
+// one prose line each and no fence - 62 runes measured, outline alpha 29 /
+// bravo 30.
+const plainTwoHeadingBody = "# Alpha\n\nFirst section prose.\n\n# Bravo\n\nSecond section prose.\n"
+
+func TestExtractContentTypePlainCaseAndXPlain(t *testing.T) {
+	// Case 5, first half: the media type is case-folded, so "TEXT/PLAIN" is
+	// text/plain, and the sniff covers text/x-plain as well; a two-heading
+	// body therefore feeds the markdown branch with its outline populated.
+	// Measured on HEAD, both headers already hold: outline [{alpha 1 Alpha
+	// 29} {bravo 1 Bravo 30}], content the 62-rune body verbatim, title "" and
+	// lang "", the raw header echoed.
+	want := []read.Section{
+		{ID: "alpha", Level: 1, Title: "Alpha", Chars: 29},
+		{ID: "bravo", Level: 1, Title: "Bravo", Chars: 30},
+	}
+	for _, contentType := range []string{"TEXT/PLAIN; charset=utf-8", "text/x-plain; charset=utf-8"} {
+		t.Run(contentType, func(t *testing.T) {
+			doc, err := read.Extract("http://example.org/two-headings", pageResult(plainTwoHeadingBody, contentType), 0)
+			if err != nil {
+				t.Fatalf("a %s body must extract: %v", contentType, err)
+			}
+			if len(doc.Outline) != len(want) {
+				t.Fatalf("outline %v, want both headings %v: the sniff covers the case-folded and the x-plain type", doc.Outline, want)
+			}
+			for i := range want {
+				if doc.Outline[i] != want[i] {
+					t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+				}
+			}
+			checkBodyVerbatim(t, doc, plainTwoHeadingBody)
+			if doc.Title != "" || doc.Lang != "" {
+				t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
+			}
+			if doc.ContentType != contentType {
+				t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+			}
+		})
+	}
+}
+
+func TestExtractContentTypeBOMOnlyEmpty(t *testing.T) {
+	// Case 5, second half: a text/plain body that is only the UTF-8 BOM is
+	// empty - the BOM is stripped after the decode, before the empty check,
+	// so nothing is left to hand back. Measured on HEAD, this already holds:
+	// the empty code, message "nothing extractable on the page".
+	_, err := read.Extract("http://example.org/bom-only", pageResult("\xEF\xBB\xBF", "text/plain; charset=utf-8"), 0)
+	rerr := fetchErr(t, err)
+	if rerr.Code != read.CodeEmpty {
+		t.Fatalf("code %q, want empty: a BOM-only body carries no text once the BOM is stripped", rerr.Code)
+	}
+}
+
+// --- M9 passthrough truths, sniff/comma fix pins (drafter job 0237;
+// reviewer job 0236 on runner 0230's fix 6b80b31..271767b; DESIGN §7
+// content-types block, revised 2026-11-28). The reviewer's four uncovered
+// cases, each measured through the real read.Extract on HEAD 271767b before
+// pinning. All four measure to the contract's shape there - the sniff's
+// fence-close rule (same character, a run at least as long, a closer at most
+// three spaces in) and the comma rule's reach into a quoted parameter value
+// both already hold - so all four are green regression pins, not reds. ---
+
+// plainTildeFenceBody is case 1's fixture: a tilde fence holding a
+// three-backtick line between two "#" lines, closed by its own tilde run. 20
+// runes measured.
+const plainTildeFenceBody = "~~~\n# A\n```\n# B\n~~~\n"
+
+func TestExtractContentTypeFenceCloserSameCharacter(t *testing.T) {
+	// Case 1: the sniff's fence closes only on a run of the same character, so
+	// the ``` line does not end the ~~~ fence: both "#" lines are fence
+	// content, no heading survives outside, the sniff refuses the body and it
+	// stays verbatim passthrough with outline []. Measured on HEAD, this
+	// holds: content the 20-rune body byte for byte, chars 20, outline [],
+	// title "" and lang "", the raw header echoed as it arrived.
+	const contentType = "text/plain; charset=utf-8"
+	doc, err := read.Extract("http://example.org/tilde-fence", pageResult(plainTildeFenceBody, contentType), 0)
+	if err != nil {
+		t.Fatalf("a text/plain body of a tilde fence must extract: %v", err)
+	}
+	checkBodyVerbatim(t, doc, plainTildeFenceBody)
+	if doc.Chars != 20 {
+		t.Fatalf("chars %d, want the body's 20 runes", doc.Chars)
+	}
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: a backtick run does not close a tilde fence, so no heading survives outside it", doc.Outline)
+	}
+	if doc.Title != "" || doc.Lang != "" {
+		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
+	}
+	if doc.ContentType != contentType {
+		t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+	}
+}
+
+// plainShortRunFenceBody is case 2's fixture: a four-backtick fence with a
+// three-backtick line and a "#" line on each side of it. 40 runes measured.
+const plainShortRunFenceBody = "````text\n# Inner\n```\n# Still inner\n````\n"
+
+func TestExtractContentTypeFenceCloserShorterRun(t *testing.T) {
+	// Case 2: the closing run must be at least as long as the opening run, so
+	// the three-backtick line does not close the four-backtick fence: both "#"
+	// lines are fence content, the sniff refuses the body and it stays
+	// verbatim passthrough with outline []. Measured on HEAD, this holds:
+	// content the 40-rune body byte for byte, chars 40, outline [], title ""
+	// and lang "", the raw header echoed as it arrived.
+	const contentType = "text/plain; charset=utf-8"
+	doc, err := read.Extract("http://example.org/short-run-fence", pageResult(plainShortRunFenceBody, contentType), 0)
+	if err != nil {
+		t.Fatalf("a text/plain body of a four-backtick fence must extract: %v", err)
+	}
+	checkBodyVerbatim(t, doc, plainShortRunFenceBody)
+	if doc.Chars != 40 {
+		t.Fatalf("chars %d, want the body's 40 runes", doc.Chars)
+	}
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: a shorter run does not close the four-backtick fence, so no heading survives outside it", doc.Outline)
+	}
+	if doc.Title != "" || doc.Lang != "" {
+		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
+	}
+	if doc.ContentType != contentType {
+		t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+	}
+}
+
+// plainIndentedCloserBody is case 3's fixture: a three-backtick fence whose
+// would-be closer sits four spaces in, with a "#" line after it. 20 runes
+// measured.
+const plainIndentedCloserBody = "```\n# A\n    ```\n# B\n"
+
+func TestExtractContentTypeFenceIndentedCloser(t *testing.T) {
+	// Case 3: a closing fence carries at most three leading spaces, so the
+	// four-space line is not a closer and "# B" stays fenced: the sniff
+	// refuses the body and it stays verbatim passthrough with outline [].
+	// Measured on HEAD, this holds: content the 20-rune body byte for byte,
+	// chars 20, outline [], title "" and lang "", the raw header echoed as it
+	// arrived.
+	const contentType = "text/plain; charset=utf-8"
+	doc, err := read.Extract("http://example.org/indented-closer", pageResult(plainIndentedCloserBody, contentType), 0)
+	if err != nil {
+		t.Fatalf("a text/plain body of an indented closer must extract: %v", err)
+	}
+	checkBodyVerbatim(t, doc, plainIndentedCloserBody)
+	if doc.Chars != 20 {
+		t.Fatalf("chars %d, want the body's 20 runes", doc.Chars)
+	}
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: a four-space line is no closer, so \"# B\" stays fenced", doc.Outline)
+	}
+	if doc.Title != "" || doc.Lang != "" {
+		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
+	}
+	if doc.ContentType != contentType {
+		t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
+	}
+}
+
+// plainQuotedCommaBody is case 4's fixture: two lines of plain prose with a
+// soft wrap and no blank line, no heading and no fence. 131 runes measured.
+// No markdown-special character on purpose: the body is one that only the
+// HTML render changes, so the branch is observable.
+const plainQuotedCommaBody = "The flow of the plain prose body starts a sentence on this line and\n" +
+	"continues on the next line with no blank line between the two.\n"
+
+func TestExtractContentTypeCommaInQuotedParameterKeepsHTML(t *testing.T) {
+	// Case 4: the comma rule reads the raw Content-Type header, so a comma
+	// inside a quoted parameter value - malformed by the same measure as a
+	// bare comma list - makes text/plain; format="flowed, x" unrecognized and
+	// the body keeps the HTML pipeline instead of the verbatim passthrough.
+	// Measured on HEAD, this holds: the HTML branch renders the soft-wrapped
+	// prose as one 131-rune line (the wrap becomes a space), title "" and
+	// lang "" from the headingless page, outline [], truncated false, the raw
+	// header echoed as it arrived - never the byte-identical two-line body.
+	const contentType = `text/plain; format="flowed, x"`
+	const want = "The flow of the plain prose body starts a sentence on this line and continues on the next line with no blank line between the two.\n"
+	doc, err := read.Extract("http://example.org/quoted-comma", pageResult(plainQuotedCommaBody, contentType), 0)
+	if err != nil {
+		t.Fatalf("a quoted-comma Content-Type must keep the HTML pipeline, not refuse: %v", err)
+	}
+	if doc.Content == plainQuotedCommaBody {
+		t.Fatalf("content is the byte-identical body: a quoted comma leaves the header unrecognized, so the body rides the HTML pipeline, not the passthrough")
+	}
+	if doc.Content != want {
+		t.Fatalf("content %s, want the HTML branch's rendering %s", shortContent(doc.Content), shortContent(want))
+	}
+	// The same body with no Content-Type at all keeps the HTML pipeline, so
+	// its payload is the reference the quoted-comma header must match.
+	absent, err := read.Extract("http://example.org/quoted-comma", pageResult(plainQuotedCommaBody, ""), 0)
+	if err != nil {
+		t.Fatalf("the same body with no Content-Type must extract: %v", err)
+	}
+	if doc.Content != absent.Content {
+		t.Fatalf("content %s, want the HTML pipeline's content %s", shortContent(doc.Content), shortContent(absent.Content))
+	}
+	if doc.Chars != 131 {
+		t.Fatalf("chars %d, want the rendered body's 131 runes", doc.Chars)
+	}
+	if doc.Truncated {
+		t.Fatalf("truncated true, want false: the body sits far inside the default cap")
+	}
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: the plain-prose body carries no heading", doc.Outline)
+	}
+	if doc.Title != absent.Title || doc.Lang != absent.Lang {
+		t.Fatalf("title %q / lang %q, want the HTML pipeline's %q / %q", doc.Title, doc.Lang, absent.Title, absent.Lang)
+	}
+	if doc.ContentType != contentType {
+		t.Fatalf("content_type %q, want the raw header echoed as it arrived", doc.ContentType)
+	}
+}
+
 // --- D3 heading-wrapper unwrap (job 0173 task 3; DESIGN §7 extraction
 // notes, DECISIONS 2026-11-27): before readability, a div or section whose
 // element children are exactly one h1-h6 plus zero or more a elements, and

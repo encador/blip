@@ -60,9 +60,11 @@ type extraction struct {
 // text/html, application/xhtml+xml and absent or unrecognized values keep
 // the HTML pipeline below, the remaining text/* types and application/json
 // take the verbatim passthrough, and every other media type is refused.
+// The raw header is judged as a whole: a comma anywhere marks it
+// unrecognized whatever the pre-";" portion reads.
 func buildExtraction(fr *FetchResult) (*extraction, error) {
 	mediaType := declaredMediaType(fr.ContentType)
-	if !htmlMediaType(mediaType) {
+	if !htmlMediaType(mediaType) && !commaContentType(fr.ContentType) {
 		if passthroughMediaType(mediaType) {
 			return buildPassthrough(fr, mediaType)
 		}
@@ -265,7 +267,9 @@ func removeNode(n *html.Node) {
 // declaredMediaType returns the media type the response declares: the
 // Content-Type up to its first parameter separator, trimmed and lowercased
 // (DESIGN §7). A header that is not a media type at all is returned as-is
-// and classified unrecognized by htmlMediaType.
+// and classified unrecognized by htmlMediaType. The cut only reads the
+// media type: commaContentType judges the raw header, so a comma the cut
+// hides still marks the header unrecognized.
 func declaredMediaType(contentType string) string {
 	if i := strings.IndexByte(contentType, ';'); i >= 0 {
 		contentType = contentType[:i]
@@ -273,54 +277,201 @@ func declaredMediaType(contentType string) string {
 	return strings.ToLower(strings.TrimSpace(contentType))
 }
 
+// mediaTypeToken reports whether mediaType is exactly one type/subtype
+// token: a single "/", both parts non-empty, every character an RFC 7231
+// token character. A comma list ("text/html, text/plain"), a space or any
+// other stray byte is not a media type and so is unrecognized (DESIGN §7
+// content types, revised 2026-11-28).
+func mediaTypeToken(mediaType string) bool {
+	slash := strings.IndexByte(mediaType, '/')
+	if slash <= 0 || slash == len(mediaType)-1 {
+		return false
+	}
+	if strings.IndexByte(mediaType[slash+1:], '/') >= 0 {
+		return false
+	}
+	return isToken(mediaType[:slash]) && isToken(mediaType[slash+1:])
+}
+
+// tokenChars is the RFC 7231 token set beyond letters and digits.
+const tokenChars = "!#$%&'*+-.^_`|~"
+
+// isToken reports whether every byte of s is an RFC 7231 token character:
+// the tokenChars set, DIGIT or ALPHA.
+func isToken(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.IndexByte(tokenChars, c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // htmlMediaType reports whether the declared media type keeps the HTML
 // pipeline: text/html, application/xhtml+xml, an absent header, and an
-// unrecognized value - one that carries no "/" and so is not a media type
-// (DESIGN §7).
+// unrecognized value - one that is not exactly one type/subtype token, so
+// a comma list and garbage take the HTML pipeline with an absent header
+// (DESIGN §7 content types, revised 2026-11-28).
 func htmlMediaType(mediaType string) bool {
 	switch mediaType {
 	case "", "text/html", "application/xhtml+xml":
 		return true
 	}
-	return !strings.Contains(mediaType, "/")
+	return !mediaTypeToken(mediaType)
+}
+
+// commaContentType reports whether the raw Content-Type header carries a
+// comma anywhere, which marks it unrecognized whatever its pre-";" portion
+// reads: a comma list is not one media type, and no parameter syntax
+// carries a comma, so a comma inside a parameter value is malformed by the
+// same measure. An unrecognized header keeps the HTML pipeline, so
+// "text/plain; charset=utf-8, text/html" is parsed as HTML rather than
+// emitted verbatim (DESIGN §7 content types, revised 2026-11-28).
+func commaContentType(contentType string) bool {
+	return strings.IndexByte(contentType, ',') >= 0
 }
 
 // passthroughMediaType reports whether a media type read emits verbatim:
 // every other text/* type plus application/json (DESIGN §7). Only called
-// with a type htmlMediaType already excluded, so text/html never lands
-// here.
+// with a recognized type htmlMediaType already excluded, so text/html never
+// lands here.
 func passthroughMediaType(mediaType string) bool {
 	return strings.HasPrefix(mediaType, "text/") || mediaType == "application/json"
 }
 
 // buildPassthrough is the verbatim branch (DESIGN §7): the body is
-// charset-decoded and emitted as it arrived - no start-tag guard, no HTML
-// parse, no readability, no html2md escaping - with empty front matter and
-// no links. text/markdown (and text/x-markdown) additionally feeds its own
-// ATX headings into the section model, so --outline and --section work on
-// raw markdown. The body thresholds do not fire here: no script can exist
-// in a non-HTML body, so only a body with no text at all is empty.
+// passthrough-decoded and emitted as it arrived - no start-tag guard, no
+// HTML parse, no readability, no html2md escaping - with empty front matter
+// and no links. text/markdown (and text/x-markdown) feeds its own ATX
+// headings into the section model, so --outline and --section work on raw
+// markdown; a text/plain (and text/x-plain) body that passes the
+// conservative markdown sniff feeds the same markdown branch (the GitHub-raw
+// class), and one that fails it stays verbatim prose. The body thresholds do
+// not fire here: no script can exist in a non-HTML body, so only a body
+// with no text at all is empty.
 func buildPassthrough(fr *FetchResult, mediaType string) (*extraction, error) {
-	decoded := decodeBody(fr)
-	if strings.TrimSpace(string(decoded)) == "" {
+	body := string(decodePassthrough(fr))
+	if strings.TrimSpace(body) == "" {
 		return nil, &Error{Code: CodeEmpty, Message: "nothing extractable on the page"}
 	}
 	ex := &extraction{meta: pageInfo{}, links: []Link{}}
-	switch mediaType {
-	case "text/markdown", "text/x-markdown":
-		ex.preamble, ex.sections = splitSections(string(decoded))
+	if markdownMediaType(mediaType) || (plainMediaType(mediaType) && markdownSniff(body)) {
+		ex.preamble, ex.sections = splitSections(body)
 		ex.outline = sectionModel(ex.sections)
-	default:
-		// The body rides the cap cascade as the headingless preamble, as
-		// written but for its terminating newlines: joinParts adds the one
-		// newline every content payload carries, so no line changes.
-		ex.preamble = strings.TrimRight(string(decoded), "\n")
-		// No heading can exist in a non-markdown body, so the outline is
-		// the always-present empty list rather than the nil slice that
-		// would marshal as null (DESIGN §7 document model).
-		ex.outline = []Section{}
+		return ex, nil
 	}
+	// The body rides the cap cascade as the headingless preamble, as
+	// written but for its terminating newlines: joinParts adds the one
+	// newline every content payload carries, so no line changes.
+	ex.preamble = strings.TrimRight(body, "\n")
+	// No heading can exist in a non-markdown body, so the outline is
+	// the always-present empty list rather than the nil slice that
+	// would marshal as null (DESIGN §7 document model).
+	ex.outline = []Section{}
 	return ex, nil
+}
+
+// markdownMediaType reports whether the media type is raw markdown, whose
+// own ATX headings always feed the section model (DESIGN §7).
+func markdownMediaType(mediaType string) bool {
+	return mediaType == "text/markdown" || mediaType == "text/x-markdown"
+}
+
+// plainMediaType reports whether the media type is plain text, sniffed for a
+// raw markdown document before it feeds the markdown branch (the GitHub-raw
+// class, DESIGN §7 content types, revised 2026-11-28).
+func plainMediaType(mediaType string) bool {
+	return mediaType == "text/plain" || mediaType == "text/x-plain"
+}
+
+// markdownSniff is the conservative markdown test a text/plain body must
+// pass before it feeds the markdown branch: at least one ATX heading line
+// (at most three leading spaces, one to six #, then a space or the line's
+// end) outside any fence, plus either an opening fence line (at most three
+// leading spaces, then a CommonMark fence) or a second ATX heading line
+// outside any fence. A fence line opens a block whose lines are skipped
+// until its closing run, so a "#" line inside a fence is never the sniff's
+// heading. Prose with one leading "# " line and nothing else stays verbatim
+// (DESIGN §7 content types, revised 2026-11-28).
+func markdownSniff(body string) bool {
+	headings, fences := 0, 0
+	var mark byte
+	var run int
+	open := false
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		indent := 0
+		for indent < len(line) && line[indent] == ' ' {
+			indent++
+		}
+		if indent > 3 {
+			// Four spaces or more is indented code, never a heading or a
+			// fence line (DESIGN §7 extraction notes).
+			continue
+		}
+		line = line[indent:]
+		if open {
+			// Inside a fence every line is fence content: only the closing
+			// run of the same character, at least as long, ends it, and no
+			// line in between can be the sniff's heading.
+			if fenceClose(line, mark, run) {
+				open = false
+			}
+			continue
+		}
+		if m, n, ok := fenceLine(line); ok {
+			fences++
+			mark, run, open = m, n, true
+			continue
+		}
+		if _, _, ok := atxHeading(line); ok {
+			headings++
+		}
+	}
+	return headings > 0 && (fences > 0 || headings > 1)
+}
+
+// fenceLine reports whether line opens a fenced code block in its CommonMark
+// shape: at most three leading spaces - already stripped - then a run of
+// three or more backticks whose remainder carries no backtick, or a run of
+// three or more tildes. A backtick fence's info string may hold no backtick,
+// so a line-start code span such as "```npm install``` installs it." is not
+// a fence; a language-tagged fence such as "```go" is. It returns the fence
+// character and the opening run's length for fenceClose.
+func fenceLine(line string) (mark byte, run int, ok bool) {
+	for _, m := range []byte{'`', '~'} {
+		n := 0
+		for n < len(line) && line[n] == m {
+			n++
+		}
+		if n < 3 {
+			continue
+		}
+		if m == '`' && strings.IndexByte(line[n:], '`') >= 0 {
+			// The run is an inline code span, not a fence.
+			continue
+		}
+		return m, n, true
+	}
+	return 0, 0, false
+}
+
+// fenceClose reports whether line closes the fence opened by a run of run
+// copies of mark: the same character repeated at least as many times, then
+// nothing but spaces or tabs, its leading indentation already stripped.
+func fenceClose(line string, mark byte, run int) bool {
+	n := 0
+	for n < len(line) && line[n] == mark {
+		n++
+	}
+	if n < run {
+		return false
+	}
+	return strings.Trim(line[n:], " \t") == ""
 }
 
 // sectionModel builds the outline entries for the split chunks: ids unique
@@ -517,8 +668,9 @@ func extractionFailure(meta pageInfo, message string) *Error {
 	return &Error{Code: CodeEmpty, Message: message}
 }
 
-// decodeBody turns the fetched body into UTF-8, honouring the response
-// Content-Type and the document's meta charset. A body that cannot be
+// decodeBody turns an HTML body into UTF-8, honouring the response
+// Content-Type and the document's meta charset: charset.NewReader and its
+// meta prescan belong to the HTML branch alone. A body that cannot be
 // decoded is used as fetched rather than failing the fetch.
 func decodeBody(fr *FetchResult) []byte {
 	reader, err := charset.NewReader(bytes.NewReader(fr.Body), fr.ContentType)
@@ -534,6 +686,50 @@ func decodeBody(fr *FetchResult) []byte {
 
 // guardStartTags is the hostile-page pre-scan: count start tags with the
 // tokenizer and refuse a page with more than maxStartTags of them.
+// decodePassthrough turns a passthrough body into UTF-8, honouring the
+// declared charset parameter only: a label charset.Lookup decodes is decoded
+// with charset.NewReaderLabel; anything else - absent, empty, unknown - is
+// UTF-8 as fetched, invalid runs included, with no HTML meta prescan and no
+// windows-1252 fallback (DESIGN §7 content types, DECISIONS 2026-11-28). A
+// leading BOM is stripped after either path, before any sniff, split or
+// preamble.
+func decodePassthrough(fr *FetchResult) []byte {
+	body := fr.Body
+	if label := declaredCharset(fr.ContentType); label != "" {
+		if _, name := charset.Lookup(label); name != "" {
+			if reader, err := charset.NewReaderLabel(label, bytes.NewReader(body)); err == nil {
+				if decoded, err := io.ReadAll(reader); err == nil {
+					body = decoded
+				}
+			}
+		}
+	}
+	return bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
+}
+
+// declaredCharset returns the charset parameter's label from a Content-Type:
+// the value of a case-insensitive charset= in one of the header's
+// semicolon-separated parameters, trimmed and stripped of its surrounding
+// double quotes. Absent or empty means no declared label.
+func declaredCharset(contentType string) string {
+	i := strings.IndexByte(contentType, ';')
+	if i < 0 {
+		return ""
+	}
+	for _, param := range strings.Split(contentType[i+1:], ";") {
+		name, value, ok := strings.Cut(param, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(name), "charset") {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if len(value) > 1 && value[0] == '"' && value[len(value)-1] == '"' {
+			value = value[1 : len(value)-1]
+		}
+		return strings.TrimSpace(value)
+	}
+	return ""
+}
+
 func guardStartTags(body []byte) error {
 	tokenizer := html.NewTokenizer(bytes.NewReader(body))
 	count := 0
