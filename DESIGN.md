@@ -60,9 +60,34 @@ Docker client library and no Engine API client (§9, 2026-11-27).
 ## 3. Command surface
 
 Commands: `blip search`, `blip read`, `blip doctor`,
-`blip instance up|down`. Version and help are flags (`--version`, `--help`),
-not subcommands. Global flags on every command: `--url`, `--help`,
-`--version`.
+`blip instance up|down`. Version and help are flags (`--version`,
+`--help`), not subcommands. Global flags on every command: `--url`,
+`--help`; `--version` is top-level only (2026-12-02, DECISIONS — a
+per-command version has no command-specific content, the same
+duplicate-surface rule that refuses a `help` subcommand; subcommand
+`--url` stays a uniform global flag, the 2026-11-26/28
+validated-not-used pins hold).
+
+**Help is one composed document (2026-12-02, user decision).** Each
+command owns exactly one help text — its *section* — and the
+sections are the only sources: `blip --help` prints the complete
+document, the shared header plus every section in command-list order,
+assembled from the section constants at print time, never copied;
+`blip <command> --help` prints that command's section,
+byte-identical to its place in the complete document. `instance` is
+one section covering `up` and `down`. Help is always text, exit 0,
+dials nothing, needs no configured URL, and wins over a bad `--url`
+at every level; no help surface emits ANSI escapes. Help is the
+single source of truth for an agent's use of blip: the header
+carries the cross-cutting rules — what blip is, bounding with the
+tool's own flags (never a `head`/`wc` pipeline: one envelope is the
+whole output and a pipeline reports the last stage's exit code), the
+stdout-payload / stderr-hints split, the §5 exit-code table,
+configuration — and every section carries every rule that applies to
+its command. Inside the document one fact lives in one place: global
+flags appear in the header alone, sections list only their own flags.
+An unknown command word is `unknown_command` with the message naming
+the word and suggesting `blip --help`.
 
 **Output encoding is JSON always.** stdout carries the payload as one
 single-line JSON value per call (`search`, and later `read` and
@@ -80,9 +105,12 @@ stdout carries only the payload. stderr carries hints, warnings and
 errors — errors always as a single-line object of the shape
 `{"error":{"code":"…","message":"…"}}`, warnings always as plain
 text lines; the mode does not exist. CLI-level error codes in v1:
-`unknown_command`, `invalid_flag` (unknown or malformed flag or value,
-including a bad `--url` value), `usage` (no command given), and `no_url`
-(nothing configured, exit 4). `--version` prints three text lines — `blip <version>`,
+`unknown_command` (the message names the word and suggests
+`blip --help`), `invalid_flag` (unknown or malformed flag or value,
+including a bad `--url` value — and `--version` after a command
+word, top-level-only since 2026-12-02), `usage` (no command given,
+the message naming `blip --help`; the help document is never printed
+on an error path), and `no_url` (nothing configured, exit 4). `--version` prints three text lines — `blip <version>`,
 `commit <commit>`, `date <date>`, ldflags-injected with `dev`
 defaults — and is always text.
 
