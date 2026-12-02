@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -972,5 +973,69 @@ func TestInstanceHelpRoutingByteIdentity(t *testing.T) {
 				t.Fatalf("%v printed %d bytes, not the %d bytes of %v:\n--- got ---\n%s\n--- want ---\n%s", tc.args, len(got), len(want), tc.reference, got, want)
 			}
 		})
+	}
+}
+
+// Case 4 of job 0299's contract, frozen by job 0301: the merged instance
+// section states its exit codes per subcommand — up 0/4/5, with 5 naming the
+// adopt_refused, state_mismatch and settings_write causes (DESIGN §9); down
+// 0/4, best-effort and never 5 (DESIGN §5) — and the --image line is scoped to
+// up, saying down rejects the flag.
+// Measured before the fix: the block reads "0 success · 4 no runtime or
+// backend failure · 5 state mismatch" for both commands at once — no
+// per-subcommand split, one of the three 5 causes, and nothing saying down
+// never exits 5 — while the --image line ("image ref (default the pinned
+// build)") names no subcommand; so this case fails today for those reasons.
+func TestInstanceHelpStatesExitCodesPerSubcommand(t *testing.T) {
+	isolate(t)
+	text := runHelp(t, "instance", "--help")
+	block := helpExitCodeBlock(t, "instance", text)
+	flat := strings.Join(strings.Fields(block), " ")
+	lower := strings.ToLower(flat)
+	t.Logf("measured instance exit-codes block: %q", flat)
+
+	if !regexp.MustCompile(`(?i)\bup\b[^.]{0,160}\b0\b[^.]{0,160}\b4\b[^.]{0,160}\b5\b`).MatchString(flat) {
+		t.Fatalf("the instance exit-codes block does not state up's codes as 0/4/5; measured block: %q", flat)
+	}
+	for _, cause := range []string{"adopt_refused", "state_mismatch", "settings_write"} {
+		if !strings.Contains(lower, cause) {
+			t.Fatalf("the instance exit-codes block does not name up's %q cause for exit 5; measured block: %q", cause, flat)
+		}
+	}
+
+	// down is the second half: 0/4 and, if 5 is mentioned at all (it may be,
+	// to say down never exits it — DESIGN §5), only negated. Splitting at the
+	// word keeps the two subcommands' codes apart: up's 5 cannot stand in for
+	// down's.
+	downAt := regexp.MustCompile(`(?i)\bdown\b`).FindStringIndex(flat)
+	if downAt == nil {
+		t.Fatalf("the instance exit-codes block never names down; its codes are stated per subcommand: %q", flat)
+	}
+	down := flat[downAt[0]:]
+	if !regexp.MustCompile(`\b0\b`).MatchString(down) || !regexp.MustCompile(`\b4\b`).MatchString(down) {
+		t.Fatalf("the instance exit-codes block does not state down's codes as 0/4; measured down half: %q", down)
+	}
+	if regexp.MustCompile(`\b5\b`).MatchString(down) &&
+		!containsAnyFold(down, []string{"never 5", "never exit 5", "never exits 5", "not 5", "no 5", "cannot exit 5", "cannot be 5", "does not exit 5", "do not exit 5"}) {
+		t.Fatalf("the instance exit-codes block names 5 by down unnegated, but down never exits 5 (DESIGN §5); measured down half: %q", down)
+	}
+
+	var imageLine string
+	for _, line := range strings.Split(text, "\n") {
+		if fields := strings.Fields(line); len(fields) > 0 && fields[0] == "--image" {
+			imageLine = strings.TrimSpace(line)
+			break
+		}
+	}
+	if imageLine == "" {
+		t.Fatalf("the merged instance section carries no --image listing:\n%s", text)
+	}
+	t.Logf("measured --image line: %q", imageLine)
+	lowered := strings.ToLower(imageLine)
+	if !strings.Contains(lowered, "up") || !strings.Contains(lowered, "down") {
+		t.Fatalf("the --image line %q is not scoped to up (it must name down as the command that refuses the flag)", imageLine)
+	}
+	if !containsAnyFold(lowered, []string{"rejects", "rejected", "not accepted", "does not take", "does not accept", "up only", "up-only", "only for up", "not down"}) {
+		t.Fatalf("the --image line %q does not say down rejects the flag: %q", imageLine, text)
 	}
 }

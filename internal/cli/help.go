@@ -62,7 +62,7 @@ Exit codes:
   2  bad arguments: bad flag or value, blocked target, combined read views
   3  no results or no extractable content
   4  target unavailable: unreachable, nothing configured, fetch failed
-  5  upstream or policy error: refused format, too large, blocked redirect
+  5  upstream or policy error: refused format, unsupported media type, too large, blocked redirect
   7  multi-URL read in which no URL produced content
 
 Per-command details:
@@ -90,12 +90,14 @@ Query syntax:
   parses them itself. Common forms:
     !gh nerdctl           search GitHub
     !images red panda     search the images category
-    :fr !wp Wau Holland   French results, Wikipedia
+    :de !st string formatting  German results, Stack Overflow
   A matched bang is stripped from the echoed query. A token with a "!" or ":"
   prefix that the instance did not consume was searched as literal text; it
   is reported on stderr as a warning and listed in unknown_bangs. "!!"
-  external bangs are refused before the request — exit 2 external_bang —
-  because following one would make blip talk to a third-party engine.
+  external bangs are not refused up front: the request is made, SearXNG
+  answers with a 302 whose Location points at a third-party engine, and blip
+  refuses to follow it — exit 2 external_bang naming the target — because
+  following one would make blip talk to that engine directly.
 
 Bounding output:
   Keep the envelope small with --limit (and --urls); never pipe blip through
@@ -103,7 +105,7 @@ Bounding output:
   last stage's exit code, not blip's.
 
 Exit codes:
-  0 success · 2 bad arguments · 3 no results · 4 unreachable or unconfigured · 5 upstream or policy error (403 html-only instance, paywall, blocked cross-site redirect)
+  0 success · 2 bad arguments · 3 no results · 4 unreachable or unconfigured · 5 upstream or policy error (a 403 from an html-only instance: format_refused; an unusable 2xx body: invalid_response; a body over the 8 MiB cap: too_large)
 `
 
 // helpRead is read's section: its usage forms, the output shape, the read
@@ -147,7 +149,7 @@ Bounding output:
   code, not blip's.
 
 Exit codes:
-  0 success · 2 bad arguments · 3 no extractable content · 4 unreachable · 5 policy error · 7 no URL produced content
+  0 success · 2 bad arguments · 3 no extractable content · 4 unreachable · 5 policy error: a refused or unreadable redirect (redirect_blocked), an unsupported media type led by PDFs (unsupported_type), a non-2xx final status (http_error) or a response over the internal size or start-tag caps (too_large) · 7 no URL produced content
 `
 
 // helpDoctor is doctor's section: the folded diagnosis text, the
@@ -190,13 +192,14 @@ down is best-effort: every step is attempted, the first failure is reported
 once, and nothing is printed on stdout.
 
 Flags:
-      --image string    image ref (default the pinned build)
+      --image string    image ref for up (default the pinned build); down rejects it
 
 The global --url flag is validated here and not used: the destination comes
 from the instance state.
 
 Exit codes:
-  0 success · 4 no runtime or backend failure · 5 state mismatch
+  up 0 success · 4 no runtime, pull, start or backend failure · 5 adopt_refused, state_mismatch, settings_write
+  down 0 success · 4 runtime or backend failure (best-effort; never 5)
 `
 
 // helpDocument is the complete document `blip --help` prints: the header and

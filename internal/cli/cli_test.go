@@ -964,3 +964,415 @@ func TestHelpCompositionKeepsGlobalFlagsInTheHeader(t *testing.T) {
 		}
 	}
 }
+
+// The help-text truth pins, frozen by job 0301 from job 0299's contract: the
+// false or missing statements in the five help texts (search's exit-5 causes,
+// the `!!` refusal, read's exit-5 causes and the header's 5-row, the instance
+// section's per-subcommand exit codes and its unscoped --image line, and the
+// query-syntax example that teaches a pruned engine) are pinned as failing
+// cases before the writer touches internal/cli/help.go, together with a
+// byte-for-byte guard that nothing else in the help surface changes.
+//
+// The helpers below are shared by the four test files: they delimit the exact
+// lines and paragraphs each case scopes to, so a case asserts its own fact and
+// not a whole section's wording.
+
+// helpExitEntry returns the exit-code entry for code: the block's text from the
+// standalone code token to the end of the block, flattened to single spaces. A
+// rewritten entry may wrap — these texts run to 200 characters — so a per-cause
+// pin scopes to the entry and not to one physical line.
+func helpExitEntry(t *testing.T, name, text, code string) string {
+	t.Helper()
+	block := helpExitCodeBlock(t, name, text)
+	token := regexp.MustCompile(`(^|[^0-9])` + regexp.QuoteMeta(code) + `([^0-9]|$)`)
+	loc := token.FindStringIndex(block)
+	if loc == nil {
+		t.Fatalf("%s: the Exit codes block carries no entry naming code %s; block:\n%s", name, code, block)
+	}
+	// The header's table gives each code its own line; a section's block is one
+	// summary line, or a wrapped run of them. A token that opens its line ends
+	// the entry there.
+	lineStart := strings.LastIndex(block[:loc[0]], "\n") + 1
+	lineEnd := strings.Index(block[loc[0]:], "\n")
+	if lineEnd < 0 {
+		lineEnd = len(block)
+	} else {
+		lineEnd += loc[0]
+	}
+	if strings.TrimSpace(block[lineStart:loc[0]]) == "" {
+		return strings.Join(strings.Fields(block[lineStart:lineEnd]), " ")
+	}
+	// A section's summary runs on: 0 · 2 · 3 · 4 · 5 · 7. The entry ends where
+	// the next code's separator begins, so the code after this one (read's 7)
+	// cannot fill a marker this entry must carry itself.
+	entry := block[loc[0]:]
+	if next := regexp.MustCompile(`\s·\s[0-9]`).FindStringIndex(entry); next != nil {
+		entry = entry[:next[0]]
+	}
+	return strings.Join(strings.Fields(entry), " ")
+}
+
+// containsAnyFold reports whether text carries one of markers, compared
+// case-insensitively.
+func containsAnyFold(text string, markers []string) bool {
+	for _, marker := range markers {
+		if strings.Contains(strings.ToLower(text), strings.ToLower(marker)) {
+			return true
+		}
+	}
+	return false
+}
+
+// helpBangProse returns the stretch of a help text that carries the external
+// bang rule: from the matched-bang sentence — frozen prose the fix may not
+// touch (job 0299's exit-line fix changes only the `!!` sentence after it) —
+// through the end of its paragraph. Anchoring on the frozen sentence and not on
+// the `!!` spelling keeps the scope stable however the writer reflows the claim
+// it replaces.
+func helpBangProse(t *testing.T, name, text string) string {
+	t.Helper()
+	const anchor = "A matched bang is stripped"
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		if !strings.Contains(line, anchor) {
+			continue
+		}
+		end := i
+		for end < len(lines) && strings.TrimSpace(lines[end]) != "" {
+			end++
+		}
+		return strings.Join(lines[i:end], "\n")
+	}
+	t.Fatalf("%s: the help text carries no %q sentence; the bang prose cannot be delimited: %q", name, anchor, text)
+	return ""
+}
+
+// Case 3's header half — `blip --help`'s 5-row of the exit-code table names
+// "unsupported media type": read emits `unsupported_type` (5) for every PDF
+// and other non-media type (DESIGN §7, DECISIONS 2026-11-27), and the table
+// row is the one place the header names code 5's causes.
+// Measured before the fix: the row reads "5  upstream or policy error: refused
+// format, too large, blocked redirect" — no media-type cause — so this case
+// fails today for that reason.
+func TestHelpHeaderFiveRowNamesUnsupportedMediaType(t *testing.T) {
+	isolate(t)
+	header := helpHeaderText(t)
+	entry := helpExitEntry(t, "header", header, "5")
+	t.Logf("measured header code-5 entry: %q", entry)
+	if !strings.Contains(strings.ToLower(entry), "unsupported media type") {
+		t.Fatalf("the header's 5-row entry %q does not name \"unsupported media type\", read's emitted unsupported_type cause", entry)
+	}
+}
+
+// The two query-syntax example lines job 0299 says stand: `!gh` (github is
+// kept) and `!images` (the images engines are kept). The fix may replace the
+// one example line that teaches a pruned engine, not these.
+const (
+	helpStandingExampleGitHub = "    !gh nerdctl           search GitHub"
+	helpStandingExampleImages = "    !images red panda     search the images category"
+)
+
+// The freeze below is built from stretches anchored on text the fix must leave
+// alone, never on line numbers: the writer rewraps the `!!` sentence and the
+// `--image` note, so a line-indexed cut would redden on a legitimate reflow.
+// Each helper removes one stretch job 0299 allows to change; the remainder is
+// everything else, byte-for-byte.
+
+// helpWithoutExitBlock drops the lines under an "Exit codes:" heading, up to
+// the blank line that ends the block, keeping the heading and the blank line.
+// It covers the whole block, not one line, because the instance section's
+// per-subcommand codes may span several lines after the fix.
+func helpWithoutExitBlock(t *testing.T, name, text string) string {
+	t.Helper()
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	dropping, found := false, false
+	for _, line := range lines {
+		if dropping {
+			if strings.TrimSpace(line) == "" {
+				dropping = false
+				out = append(out, line)
+			}
+			continue
+		}
+		out = append(out, line)
+		if strings.TrimSpace(line) == "Exit codes:" {
+			dropping, found = true, true
+		}
+	}
+	if !found {
+		t.Fatalf("%s: the help text carries no %q heading: %q", name, "Exit codes:", text)
+	}
+	return strings.Join(out, "\n")
+}
+
+// helpWithoutBangSentence drops the prose after the matched-bang sentence —
+// from the stable marker "listed in unknown_bangs." to the end of the
+// paragraph — which is exactly the `!!` claim the fix rewrites, however it
+// reflows. The sentence before it stays frozen.
+func helpWithoutBangSentence(t *testing.T, name, text string) string {
+	t.Helper()
+	const anchor = "listed in unknown_bangs."
+	at := strings.Index(text, anchor)
+	if at < 0 {
+		t.Fatalf("%s: the help text carries no %q marker; the bang prose cannot be delimited: %q", name, anchor, text)
+	}
+	rest := text[at+len(anchor):]
+	end := strings.Index(rest, "\n\n")
+	if end < 0 {
+		t.Fatalf("%s: the bang prose does not end in a blank line: %q", name, text)
+	}
+	return text[:at+len(anchor)] + rest[end:]
+}
+
+// helpWithoutFlagsBlock drops the lines under a "Flags:" heading, up to the
+// blank line that ends the block. It is used for the instance section only,
+// whose flags block is the one --image line the fix scopes to up; search's and
+// read's flag listings stay frozen. The whole block is dropped because a
+// scoped note may wrap onto a second line.
+func helpWithoutFlagsBlock(t *testing.T, name, text string) string {
+	t.Helper()
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	dropping, found := false, false
+	for _, line := range lines {
+		if dropping {
+			if strings.TrimSpace(line) == "" {
+				dropping = false
+				out = append(out, line)
+			}
+			continue
+		}
+		out = append(out, line)
+		if strings.TrimSpace(line) == "Flags:" {
+			dropping, found = true, true
+		}
+	}
+	if !found {
+		t.Fatalf("%s: the help text carries no %q heading: %q", name, "Flags:", text)
+	}
+	return strings.Join(out, "\n")
+}
+
+// helpWithoutMutableExamples drops the query-syntax example lines other than
+// the two that stand. An example line is a line opening with a bang or a
+// language prefix, so the surviving pair is pinned byte-for-byte and a
+// replacement is free to keep or drop the language prefix.
+func helpWithoutMutableExamples(name, text string) string {
+	out := make([]string, 0, len(text))
+	lines := strings.Split(text, "\n")
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if (strings.HasPrefix(trimmed, "!") || strings.HasPrefix(trimmed, ":")) &&
+			line != helpStandingExampleGitHub && line != helpStandingExampleImages {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
+// helpFrozenRemainder applies the surface's allowed stretches and returns the
+// bytes that must not change.
+func helpFrozenRemainder(t *testing.T, name, text string) string {
+	t.Helper()
+	frozen := helpWithoutExitBlock(t, name, text)
+	if name == "search" {
+		frozen = helpWithoutBangSentence(t, name, frozen)
+		frozen = helpWithoutMutableExamples(name, frozen)
+	}
+	if name == "instance" || name == "instance up" || name == "instance down" {
+		frozen = helpWithoutFlagsBlock(t, name, frozen)
+	}
+	return frozen
+}
+
+// Case 6 — the byte-for-byte "nothing else changes" guard: outside the lines
+// job 0299 (help.go:19, :97, :105-107, :150, :193, :198-200) allows to change —
+// the header's 5-row, search's exit-code line, the `!!` sentence, read's
+// exit-code line, the --image line, the one query-syntax example line and the
+// instance section's exit-code line — every help text stays exactly as it is
+// today. Each golden is that surface's measured text with only its allowed
+// stretches dropped; a byte changed anywhere else reddens the case.
+// Measured at this base: all five goldens match, so the case guards rather
+// than reddens — the fix is what must keep it green.
+func TestHelpUntouchedRegionsStayByteForByte(t *testing.T) {
+	isolate(t)
+	cases := []struct {
+		name   string
+		args   []string
+		golden string
+	}{
+		{name: "header", args: []string{"--help"}, golden: helpGoldenHeader},
+		{name: "search", args: []string{"search", "--help"}, golden: helpGoldenSearch},
+		{name: "read", args: []string{"read", "--help"}, golden: helpGoldenRead},
+		{name: "doctor", args: []string{"doctor", "--help"}, golden: helpGoldenDoctor},
+		{name: "instance", args: []string{"instance", "--help"}, golden: helpGoldenInstance},
+		{name: "instance up", args: []string{"instance", "up", "--help"}, golden: helpGoldenInstance},
+		{name: "instance down", args: []string{"instance", "down", "--help"}, golden: helpGoldenInstance},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			text := runHelp(t, tc.args...)
+			if tc.name == "header" {
+				text = helpHeaderText(t)
+			}
+			got := helpFrozenRemainder(t, tc.name, text)
+			if got != tc.golden {
+				t.Fatalf("%v: the help text changed outside the lines job 0299 allows; measured frozen remainder (%d bytes):\n%s\n--- want (%d bytes) ---\n%s",
+					tc.args, len(got), got, len(tc.golden), tc.golden)
+			}
+		})
+	}
+}
+
+const helpGoldenHeader = `Usage:
+  blip [global flags] <command> [args]
+
+Commands:
+  search          search the instance
+  read            read a document or artifact
+  doctor          diagnose the local setup
+  instance up     start the local instance
+  instance down   stop the local instance
+
+blip gives agents web access: search a SearXNG instance (configured by URL,
+or started with blip instance up) and read web pages as markdown. Every call
+is one short-lived process, and stdout carries the JSON payload.
+
+Global flags:
+  --url string    instance URL (overrides $BLIP_SEARXNG_URL and instance.json); on every command
+  --help          show this help; on every command
+  --version       print build information (top-level only)
+
+Configuration (highest first):
+  the --url flag > $BLIP_SEARXNG_URL (alias SEARXNG_URL) > instance.json from
+  blip instance up. Nothing configured is exit 4, with a hint naming both
+  fixes: pass --url, or run blip instance up.
+
+Bounding output:
+  Bound work with the tool's own flags — search --limit or search --urls, and
+  read --max-chars — never with a pipeline: one envelope is the whole output,
+  and piping blip through head or wc reports the last stage's exit code, not
+  blip's.
+
+Streams:
+  stdout carries only payloads. stderr carries warnings as plain text lines
+  and errors as a single-line JSON error object of the shape
+  {"error":{"code":"…","message":"…"}}.
+
+Exit codes:
+
+Per-command details:
+  blip <command> --help prints that command's section.
+
+`
+
+const helpGoldenSearch = `Usage:
+  blip search [flags] <query…>
+  blip search --query - [flags]
+
+Search the SearXNG instance and print the envelope. --urls prints one result
+URL per line instead.
+
+Flags:
+  -n, --limit int          maximum results to show (default 10; applied client-side)
+      --time-range string  restrict results to day|week|month|year
+      --urls               print one result URL per line instead of the envelope
+      --query string       query text; only "-" (read stdin) is accepted
+
+Query syntax:
+  Engine, category and language selection are part of the query; SearXNG
+  parses them itself. Common forms:
+    !gh nerdctl           search GitHub
+    !images red panda     search the images category
+  A matched bang is stripped from the echoed query. A token with a "!" or ":"
+  prefix that the instance did not consume was searched as literal text; it
+  is reported on stderr as a warning and listed in unknown_bangs.
+
+Bounding output:
+  Keep the envelope small with --limit (and --urls); never pipe blip through
+  head or wc: one envelope is the whole output, and a pipeline reports the
+  last stage's exit code, not blip's.
+
+Exit codes:
+`
+
+const helpGoldenRead = `Usage:
+  blip read [flags] <url…>
+  blip read [flags] -
+
+Read URLs are positional and repeatable; "-" reads the URL list from stdin,
+one URL per line.
+
+Output is one JSON array, one object per URL, in input order — whatever the
+count.
+
+Read flags:
+  --max-chars int         whole-payload budget in characters (default 20000; 0 means the default)
+  --outline               only the heading outline
+  --section <id|heading>  one section by id or heading text; repeatable
+  --for <query>           rank passages against the query
+  --links                 main-content links only
+  --allow-private         permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)
+
+The view flags --outline, --section, --for and --links are mutually
+exclusive: any two truthy views in one call is exit 2. --max-chars composes
+with each of them, capping the whole output of every view.
+
+Multi-URL semantics: every URL is processed even if some fail. A failed URL
+is an entry pairing its url with an error object whose code and message keys
+mirror the stderr error; check error.code per entry. At least one URL that
+produced content is exit 0, none at all is exit 7. A single URL keeps its
+own 3/4/5.
+
+Redirects are followed only within the named site's registrable domain, at
+most 5 hops; a refused hop is error.code redirect_blocked naming the target,
+so no silent destination change ever happens.
+
+Bounding output:
+  Bound every call with --max-chars; never pipe blip through head or wc: one
+  array is the whole output, and a pipeline reports the last stage's exit
+  code, not blip's.
+
+Exit codes:
+`
+
+const helpGoldenDoctor = `Usage:
+  blip doctor [flags]
+
+Diagnose the local setup: the resolved instance URL and its source, the
+instance record, and /healthz reachability. Offline and fast by default,
+with no engine traffic.
+
+Flags:
+      --probe          also read /config and probe engines (online, slower)
+      --engines a,b    engines to probe (requires --probe)
+      --all-engines    probe every engine in /config (requires --probe)
+
+Findings are the payload: doctor writes its single-line JSON to stdout on
+every diagnosis, including failing ones, so the findings and the exit code
+carry the severity; stderr carries no diagnosis.
+
+Exit codes:
+`
+
+const helpGoldenInstance = `Usage:
+  blip instance up [flags]
+  blip instance down [flags]
+
+Start — or verify — the local instance and print its URL. up prints only the
+URL line to stdout and writes progress and warnings to stderr, so
+SEARXNG_URL=$(blip instance up) works.
+
+Stop and remove the local instance, delete its state and sweep leftovers.
+down is best-effort: every step is attempted, the first failure is reported
+once, and nothing is printed on stdout.
+
+Flags:
+
+The global --url flag is validated here and not used: the destination comes
+from the instance state.
+
+Exit codes:
+`

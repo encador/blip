@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -563,10 +564,18 @@ func TestSearchHelp(t *testing.T) {
 	if strings.HasPrefix(strings.TrimSpace(text), "{") {
 		t.Fatalf("search --help must be text: %q", text)
 	}
-	for _, want := range []string{"--limit", "--time-range", "--urls", "--query", "!gh", ":fr", "!!"} {
+	for _, want := range []string{"--limit", "--time-range", "--urls", "--query", "!gh", "Common forms:", "!!"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("search --help does not mention %q: %q", want, text)
 		}
+	}
+	// Corrected in place by job 0301 (case 6 of job 0299): the loop used to
+	// require ":fr", the language prefix of the ":fr !wp" example the fix
+	// replaces because it teaches wikipedia, an engine the embedded keep_only
+	// set dropped. The language-selection form is pinned structurally instead,
+	// so the replacement example passes with any two-letter prefix.
+	if !regexp.MustCompile(`:[a-z]{2}\s+![a-z0-9]+`).MatchString(text) {
+		t.Fatalf("search --help carries no language-prefixed bang example (:xx !bang): %q", text)
 	}
 	if errb.Len() != 0 {
 		t.Fatalf("search --help wrote to stderr: %q", errb.String())
@@ -1392,11 +1401,22 @@ func TestSearchHelpContent(t *testing.T) {
 			},
 		},
 		{
+			// Corrected in place by job 0301 (case 6 of job 0299): the row
+			// used to require the ":fr !wp" example, which teaches wikipedia —
+			// an engine the embedded keep_only set dropped (DECISIONS
+			// 2026-11-27: "!wp" degrades to the unknown-bang warning). The
+			// language-prefix form stays pinned structurally, so the row keeps
+			// its fact (language selection is part of the query) without
+			// naming a pruned engine; the bang-to-keep_only check is case 5's
+			// (TestSearchHelpExampleBangsAreKeptEngines).
 			name: "query syntax",
 			args: args,
-			want: []string{"!gh", "!images", ":fr !wp", "stripped", "unknown_bangs", "external_bang", "stderr"},
+			want: []string{"!gh", "!images", "stripped", "unknown_bangs", "external_bang", "stderr"},
 			wantAny: [][]string{
 				{"exit 2", "exit code 2", "exit status 2"},
+			},
+			regexps: []string{
+				`(^|\s):[a-z]{2}\s+![a-z0-9]+`,
 			},
 		},
 		{
@@ -1416,13 +1436,239 @@ func TestSearchHelpContent(t *testing.T) {
 			// upstream-or-policy error, and the header table says so; the
 			// regexp is scoped to the exit-codes block's code-5 line, so the
 			// list of 0/2/3/4 above it cannot satisfy it.
+			// Corrected in place by job 0301 (case 6 of job 0299): the
+			// alternation used to accept "paywall", a code reserved and never
+			// emitted in v1 that is no search concept at all; a search exit-5
+			// line naming it is case 1's failure, not this row's pass.
 			name:  "exit 5 is upstream or policy",
 			args:  args,
 			codes: []string{"5"},
 			regexps: []string{
-				`(?i)exit codes:[^0-9]{0,80}0[^0-9]{0,120}2[^0-9]{0,120}3[^0-9]{0,120}4[^0-9]{0,160}5[^0-9]{0,60}(upstream|policy|403|paywall)`,
+				`(?i)exit codes:[^0-9]{0,80}0[^0-9]{0,120}2[^0-9]{0,120}3[^0-9]{0,120}4[^0-9]{0,160}5[^0-9]{0,60}(upstream|policy|403)`,
 			},
 			absent: []string{"problems found"},
 		},
 	})
+}
+
+// Case 1 of job 0299's contract, frozen by job 0301: search's exit-5 line names
+// exactly DESIGN §6's instance-facing causes — a 403 html-only instance
+// (format_refused), an unusable 2xx body (invalid_response), the 8 MiB body
+// cap (too_large) — in prose or codes, and names neither `paywall` (reserved,
+// never emitted in v1; DECISIONS 2026-11-24) nor any redirect cause: a
+// cross-site redirect in search is external_bang (2) or unexpected_redirect
+// (4), never 5.
+// Measured before the fix: the line reads "5 upstream or policy error (403
+// html-only instance, paywall, blocked cross-site redirect)" — two impossible
+// causes named, the two real ones omitted — so this case fails today for that
+// reason.
+func TestSearchHelpExitFiveNamesTheDesignCauses(t *testing.T) {
+	isolate(t)
+	line := strings.ToLower(helpExitEntry(t, "search", runHelp(t, "search", "--help"), "5"))
+	t.Logf("measured search code-5 entry: %q", line)
+
+	causes := []struct {
+		name    string
+		markers []string
+	}{
+		{name: "a 403 html-only instance (format_refused)", markers: []string{"format_refused", "403"}},
+		{name: "an unusable 2xx body (invalid_response)", markers: []string{"invalid_response", "unusable"}},
+		{name: "the 8 MiB body cap (too_large)", markers: []string{"too_large", "8 mib", "8mib", "8 mb"}},
+	}
+	for _, cause := range causes {
+		if !containsAnyFold(line, cause.markers) {
+			t.Fatalf("search's exit-5 entry does not name %s (none of %q); measured entry: %q", cause.name, cause.markers, line)
+		}
+	}
+	for _, forbidden := range []string{"paywall", "redirect", "302", "cross-site", "cross site"} {
+		if strings.Contains(line, forbidden) {
+			t.Fatalf("search's exit-5 entry carries %q, which DESIGN §6 says is not a search exit-5 cause; measured entry: %q", forbidden, line)
+		}
+	}
+}
+
+// Case 2 of job 0299's contract, frozen by job 0301: the `!!` rule states what
+// happens — the request is made, SearXNG answers with a 302 to a third-party
+// engine, and blip refuses to follow it (exit 2 external_bang naming the
+// target) — and the text does not contain "before the request". Measured in
+// redirectError (internal/search/search.go), external_bang is classified from
+// the instance's 302 response; there is no client-side pre-scan.
+// Measured before the fix: the sentence reads "external bangs are refused
+// before the request — exit 2 external_bang — because following one would make
+// blip talk to a third-party engine." It claims the pre-scan, never says the
+// request is made or that SearXNG answers 302, and so fails today.
+func TestSearchHelpExternalBangStatesTheUnfollowedRedirect(t *testing.T) {
+	isolate(t)
+	text := runHelp(t, "search", "--help")
+	paragraph := helpBangProse(t, "search", text)
+	flat := strings.Join(strings.Fields(paragraph), " ")
+	lower := strings.ToLower(flat)
+	t.Logf("measured external-bang prose: %q", flat)
+
+	if strings.Contains(strings.ToLower(text), "before the request") {
+		t.Fatalf("search --help carries \"before the request\", the client-side pre-scan that does not exist (external_bang is classified from the instance's 302); the text:\n%s", text)
+	}
+	for _, want := range []string{"external_bang", "target"} {
+		if !strings.Contains(lower, want) {
+			t.Fatalf("the external-bang prose does not carry %q; measured prose: %q", want, flat)
+		}
+	}
+	if !containsAnyFold(flat, []string{"exit 2", "exit code 2", "exit status 2"}) {
+		t.Fatalf("the external-bang prose does not name exit 2; measured prose: %q", flat)
+	}
+	if !strings.Contains(lower, "302") {
+		t.Fatalf("the external-bang prose does not state that SearXNG answers with a 302; measured prose: %q", flat)
+	}
+	if !containsAnyFold(flat, []string{"refuse to follow", "refuses to follow", "refused to follow", "does not follow", "never follows", "not followed", "unfollowed"}) {
+		t.Fatalf("the external-bang prose does not state that blip refuses to follow the redirect; measured prose: %q", flat)
+	}
+	requestMade := regexp.MustCompile(`(?i)(request[^.]{0,80}(made|sent|issued|performed)|(makes?|sends?|issues?)[^.]{0,40}request)`)
+	if !requestMade.MatchString(flat) {
+		t.Fatalf("the external-bang prose does not state that the request is made; measured prose: %q", flat)
+	}
+	if !containsAnyFold(flat, []string{"third-party", "third party"}) {
+		t.Fatalf("the external-bang prose does not name the third-party engine the 302 points at; measured prose: %q", flat)
+	}
+}
+
+// Case 5 of job 0299's contract, frozen by job 0301: every bang named in
+// search --help's query-syntax examples must resolve to an engine in the
+// embedded keep_only set. The set is read from internal/instance/settings.yml
+// at test time (the file is the instance's own settings, so a hand-pinned copy
+// would drift); a bang resolves through the stock SearXNG shortcut recorded in
+// bangEngines below, or is the engine's own name.
+// The examples name !gh, !images and !so. The shortcut map below is measured
+// from the upstream master searx/settings.yml (github.com/searxng/searxng),
+// where stackoverflow's shortcut is !st and !so is not a shortcut at all; so the
+// live ":de !so string formatting" example resolves to no engine and fails this
+// case — a blip-managed instance warns it as an unknown bang, the very defect the
+// help text is meant to remove. The example must use a real shortcut, e.g.
+// ":de !st string formatting".
+func TestSearchHelpExampleBangsAreKeptEngines(t *testing.T) {
+	isolate(t)
+	text := runHelp(t, "search", "--help")
+	kept := embeddedKeepOnly(t)
+	t.Logf("fixture: %d keep_only entries from internal/instance/settings.yml: %v", len(kept), kept)
+
+	// The stock SearXNG engine shortcut spellings, measured from the upstream
+	// master searx/settings.yml (github.com/searxng/searxng): gh is github, st
+	// is stackoverflow, su is superuser, ubuntu is askubuntu, mdn is mdn, br is
+	// brave, pe is pexels, wci is wikicommons.images and goc is google cse.
+	// mankier has no shortcut. A bang that is an engine's own name, or a
+	// category such as images, needs no mapping.
+	bangEngines := map[string]string{
+		"gh":     "github",
+		"st":     "stackoverflow",
+		"su":     "superuser",
+		"ubuntu": "askubuntu",
+		"mdn":    "mdn",
+		"br":     "brave",
+		"pe":     "pexels",
+		"wci":    "wikicommons.images",
+		"goc":    "google cse",
+	}
+
+	bangs := exampleBangs(t, text)
+	t.Logf("fixture: query-syntax example bangs: %v", bangs)
+	if len(bangs) == 0 {
+		t.Fatalf("search --help's query-syntax block names no example bang; the examples are the one place the syntax is taught:\n%s", text)
+	}
+	if !containsAnyFold(strings.Join(bangs, " "), []string{"gh"}) {
+		t.Fatalf("the query-syntax examples no longer carry the !gh example job 0299 says stands; measured bangs: %v", bangs)
+	}
+	for _, bang := range bangs {
+		engine := bang
+		if mapped, ok := bangEngines[bang]; ok {
+			engine = mapped
+		}
+		ok := keepsEngine(kept, engine)
+		t.Logf("fixture: example bang !%s resolves to engine %q; keep_only carries it: %v", bang, engine, ok)
+		if !ok {
+			t.Fatalf("the query-syntax example bang !%s resolves to engine %q, which the embedded keep_only set does not keep (it would warn as an unknown bang on a blip-managed instance); keep_only: %v", bang, engine, kept)
+		}
+	}
+}
+
+// embeddedKeepOnly reads the embedded settings' engine allow-list from
+// internal/instance/settings.yml, the file `blip instance up` writes into the
+// managed instance, and returns its entries lowercased.
+func embeddedKeepOnly(t *testing.T) []string {
+	t.Helper()
+	path := filepath.Join("..", "instance", "settings.yml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var entries []string
+	inList := false
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "keep_only:" {
+			inList = true
+			continue
+		}
+		if !inList || trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "- ") {
+			break
+		}
+		entries = append(entries, strings.ToLower(strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))))
+	}
+	if len(entries) == 0 {
+		t.Fatalf("%s carries no keep_only entries; the fixture cannot measure the kept set", path)
+	}
+	return entries
+}
+
+// keepsEngine reports whether keep_only holds engine: as a whole entry
+// ("google cse"), or as one of the engines an entry names ("brave.images",
+// "google cse images" — the images engines a category example needs).
+func keepsEngine(kept []string, engine string) bool {
+	for _, entry := range kept {
+		if entry == engine {
+			return true
+		}
+		for _, field := range strings.Fields(entry) {
+			if field == engine {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// exampleBangs returns the bang names used by the lines of search --help's
+// "Common forms:" example block, lowercased and stripped of punctuation.
+func exampleBangs(t *testing.T, text string) []string {
+	t.Helper()
+	var bangs []string
+	inBlock, found := false, false
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !inBlock {
+			if strings.HasSuffix(trimmed, "Common forms:") {
+				inBlock, found = true, true
+			}
+			continue
+		}
+		if trimmed == "" {
+			break
+		}
+		if !strings.HasPrefix(trimmed, "!") && !strings.HasPrefix(trimmed, ":") {
+			break
+		}
+		for _, field := range strings.Fields(trimmed) {
+			if !strings.HasPrefix(field, "!") {
+				continue
+			}
+			if name := strings.ToLower(strings.Trim(field, "!.,;:")); name != "" {
+				bangs = append(bangs, name)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("search --help carries no %q example block:\n%s", "Common forms:", text)
+	}
+	return bangs
 }
