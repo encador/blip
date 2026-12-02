@@ -165,6 +165,13 @@ task. Drafter files: the five `internal/cli/*_test.go` files; writer
 files: `internal/cli/help.go` (every text lives there; no other file
 changes unless a routing case demands it).
 
+One surface pin folds in first (runner 0288's flagged decision,
+mine to make): `blip instance --help up` prints the instance
+section — the interim complete-document shape is corrected in place;
+the routing rule is uniform, no exceptions: `--help` anywhere within
+a command's parse prints that command's section, at top level the
+complete document.
+
 The wording is the writer's; each pinned fact is a case. Header:
 
 - What blip is: agent-facing search (a SearXNG instance, configured
