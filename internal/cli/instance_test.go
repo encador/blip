@@ -882,3 +882,95 @@ func TestInstanceURLFlagHelpSaysValidatedNotUsed(t *testing.T) {
 		})
 	}
 }
+
+// The instance section's facts, frozen by job 0295 (task 2 of
+// work/0287-agent-help.architect/job.md): `up` prints only the URL line to
+// stdout (the `SEARXNG_URL=$(blip instance up)` substitution), progress and
+// warnings on stderr; `down` is best-effort and prints nothing on stdout;
+// `--image`; and the exit codes. One row per fact; see helpFactCase.
+// Measured at this base: the --image row is already carried by the merged
+// section task 1 moved in (green, regression pin); the up/stdout, down and
+// exit-code rows redden — the section never names the streams, the
+// substitution form, best-effort down, or its exit codes.
+func TestInstanceHelpContent(t *testing.T) {
+	isolate(t)
+	args := []string{"instance", "--help"}
+	runHelpFactCases(t, []helpFactCase{
+		{
+			name: "up prints only the URL line",
+			args: args,
+			want: []string{"stdout", "stderr", "warnings"},
+			wantAny: [][]string{
+				{"SEARXNG_URL=$(blip instance up)", "SEARXNG_URL=$(blip instance", "$(blip instance up)"},
+				{"progress", "status lines"},
+			},
+		},
+		{
+			// Tightened by job 0298 from review 0297: "best-effort" alone used
+			// to satisfy this row, and "stdout" could come from up's URL-line
+			// sentence. The regexp keeps down, best-effort and the
+			// nothing-on-stdout fact in one sentence: it cannot cross a period,
+			// and down's usage line reaches up's stdout only across the period
+			// after "print its URL.". Deleting "and nothing is printed on
+			// stdout" reddens the row.
+			name: "down is best-effort",
+			args: args,
+			want: []string{"down", "stdout"},
+			regexps: []string{
+				`(?i)down[^.]{0,240}best-effort[^.]{0,240}((nothing|no output)[^.]{0,120}stdout|stdout[^.]{0,120}(nothing|no output))`,
+			},
+		},
+		{
+			name: "image flag",
+			args: args,
+			want: []string{"--image"},
+		},
+		{
+			name:  "exit codes",
+			args:  args,
+			codes: []string{"0", "4", "5"},
+		},
+	})
+}
+
+// TestInstanceHelpRoutingByteIdentity pins the pre-word --help routing for the
+// merged instance section: a --help before or after the subcommand word prints
+// the same bytes, and it wins over a bad --url before the word too. It joins
+// the routing-case idiom of TestInstanceSubcommandWithGlobalsBeforeWord
+// (search_test.go); the byte comparison lives here, so a section missing a flag
+// or the down text reddens, not just the opening usage block.
+// Measured at this base: all three spellings print the merged section
+// byte-identically (0294 made the routing uniform) — regression pins.
+func TestInstanceHelpRoutingByteIdentity(t *testing.T) {
+	isolate(t)
+	cases := []struct {
+		name      string
+		args      []string
+		reference []string
+	}{
+		{
+			name:      "help before down",
+			args:      []string{"instance", "--help", "down"},
+			reference: []string{"instance", "down", "--help"},
+		},
+		{
+			name:      "help before up wins over a bad url",
+			args:      []string{"instance", "--help", "up", "--url", "garbage"},
+			reference: []string{"instance", "up", "--help"},
+		},
+		{
+			name:      "help before up",
+			args:      []string{"instance", "--help", "up"},
+			reference: []string{"instance", "up", "--help"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := runHelp(t, tc.reference...)
+			got := runHelp(t, tc.args...)
+			if got != want {
+				t.Fatalf("%v printed %d bytes, not the %d bytes of %v:\n--- got ---\n%s\n--- want ---\n%s", tc.args, len(got), len(want), tc.reference, got, want)
+			}
+		})
+	}
+}

@@ -143,11 +143,11 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		if words := pre.Args(); len(words) > 0 && (words[0] == "up" || words[0] == "down") {
 			// --help and --version are always text, and win over any --url.
-			// A help flag before a known instance word keeps the complete
-			// document (the word names a command whose section is in it);
-			// `instance --help` with no word prints the instance section.
+			// `--help` anywhere within instance's parse prints the instance
+			// section — uniform routing, no exceptions: the word names a
+			// command whose section it is.
 			if *preHelp {
-				fmt.Fprint(stdout, helpDocument())
+				fmt.Fprint(stdout, helpInstance)
 				return exitOK
 			}
 			if *preVersion {

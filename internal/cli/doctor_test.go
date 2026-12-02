@@ -1603,3 +1603,37 @@ func TestDoctorProbePreflightWrongShapeEntries(t *testing.T) {
 		t.Fatalf("an entry-wrong preflight body recorded %d probe requests (engines %v), want none: %+v", len(probes), engineNames, probes)
 	}
 }
+
+// The doctor section's facts, frozen by job 0295 (task 2 of
+// work/0287-agent-help.architect/job.md): the existing diagnosis content is
+// folded into the section, the findings-are-the-payload line (stdout JSON on
+// failing diagnoses too), and its exit codes. One row per fact; see
+// helpFactCase.
+// Measured at this base: the diagnosis and exit-code rows are already carried
+// by the section task 1 folded in (green, regression pins); the
+// findings-are-the-payload row reddens — the section never names stdout, JSON
+// or the findings.
+func TestDoctorHelpContent(t *testing.T) {
+	isolate(t)
+	args := []string{"doctor", "--help"}
+	runHelpFactCases(t, []helpFactCase{
+		{
+			name: "diagnosis content folded in",
+			args: args,
+			want: []string{"diagnose", "/healthz", "--probe", "--engines", "--all-engines"},
+		},
+		{
+			name: "findings are the payload",
+			args: args,
+			want: []string{"stdout", "JSON", "findings"},
+			wantAny: [][]string{
+				{"failing", "failure", "problems found", "even when"},
+			},
+		},
+		{
+			name:  "exit codes",
+			args:  args,
+			codes: []string{"0", "4", "5"},
+		},
+	})
+}

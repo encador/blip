@@ -1929,3 +1929,90 @@ func TestReadSectionNoSectionEchoBoundedMultiURL(t *testing.T) {
 		}
 	}
 }
+
+// The read section's facts, frozen by job 0295 (task 2 of
+// work/0287-agent-help.architect/job.md): the usage forms (positional,
+// repeatable URLs; `-` reads the list from stdin), the output shape (one JSON
+// array, one object per URL in order), the flags (the whole-payload
+// --max-chars budget, the mutually exclusive views, --allow-private), the
+// multi-URL semantics (per-entry error.code, exit 0 on partial, 7 when nothing
+// produced content, a single URL keeping its own 3/4/5), the bounding line, the
+// redirect rule, and the exit codes. One row per fact; see helpFactCase.
+// Measured at this base: the flags row reddens on the whole-payload budget;
+// every other row reddens on content the section does not carry at all (no
+// stdin form, no output shape, no multi-URL prose, no bounding line, no
+// redirect rule, no exit table).
+func TestReadHelpContent(t *testing.T) {
+	isolate(t)
+	args := []string{"read", "--help"}
+	runHelpFactCases(t, []helpFactCase{
+		{
+			name: "usage forms",
+			args: args,
+			want: []string{"blip read", "<url", "stdin"},
+			// "repeatable" alone is not enough: read's flag text uses it for
+			// --section (`one section by id or heading text; repeatable`), so the
+			// fact is pinned as repeatable URLs, near the usage's <url…> token.
+			regexps: []string{`(?i)(url[^.]{0,120}repeat|repeat[^.]{0,120}url)`},
+		},
+		{
+			name: "output shape",
+			args: args,
+			want: []string{"JSON array", "object"},
+			wantAny: [][]string{
+				{"in order", "same order", "input order"},
+			},
+		},
+		{
+			name: "flags",
+			args: args,
+			want: []string{"--max-chars", "20000", "--outline", "--section", "--for", "--links", "mutually exclusive", "--allow-private"},
+			wantAny: [][]string{
+				{"whole payload", "whole-payload", "whole output", "entire payload", "across all URLs"},
+				{"0 means the default", "0 → the default", "0 selects the default", "0 keeps the default", "0 restores the default"},
+			},
+		},
+		{
+			// Pinned by job 0298 from review 0297's uncovered facts: the views
+			// paragraph must say the cap composes with the views. The window
+			// starts at the view-flag sentence and crosses its period, so the
+			// read-flag listing (where --max-chars precedes --outline and no
+			// view sentence precedes it) cannot satisfy it; deleting the
+			// composition sentence reddens the row.
+			name: "views compose with the cap",
+			args: args,
+			want: []string{"--max-chars"},
+			regexps: []string{
+				`(?i)(view flags|mutually exclusive)[\s\S]{0,240}--max-chars[\s\S]{0,80}(composes|capping)`,
+			},
+		},
+		{
+			name: "multi-URL semantics",
+			args: args,
+			want: []string{"error.code", "at least one", "url"},
+			wantAny: [][]string{
+				{"exit 0", "exit code 0"},
+				{"3/4/5", "3, 4, 5", "3, 4 and 5", "its own 3", "single URL keeps", "own code"},
+			},
+		},
+		{
+			name:    "bounding line",
+			args:    args,
+			want:    []string{"--max-chars"},
+			regexps: []string{`(?i)(\bhead\b[^.]{0,300}--max-chars|--max-chars[^.]{0,300}\bhead\b)`},
+		},
+		{
+			name: "redirects",
+			args: args,
+			want: []string{"registrable", "redirect", "silent"},
+			wantAny: [][]string{
+				{"5 hops", "five hops", "≤ 5", "<= 5", "max 5", "at most 5"},
+			},
+		},
+		{
+			name:  "exit codes",
+			args:  args,
+			codes: []string{"0", "2", "3", "4", "5", "7"},
+		},
+	})
+}

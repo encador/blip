@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -643,5 +644,323 @@ func TestHelpSurfaceWinsOverBadURLSweep(t *testing.T) {
 				t.Fatalf("%v printed no help text", swept)
 			}
 		})
+	}
+}
+
+// The help-content fact pins, frozen by job 0295 (task 2 of
+// work/0287-agent-help.architect/job.md): one row per fact named in that
+// task's lists. Every row runs a real spelling through the CLI and asserts
+// the fact's own markers in the measured help output — flag names, code
+// numbers, the stdin form, the error-object shape, `$BLIP_SEARXNG_URL` — so a
+// row reddens exactly when the text does not carry its fact. Wording is the
+// writer's.
+
+// helpFactCase is one pinned fact. args is the spelling that must print the
+// text carrying it; header restricts the assertion to the complete document's
+// header (the bytes before the first section). want markers must all appear in
+// the text's whitespace-normalised body (help prose wraps lines, so matching is
+// per fact, not per line); each wantAny group must contribute one marker; each
+// regexp must match; absent markers must not appear; codes must be named in
+// the text's "Exit codes:" block, one per line when codesOnOwnLine is set (the
+// header's table).
+type helpFactCase struct {
+	name           string
+	args           []string
+	header         bool
+	want           []string
+	wantAny        [][]string
+	regexps        []string
+	absent         []string
+	codes          []string
+	codesOnOwnLine bool
+}
+
+// runHelpFactCases runs one help row per fact through the real CLI.
+func runHelpFactCases(t *testing.T, cases []helpFactCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			text := runHelp(t, tc.args...)
+			scope := text
+			if tc.header {
+				scope = helpHeaderText(t)
+			}
+			flat := strings.ToLower(strings.Join(strings.Fields(scope), " "))
+			// regexps see a case-preserving flattening: a fact can pin
+			// case (the `SEARXNG_URL` alias is not `searxng_url`), while
+			// want/wantAny/absent stay case-insensitive contains.
+			flatCase := strings.Join(strings.Fields(scope), " ")
+			for _, want := range tc.want {
+				if !strings.Contains(flat, strings.ToLower(want)) {
+					t.Fatalf("%s: the help text does not carry the %q marker its fact requires; measured text:\n%s", tc.name, want, scope)
+				}
+			}
+			for _, group := range tc.wantAny {
+				matched := false
+				for _, want := range group {
+					if strings.Contains(flat, strings.ToLower(want)) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					t.Fatalf("%s: the help text carries none of %q, one of which its fact requires; measured text:\n%s", tc.name, group, scope)
+				}
+			}
+			for _, pattern := range tc.regexps {
+				if !regexp.MustCompile(pattern).MatchString(flatCase) {
+					t.Fatalf("%s: the help text does not match %q; measured text:\n%s", tc.name, pattern, scope)
+				}
+			}
+			for _, bad := range tc.absent {
+				if strings.Contains(flat, strings.ToLower(bad)) {
+					t.Fatalf("%s: the help text carries %q, which its fact forbids; measured text:\n%s", tc.name, bad, scope)
+				}
+			}
+			if len(tc.codes) > 0 {
+				wantHelpExitCodes(t, tc.name, scope, tc.codes, tc.codesOnOwnLine)
+			}
+		})
+	}
+}
+
+// helpHeaderText returns the complete document's header: the bytes before the
+// first section (search's usage block, measured from its own --help spelling)
+// begins. The header fact pins must hold in the header itself, not anywhere in
+// the document.
+func helpHeaderText(t *testing.T) string {
+	t.Helper()
+	doc := runHelp(t, "--help")
+	block := wantSectionUsage(t, "search", runHelp(t, "search", "--help"), "search")
+	at := strings.Index(doc, block)
+	if at <= 0 {
+		t.Fatalf("the complete document does not carry the search section after a header; the header cannot be delimited: %q", doc)
+	}
+	return doc[:at]
+}
+
+// helpExitCodeBlock returns a help text's "Exit codes:" block: the heading line
+// and the non-blank lines beneath it up to the next blank line. The heading is
+// a line beginning "Exit code" (doctor's idiom), so a prose mention of one code
+// elsewhere does not pass for the block.
+func helpExitCodeBlock(t *testing.T, name, text string) string {
+	t.Helper()
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "exit code") {
+			block := []string{line}
+			for _, rest := range lines[i+1:] {
+				if strings.TrimSpace(rest) == "" {
+					break
+				}
+				block = append(block, rest)
+			}
+			return strings.Join(block, "\n")
+		}
+	}
+	t.Fatalf("%s: the help text carries no \"Exit codes:\" block; measured text:\n%s", name, text)
+	return ""
+}
+
+// wantHelpExitCodes asserts the text's exit-codes block names every code. A
+// code is a decimal token: with codesOnOwnLine it must begin a line (the
+// header's one-line-per-code table), otherwise any block line carrying it as a
+// standalone number counts.
+func wantHelpExitCodes(t *testing.T, name, text string, codes []string, ownLine bool) {
+	t.Helper()
+	block := helpExitCodeBlock(t, name, text)
+	for _, code := range codes {
+		found := false
+		token := regexp.MustCompile(`(^|[^0-9])` + regexp.QuoteMeta(code) + `([^0-9]|$)`)
+		for _, line := range strings.Split(block, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			if ownLine {
+				if strings.TrimSuffix(fields[0], ":") == code {
+					found = true
+					break
+				}
+				continue
+			}
+			if token.MatchString(line) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("%s: the Exit codes block does not name code %s; block:\n%s", name, code, block)
+		}
+	}
+}
+
+// flagListings counts the lines of text that list flag as a flag: the line's
+// first token is the flag itself (`--url string ...`, `--version ...`), or the
+// first token is a short form ending in a comma and the second is the flag
+// (`-n, --limit ...`). Prose mentions and a `blip <command> --help` pointer are
+// not flag listings.
+func flagListings(text, flag string) int {
+	n := 0
+	for _, line := range strings.Split(text, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == flag {
+			n++
+			continue
+		}
+		if strings.HasSuffix(fields[0], ",") && len(fields) > 1 && fields[1] == flag {
+			n++
+		}
+	}
+	return n
+}
+
+// TestHelpHeaderContent pins the header's facts from task 2's list: what blip
+// is, the bounding rule, the stream rule, the exit-code table, configuration,
+// and the pointer to per-command help. `blip --help` prints the header first,
+// so every row asserts against the header alone.
+// Measured at this base: the header is the usage line, the command index and
+// the global-flag list — none of these facts; every row reddens, and the
+// exit-table row reddens on the missing "Exit codes:" block.
+func TestHelpHeaderContent(t *testing.T) {
+	isolate(t)
+	args := []string{"--help"}
+	runHelpFactCases(t, []helpFactCase{
+		{
+			// Tightened by job 0298 from review 0297: the old wantAny
+			// {"instance up"} was satisfied by the Commands index line, so the
+			// prose fact (an instance configured by URL or started with
+			// instance up) could be deleted without reddening. The regexp ties
+			// the marker to "configured" in the prose, which the command
+			// index line cannot satisfy.
+			name:   "what blip is",
+			args:   args,
+			header: true,
+			want:   []string{"SearXNG", "markdown", "stdout", "JSON"},
+			wantAny: [][]string{
+				{"agent", "agents"},
+				{"short-lived", "one process", "per call"},
+			},
+			regexps: []string{
+				`(?i)configured[^.]{0,240}instance up`,
+			},
+		},
+		{
+			name:   "bounding rule",
+			args:   args,
+			header: true,
+			want:   []string{"envelope", "pipeline", "--limit", "--urls", "--max-chars"},
+			regexps: []string{
+				`(?i)\bhead\b`,
+				`(?i)\bwc\b`,
+			},
+			wantAny: [][]string{
+				{"last stage", "last command", "final stage", "last process"},
+			},
+		},
+		{
+			name:   "stream rule",
+			args:   args,
+			header: true,
+			want:   []string{"stdout", "stderr"},
+			wantAny: [][]string{
+				{"warning", "warnings"},
+				{`{"error":{"code"`, `{"error": {"code`, `"error":{"code"`},
+				{"single-line", "single line", "one line"},
+			},
+		},
+		{
+			name:           "exit-code table",
+			args:           args,
+			header:         true,
+			codes:          []string{"0", "2", "3", "4", "5", "7"},
+			codesOnOwnLine: true,
+		},
+		{
+			name:   "configuration",
+			args:   args,
+			header: true,
+			want:   []string{"--url", "$BLIP_SEARXNG_URL", "instance.json"},
+			regexps: []string{
+				`(^|[^_])SEARXNG_URL`,
+				`--url[^.]{0,240}\$BLIP_SEARXNG_URL[^.]{0,240}instance\.json`,
+				`(?i)((exit 4|exit code 4)[^.]{0,240}(instance up|--url)|(instance up|--url)[^.]{0,240}(exit 4|exit code 4))`,
+			},
+			wantAny: [][]string{
+				{"exit 4", "exit code 4"},
+			},
+		},
+		{
+			name:   "pointer",
+			args:   args,
+			header: true,
+			want:   []string{"--help"},
+			wantAny: [][]string{
+				{"blip <command> --help", "<command> --help", "per-command --help", "per-command help", "each command's --help", "every command's --help"},
+			},
+		},
+	})
+}
+
+// TestHelpCompositionKeepsGlobalFlagsInTheHeader pins the composition rule at
+// text level once: `--url` and `--help` are listed exactly once in the whole
+// document, in the header; `--version` is top-level only; a section lists no
+// global flag; and no help text answers a usage question by pointing at a
+// document outside blip (no `AGENTS.md`, no docs URL).
+// Measured at this base: the header lists each global flag once and --version
+// once, but every section repeats `--url` and `--help` (search, doctor,
+// instance) — so the section rows redden; the outside-document row is green.
+func TestHelpCompositionKeepsGlobalFlagsInTheHeader(t *testing.T) {
+	isolate(t)
+	doc := runHelp(t, "--help")
+	header := helpHeaderText(t)
+
+	for _, flag := range []string{"--url", "--help"} {
+		if n := flagListings(header, flag); n != 1 {
+			t.Fatalf("the header lists %s %d times, want exactly once: global flags are the header's: %q", flag, n, header)
+		}
+	}
+	if n := flagListings(doc, "--version"); n != 1 {
+		t.Fatalf("the document lists --version %d times, want exactly once, in the header (top-level only): %q", n, doc)
+	}
+
+	sections := []struct {
+		name string
+		args []string
+	}{
+		{name: "search", args: []string{"search", "--help"}},
+		{name: "read", args: []string{"read", "--help"}},
+		{name: "doctor", args: []string{"doctor", "--help"}},
+		{name: "instance", args: []string{"instance", "--help"}},
+	}
+	all := []string{doc}
+	for _, section := range sections {
+		text := runHelp(t, section.args...)
+		all = append(all, text)
+		for _, flag := range []string{"--url", "--help"} {
+			if n := flagListings(text, flag); n != 0 {
+				t.Fatalf("the %s section lists the global flag %s %d times; a section lists only its own flags: %q", section.name, flag, n, text)
+			}
+		}
+		if n := flagListings(text, "--version"); n != 0 {
+			t.Fatalf("the %s section lists --version %d times; it is top-level only: %q", section.name, n, text)
+		}
+	}
+
+	for _, text := range all {
+		for _, bad := range []string{"AGENTS.md"} {
+			if strings.Contains(text, bad) {
+				t.Fatalf("a help text points at %q, a document outside blip: %q", bad, text)
+			}
+		}
+		for _, line := range strings.Split(text, "\n") {
+			lowered := strings.ToLower(line)
+			if strings.Contains(line, "://") && (strings.Contains(lowered, "doc") || strings.Contains(lowered, "readme")) {
+				t.Fatalf("a help text points at an outside document: %q", line)
+			}
+		}
 	}
 }

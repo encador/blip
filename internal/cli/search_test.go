@@ -977,13 +977,18 @@ func TestInstanceSubcommandWithGlobalsBeforeWord(t *testing.T) {
 	})
 
 	t.Run("help before up", func(t *testing.T) {
-		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "instance", "--help", "up")
-		if code != 0 {
-			t.Fatalf("instance --help up: exit code %d, want 0", code)
-		}
-		if text := out.String(); !strings.Contains(text, "Commands") {
-			t.Fatalf("instance --help up did not print usage: %q", text)
+		// Corrected by job 0295 in place (task 2's routing pin): --help
+		// anywhere within a command's parse prints that command's section,
+		// uniform, no exceptions. The interim pin here was the complete
+		// document; it now pins the instance section and the absence of the
+		// header's Commands: index.
+		// Measured at this base: `instance --help up` prints the complete
+		// document (header plus every section), so this case reddens for the
+		// routing gap it corrects.
+		text := runHelp(t, "instance", "--help", "up")
+		wantSectionUsage(t, "instance --help up", text, "instance up")
+		if strings.Contains(text, "Commands:") {
+			t.Fatalf("instance --help up printed the complete document, not the instance section: %q", text)
 		}
 	})
 
@@ -1355,4 +1360,69 @@ func TestSearchTimeRangeEchoBounded(t *testing.T) {
 	if n := len([]rune(message)); n > messageBound {
 		t.Fatalf("error.message is %d runes, want %d at most (the 200-rune echo plus its wording)", n, messageBound)
 	}
+}
+
+// The search section's facts, frozen by job 0295 (task 2 of
+// work/0287-agent-help.architect/job.md): usage forms including --query -,
+// the flags with their defaults, the query syntax the instance parses (and the
+// refused external bangs), the bounding line naming search's own flags, and
+// its exit codes. One row per fact; see helpFactCase.
+// Measured at this base: the usage and flags rows are already carried by the
+// section task 1 moved in (green, regression pins); the query-syntax, bounding
+// and exit-code rows redden — unknown_bangs/external_bang, the head/wc rule
+// and the exit table are nowhere in the text.
+func TestSearchHelpContent(t *testing.T) {
+	isolate(t)
+	args := []string{"search", "--help"}
+	runHelpFactCases(t, []helpFactCase{
+		{
+			name: "usage forms",
+			args: args,
+			want: []string{"blip search", "--query -"},
+			wantAny: [][]string{
+				{"<query", "query…", "query words"},
+			},
+		},
+		{
+			name: "flags",
+			args: args,
+			want: []string{"-n, --limit", "--time-range", "day|week|month|year", "--urls"},
+			wantAny: [][]string{
+				{"default 10", "defaults to 10", "default: 10", "default is 10"},
+			},
+		},
+		{
+			name: "query syntax",
+			args: args,
+			want: []string{"!gh", "!images", ":fr !wp", "stripped", "unknown_bangs", "external_bang", "stderr"},
+			wantAny: [][]string{
+				{"exit 2", "exit code 2", "exit status 2"},
+			},
+		},
+		{
+			name:    "bounding line",
+			args:    args,
+			want:    []string{"--limit", "--urls"},
+			regexps: []string{`(?i)(\bhead\b[^.]{0,240}--limit|--limit[^.]{0,240}\bhead\b)`},
+		},
+		{
+			name:  "exit codes",
+			args:  args,
+			codes: []string{"0", "2", "3", "4", "5"},
+		},
+		{
+			// Pinned by job 0298 from review 0297: search's code 5 used to
+			// carry doctor's "problems found". DESIGN §5 defines 5 as the
+			// upstream-or-policy error, and the header table says so; the
+			// regexp is scoped to the exit-codes block's code-5 line, so the
+			// list of 0/2/3/4 above it cannot satisfy it.
+			name:  "exit 5 is upstream or policy",
+			args:  args,
+			codes: []string{"5"},
+			regexps: []string{
+				`(?i)exit codes:[^0-9]{0,80}0[^0-9]{0,120}2[^0-9]{0,120}3[^0-9]{0,120}4[^0-9]{0,160}5[^0-9]{0,60}(upstream|policy|403|paywall)`,
+			},
+			absent: []string{"problems found"},
+		},
+	})
 }
