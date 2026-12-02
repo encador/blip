@@ -666,6 +666,24 @@ func TestReadHelpStaysText(t *testing.T) {
 	}
 }
 
+// Case 2 of job 0289 (routing) — `read --help` prints read's own section,
+// exit 0, stderr empty: the read flags block and read's own usage block, and
+// no header Commands: index. Measured at this base: read --help prints the
+// global block plus "Read flags" — no read usage line, and the header's
+// Commands: index is present (the old global fallback).
+func TestReadHelpIsItsOwnSection(t *testing.T) {
+	isolate(t)
+
+	text := runHelp(t, "read", "--help")
+	wantSectionUsage(t, "read --help", text, "read")
+	if !strings.Contains(text, "Read flags") {
+		t.Fatalf("read --help does not carry the read flags block: %q", text)
+	}
+	if strings.Contains(text, "Commands:") {
+		t.Fatalf("read --help carries the header's Commands: index: %q", text)
+	}
+}
+
 // Cases pinned by review 0060 (task 3 triage).
 
 func TestReadMalformedInMultiFailsWholeCall(t *testing.T) {

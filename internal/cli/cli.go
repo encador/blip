@@ -34,22 +34,6 @@ const (
 // msgNoURL is the not-configured hint; it names both fixes.
 const msgNoURL = "no SearXNG instance configured: set BLIP_SEARXNG_URL or run 'blip instance up'"
 
-const usageText = `Usage:
-  blip [global flags] <command> [args]
-
-Commands:
-  search          search the instance
-  read            read a document or artifact
-  doctor          diagnose the local setup
-  instance up     start the local instance
-  instance down   stop the local instance
-
-Global flags:
-  --url string    instance URL (overrides $BLIP_SEARXNG_URL and state)
-  --help          show this help
-  --version       print build information
-`
-
 // errorPayload is the JSON error object written to stderr:
 // {"error":{"code":"…","message":"…"}}.
 type errorPayload struct {
@@ -101,9 +85,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 
-	// --help and --version are always text.
+	// --help and --version are always text; top-level --help prints the
+	// complete document, assembled from the header and the sections.
 	if *help {
-		fmt.Fprint(stdout, usageText)
+		fmt.Fprint(stdout, helpDocument())
 		return exitOK
 	}
 	if *version {
@@ -116,7 +101,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if !checkURLFlag(stderr, *url, fs.Changed("url")) {
 			return exitError
 		}
-		return fail(stderr, codeUsage, "no command given\n"+usageText)
+		return fail(stderr, codeUsage, "no command given: run 'blip --help'")
 	}
 
 	switch positional[0] {
@@ -158,8 +143,11 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		if words := pre.Args(); len(words) > 0 && (words[0] == "up" || words[0] == "down") {
 			// --help and --version are always text, and win over any --url.
+			// A help flag before a known instance word keeps the complete
+			// document (the word names a command whose section is in it);
+			// `instance --help` with no word prints the instance section.
 			if *preHelp {
-				fmt.Fprint(stdout, usageText)
+				fmt.Fprint(stdout, helpDocument())
 				return exitOK
 			}
 			if *preVersion {
@@ -167,12 +155,12 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			}
 			// A --url passed after the word takes the same precedence as
 			// search's: it replaces the one parsed before the command word.
+			// Validation belongs to the command: up/down parse their own
+			// flagset first and check the --url after it, so a --help after
+			// the word wins over a bad pre-word --url exactly as search's does.
 			flagURL, flagURLSet := *url, fs.Changed("url")
 			if pre.Changed("url") {
 				flagURL, flagURLSet = *preURL, true
-			}
-			if !checkURLFlag(stderr, flagURL, flagURLSet) {
-				return exitError
 			}
 			return runInstance(ctx, words[0], words[1:], flagURL, flagURLSet, stdout, stderr)
 		}
@@ -190,9 +178,16 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return fail(stderr, codeInvalidFlag, err.Error())
 		}
 
-		// --help and --version are always text, and win over any --url.
+		// --help and --version are always text, and win over any --url. With
+		// no command word `instance --help` prints the merged instance
+		// section; an unknown word keeps the complete document, as every
+		// unknown-word --help does.
 		if *ihelp {
-			fmt.Fprint(stdout, usageText)
+			if len(ifs.Args()) == 0 {
+				fmt.Fprint(stdout, helpInstance)
+			} else {
+				fmt.Fprint(stdout, helpDocument())
+			}
 			return exitOK
 		}
 		if *iversion {
@@ -210,7 +205,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 
 		name := joinCommand(append([]string{"instance"}, ifs.Args()...))
-		return fail(stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", name))
+		return fail(stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q: run 'blip --help'", name))
 	default:
 		return runUnknownCommand(positional[:1], positional[1:], *url, fs.Changed("url"), stdout, stderr)
 	}
@@ -233,9 +228,11 @@ func runUnknownCommand(command []string, args []string, globalURL string, global
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 
-	// --help and --version are always text, and win over any --url.
+	// --help and --version are always text, and win over any --url. An
+	// unknown word's --help prints the complete document, as the top-level
+	// --help does.
 	if *help {
-		fmt.Fprint(stdout, usageText)
+		fmt.Fprint(stdout, helpDocument())
 		return exitOK
 	}
 	if *version {
@@ -252,7 +249,7 @@ func runUnknownCommand(command []string, args []string, globalURL string, global
 		return exitError
 	}
 	name := joinCommand(append(append([]string{}, command...), fs.Args()...))
-	return fail(stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q", name))
+	return fail(stderr, codeUnknownCommand, fmt.Sprintf("unknown command %q: run 'blip --help'", name))
 }
 
 // writeVersion prints the --version payload, which is always text.

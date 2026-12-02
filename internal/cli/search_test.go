@@ -575,30 +575,100 @@ func TestSearchHelp(t *testing.T) {
 
 // Cases pinned by review 0025 for the task 2 diff.
 
+// Case 2 of job 0289 (routing) — `search --help` prints search's own section,
+// exit 0, stderr empty: the limit flag and the query syntax, and it does not
+// print read's section. Measured at this base: green (search has carried its
+// own text since M1); the case freezes it against the composed surface.
+func TestSearchHelpIsItsOwnSection(t *testing.T) {
+	isolate(t)
+
+	text := runHelp(t, "search", "--help")
+	wantSectionUsage(t, "search --help", text, "search")
+	for _, want := range []string{"--limit", "!gh"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("search --help does not mention %q: %q", want, text)
+		}
+	}
+	if strings.Contains(text, "blip read") {
+		t.Fatalf("search --help prints read's section: %q", text)
+	}
+}
+
+// Case 12 of review 0291 (one of the four spellings job 0288 measured): a
+// parse error beats --help inside a command's own flagset, so
+// `search --help --version` is exit 2 `invalid_flag` with stdout empty and no
+// help text. --version is top-level only, removed from every subcommand
+// flagset, so pflag rejects it before the help check runs; the rule is
+// uniform with any unknown flag, and --help wins over a bad --url alone
+// (--url is validated after the flagset parses). One representative is
+// pinned; permutations of the same rule (`instance down --image x --help`) are
+// not.
+// Measured at this base: exit 2, `invalid_flag` "unknown flag: --version",
+// stdout empty — green, so this pins the outcome rather than reddening.
+func TestSearchHelpLosesToParseError(t *testing.T) {
+	isolate(t)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "search", "--help", "--version")
+	if code != 2 {
+		t.Fatalf("search --help --version: exit %d, want 2; stderr %q", code, errb.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("search --help --version printed help to stdout: %q", out.String())
+	}
+	line := strings.TrimSpace(errb.String())
+	if strings.Count(line, "\n") != 0 {
+		t.Fatalf("search --help --version stderr must be a single-line JSON object: %q", errb.String())
+	}
+	errCode, _ := decodeErr(t, line)
+	if errCode != "invalid_flag" {
+		t.Fatalf("search --help --version: error code %q, want invalid_flag", errCode)
+	}
+}
+
+// Case 13 of review 0291: an unknown word's post-word bad --url does not
+// outrank --help — `frobnicate --url=garbage --help` is exit 0 with the
+// complete document on stdout and stderr empty (the same document `--help`
+// prints), not the unknown_command error the bare word answers.
+// Measured at this base: exit 0, 3315 bytes byte-identical to `blip --help`,
+// stderr empty — green.
+func TestUnknownWordBadURLHelpPrintsCompleteDocument(t *testing.T) {
+	isolate(t)
+
+	text := runHelp(t, "frobnicate", "--url=garbage", "--help")
+	if want := runHelp(t, "--help"); text != want {
+		t.Fatalf("frobnicate --url=garbage --help printed %d bytes, want the complete document `blip --help` prints (%d bytes): %q", len(text), len(want), text)
+	}
+}
+
 func TestGlobalsAfterCommandWord(t *testing.T) {
 	isolate(t)
 
 	// DESIGN §3: the global flags belong to every command, in either
 	// position. The stub commands keep M1's semantics for them.
 	t.Run("read --help", func(t *testing.T) {
-		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "read", "--help")
-		if code != 0 {
-			t.Fatalf("read --help: exit code %d, want 0", code)
-		}
-		if text := out.String(); !strings.Contains(text, "Commands") {
-			t.Fatalf("read --help did not print usage: %q", text)
-		}
+		// Corrected in place by job 0289: the composed surface routes read's
+		// --help to read's own section, which opens with its own usage block.
+		// The old pin asserted the global fallback's "Commands" index — a text
+		// the composed design cannot print for read.
+		wantSectionUsage(t, "read --help", runHelp(t, "read", "--help"), "read")
 	})
 
 	t.Run("doctor --version", func(t *testing.T) {
+		// Corrected in place by job 0289: --version is top-level only, so a
+		// per-command --version is exit 2 invalid_flag with stdout empty. The
+		// old pin asserted exit 0 and the three version lines.
 		var out, errb bytes.Buffer
 		code := runCLI(t, &out, &errb, "doctor", "--version")
-		if code != 0 {
-			t.Fatalf("doctor --version: exit code %d, want 0", code)
+		if code != 2 {
+			t.Fatalf("doctor --version: exit code %d, want 2; stdout %q", code, out.String())
 		}
-		if text := out.String(); !strings.Contains(text, "blip dev") {
-			t.Fatalf("doctor --version did not print version: %q", text)
+		if out.Len() != 0 {
+			t.Fatalf("doctor --version wrote to stdout: %q", out.String())
+		}
+		errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "invalid_flag" {
+			t.Fatalf("doctor --version: error code %q, want invalid_flag", errCode)
 		}
 	})
 
@@ -739,13 +809,13 @@ func TestUnknownWordStillHonoursGlobals(t *testing.T) {
 	})
 
 	t.Run("instance --help", func(t *testing.T) {
-		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "instance", "--help")
-		if code != 0 {
-			t.Fatalf("instance --help: exit code %d, want 0", code)
-		}
-		if text := out.String(); !strings.Contains(text, "Commands") {
-			t.Fatalf("instance --help did not print usage: %q", text)
+		// Corrected in place by job 0289: bare `instance --help` prints the one
+		// merged instance section (the up usage block, --image), not the global
+		// fallback's "Commands" index.
+		text := runHelp(t, "instance", "--help")
+		wantSectionUsage(t, "instance --help", text, "instance up")
+		if !strings.Contains(text, "--image") {
+			t.Fatalf("instance --help does not print the merged instance section (no --image): %q", text)
 		}
 	})
 
@@ -806,25 +876,33 @@ func TestStubCommandURLPrecedence(t *testing.T) {
 		}
 	})
 
-	t.Run("post-word bad url does not hide version", func(t *testing.T) {
+	t.Run("post-word version is invalid_flag, bad url or not", func(t *testing.T) {
+		// Corrected in place by job 0289: read no longer registers --version
+		// (top-level only), so the flag is invalid before any --url validation;
+		// the old pin asserted exit 0 with the three version lines. The
+		// wins-over-bad-url property moves to the help spelling below.
 		var out, errb bytes.Buffer
 		code := runCLI(t, &out, &errb, "read", "--url=garbage", "--version")
-		if code != 0 {
-			t.Fatalf("read --url=garbage --version: exit code %d, want 0", code)
+		if code != 2 {
+			t.Fatalf("read --url=garbage --version: exit code %d, want 2; stdout %q", code, out.String())
 		}
-		if text := out.String(); !strings.Contains(text, "blip dev") {
-			t.Fatalf("read --url=garbage --version did not print version: %q", text)
+		if out.Len() != 0 {
+			t.Fatalf("read --url=garbage --version wrote to stdout: %q", out.String())
+		}
+		errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "invalid_flag" {
+			t.Fatalf("read --url=garbage --version: error code %q, want invalid_flag", errCode)
 		}
 	})
 
 	t.Run("post-word bad url does not hide help", func(t *testing.T) {
-		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "doctor", "--url=garbage", "--help")
-		if code != 0 {
-			t.Fatalf("doctor --url=garbage --help: exit code %d, want 0", code)
-		}
-		if text := out.String(); !strings.Contains(text, "Commands") {
-			t.Fatalf("doctor --url=garbage --help did not print usage: %q", text)
+		// Corrected in place by job 0289: the wins-over-bad-url property this
+		// case pins now holds for help, and doctor's help is its own section —
+		// the marker is doctor's --probe, not the old Commands index.
+		text := runHelp(t, "doctor", "--url=garbage", "--help")
+		wantSectionUsage(t, "doctor --url=garbage --help", text, "doctor")
+		if !strings.Contains(text, "--probe") {
+			t.Fatalf("doctor --url=garbage --help does not print doctor's section (no --probe): %q", text)
 		}
 	})
 

@@ -16,33 +16,6 @@ import (
 // can inject runtime.Fake (DESIGN §2).
 var InstanceBackend runtime.Backend
 
-// instanceUpUsage is `instance up`'s help text (always text, exit 0). It names
-// up's own flags, not the top-level usage.
-const instanceUpUsage = `Usage:
-  blip instance up [flags]
-
-Start — or verify — the local instance and print its URL.
-
-Flags:
-      --image string    image ref (default the pinned build)
-      --url string      instance URL (validated, not used by this command)
-      --help            show this help
-      --version         print build information
-`
-
-// instanceDownUsage is `instance down`'s help text. Down takes no --image:
-// the image is the running container's, not a caller's choice.
-const instanceDownUsage = `Usage:
-  blip instance down [flags]
-
-Stop and remove the local instance, delete its state and sweep leftovers.
-
-Flags:
-      --url string      instance URL (validated, not used by this command)
-      --help            show this help
-      --version         print build information
-`
-
 // runInstanceUp implements `blip instance up`. The command parses its own
 // flagset first, so --help in either position wins over a bad --url, as
 // search's does. globalURL is the --url parsed before the word and
@@ -55,18 +28,15 @@ func runInstanceUp(ctx context.Context, args []string, globalURL string, globalU
 	image := fs.String("image", "", "image ref")
 	url := fs.String("url", "", "instance URL")
 	help := fs.Bool("help", false, "show help")
-	version := fs.Bool("version", false, "print build information")
 	if err := fs.Parse(args); err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 
-	// --help and --version are always text.
+	// --help is always text. --version is top-level only, so a per-command
+	// --version is pflag's unknown-flag error, exit 2 invalid_flag.
 	if *help {
-		fmt.Fprint(stdout, instanceUpUsage)
+		fmt.Fprint(stdout, helpInstance)
 		return exitOK
-	}
-	if *version {
-		return writeVersion(stdout)
 	}
 
 	// A --url passed after the command word replaces the one passed before
@@ -104,17 +74,15 @@ func runInstanceDown(ctx context.Context, args []string, globalURL string, globa
 	fs.SortFlags = false
 	url := fs.String("url", "", "instance URL")
 	help := fs.Bool("help", false, "show help")
-	version := fs.Bool("version", false, "print build information")
 	if err := fs.Parse(args); err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 
+	// --help is always text; down prints the one merged instance section.
+	// --version is top-level only (unknown flag here, exit 2).
 	if *help {
-		fmt.Fprint(stdout, instanceDownUsage)
+		fmt.Fprint(stdout, helpInstance)
 		return exitOK
-	}
-	if *version {
-		return writeVersion(stdout)
 	}
 
 	flagURL, flagURLSet := globalURL, globalURLSet

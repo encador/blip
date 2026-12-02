@@ -316,7 +316,10 @@ func TestInstanceUpHelp(t *testing.T) {
 }
 
 // TestInstanceDownHelp: down's help is text, exit 0, carries --url, and
-// carries neither --runtime nor --image (M7 case 8).
+// carries no --runtime (M7 case 8). Corrected in place by job 0289: the
+// composed surface has one merged instance section covering up and down, and
+// that section carries --image (up's flag) — the old pin forbade --image in
+// down's help, a text the merged section cannot satisfy.
 func TestInstanceDownHelp(t *testing.T) {
 	testCLIIsolate(t)
 	fake := &runtime.Fake{}
@@ -337,12 +340,95 @@ func TestInstanceDownHelp(t *testing.T) {
 	if strings.Contains(text, "--runtime") {
 		t.Fatalf("instance down --help mentions --runtime, which down no longer takes: %q", text)
 	}
-	if strings.Contains(text, "--image") {
-		t.Fatalf("instance down --help mentions --image, which down does not take: %q", text)
-	}
 	if errb.Len() != 0 {
 		t.Fatalf("instance down --help wrote to stderr: %q", errb.String())
 	}
+}
+
+// Case 2 of job 0289 (routing) — `instance --help`, `instance up --help` and
+// `instance down --help` all print the one merged instance section, exit 0,
+// stderr empty: the up usage block, --image, the down sentence; none of them
+// prints another command's section. Measured at this base: bare
+// `instance --help` prints the global block (no --image, no down sentence),
+// up and down print their own separate texts, and down's carries no --image.
+func TestInstanceHelpPrintsOneMergedSection(t *testing.T) {
+	testCLIIsolate(t)
+	testCLIWithBackend(t, &runtime.Fake{})
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "instance", args: []string{"instance", "--help"}},
+		{name: "instance up", args: []string{"instance", "up", "--help"}},
+		{name: "instance down", args: []string{"instance", "down", "--help"}},
+	}
+	texts := make([]string, 0, len(cases))
+	for _, tc := range cases {
+		text := runHelp(t, tc.args...)
+		wantSectionUsage(t, tc.name, text, "instance up")
+		if !strings.Contains(text, "--image") {
+			t.Fatalf("%s --help does not carry the merged section's --image flag: %q", tc.name, text)
+		}
+		if !strings.Contains(text, "Stop and remove the local instance") {
+			t.Fatalf("%s --help does not carry the down sentence: %q", tc.name, text)
+		}
+		for _, other := range []string{"--limit", "--max-chars", "--probe"} {
+			if strings.Contains(text, other) {
+				t.Fatalf("%s --help prints another command's flag %q: %q", tc.name, other, text)
+			}
+		}
+		texts = append(texts, text)
+	}
+	for i := 1; i < len(texts); i++ {
+		if texts[i] != texts[0] {
+			t.Fatalf("%s --help prints a different text from %s --help, want the one merged instance section", cases[i].name, cases[0].name)
+		}
+	}
+}
+
+// Case 1 of the sweep review 0291, the one spot where help does not win over
+// a bad --url: `instance --url garbage up --help` and `instance --url garbage
+// down --help` must be exit 0 with the instance section and empty stderr,
+// like every other spelling in the sweep. The mirror `blip --url garbage
+// instance up --help` already exits 0 with that section (measured), so the two
+// positions disagree only here.
+// Measured at this base: exit 2, `invalid_flag` "invalid --url \"garbage\""
+// and no help text: the pre-word branch parses with SetInterspersed(false),
+// stops at `up`/`down`, so its preHelp never sees the post-word --help, and the
+// URL check fails before up/down's own flagset parses. Both subtests fail here
+// for that reason.
+func TestInstancePreWordBadURLDoesNotHideHelp(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "up", args: []string{"instance", "--url", "garbage", "up", "--help"}},
+		{name: "down", args: []string{"instance", "--url", "garbage", "down", "--help"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testCLIIsolate(t)
+			testCLIWithBackend(t, &runtime.Fake{})
+
+			text := runHelp(t, tc.args...)
+			wantSectionUsage(t, tc.name, text, "instance up")
+		})
+	}
+}
+
+// Case 3 of review 0291: the post-word bad --url does not hide up's help —
+// `instance up --url garbage --help` is exit 0 with the instance section and
+// empty stderr, since up's own flagset sees --help and --url is validated
+// afterwards. The pre-word mirror is the red pin above.
+// Measured at this base: exit 0, 378 bytes opening with "blip instance up",
+// stderr empty — green.
+func TestInstanceUpPostWordBadURLDoesNotHideHelp(t *testing.T) {
+	testCLIIsolate(t)
+	testCLIWithBackend(t, &runtime.Fake{})
+
+	text := runHelp(t, "instance", "up", "--url", "garbage", "--help")
+	wantSectionUsage(t, "instance up --url garbage --help", text, "instance up")
 }
 
 // TestInstanceDownFlagSurface: down takes no --image; it is exit 2

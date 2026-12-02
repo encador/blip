@@ -489,6 +489,24 @@ func TestDoctorHelp(t *testing.T) {
 	}
 }
 
+// Case 2 of job 0289 (routing) — `doctor --help` prints doctor's own section,
+// exit 0, stderr empty: the probe flag, and none of the header's Commands:
+// block, which the composed document owns. Measured at this base: doctor's
+// text still carries its own Commands: block and never appears inside
+// `blip --help`, so the Commands: assertion is the one that reddens.
+func TestDoctorHelpIsItsOwnSection(t *testing.T) {
+	isolateConfigEnv(t)
+
+	text := runHelp(t, "doctor", "--help")
+	wantSectionUsage(t, "doctor --help", text, "doctor")
+	if !strings.Contains(text, "--probe") {
+		t.Fatalf("doctor --help does not mention --probe: %q", text)
+	}
+	if strings.Contains(text, "Commands:") {
+		t.Fatalf("doctor --help carries a Commands: block, which the composed header owns: %q", text)
+	}
+}
+
 // Job 0105 — pins adjudicated by the runner from review 0104. In the review's
 // numbering these are cases 1–4; review case 5 (a state url of "http://") was
 // discarded as a pure composition of case 8's usable-http(s) rule.

@@ -34,24 +34,6 @@ const (
 	maxReadStdinBytes = 1 << 20
 )
 
-// readUsageText is read's --help output: the global command surface plus
-// read's own flags, their mutual exclusion and cap composition (DESIGN §7).
-// It is always text.
-const readUsageText = usageText + `
-Read flags:
-  --max-chars int         output cap in characters (default 20000; 0 means the default)
-  --outline               only the heading outline
-  --section <id|heading>  one section by id or heading text; repeatable
-  --for <query>           rank passages against the query
-  --links                 main-content links only
-  --allow-private         permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)
-
-The view flags --outline, --section, --for and --links are mutually
-exclusive: any two truthy views in one call is exit 2, an explicitly
-false --outline or --links selecting nothing. --max-chars composes with
-each.
-`
-
 // readFailure is the payload entry of a failed URL in a multi-URL run: the
 // named URL and the error object, with no content keys.
 type readFailure struct {
@@ -68,7 +50,6 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 	fs.SortFlags = false
 	url := fs.String("url", "", "instance URL (unused by read; validated only)")
 	help := fs.Bool("help", false, "show help")
-	version := fs.Bool("version", false, "print build information")
 	maxChars := fs.Int("max-chars", 20000, "output cap in characters")
 	allowPrivate := fs.Bool("allow-private", false, "permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)")
 	outline := fs.Bool("outline", false, "only the heading outline")
@@ -79,13 +60,12 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 
-	// --help and --version are always text and win over a bad --url.
+	// --help is always text and wins over a bad --url. --version is
+	// top-level only, so a per-command --version is pflag's unknown-flag
+	// error, exit 2 invalid_flag.
 	if *help {
-		fmt.Fprint(stdout, readUsageText)
+		fmt.Fprint(stdout, helpRead)
 		return exitOK
-	}
-	if *version {
-		return writeVersion(stdout)
 	}
 
 	// A post-word --url replaces the one parsed before the command word.
