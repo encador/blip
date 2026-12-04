@@ -33,15 +33,17 @@ const (
 	probeTotalTimeout   = 20 * time.Second
 )
 
-// maxEchoRunes caps the two echoed engine fields (DESIGN §8): the name
-// decoded from /config and every probe's Error, the transport message
+// maxEchoRunes caps every probe's Error (DESIGN §8), the transport message
 // included — that message embeds the request URL, which carries the engine
-// name, so an unbounded error would echo an over-cap name a second time.
+// name, so an unbounded error would echo an over-cap name. The name itself
+// is the engine's identity and is never capped here; doctor caps only the
+// value it emits as engines[].name.
 const maxEchoRunes = 500
 
 // InstanceEngine is one /config engine entry: name and enabled only;
-// every other upstream key is dropped by not being decoded. Name is capped
-// at 500 runes (DESIGN §8): it is echoed into doctor's payload.
+// every other upstream key is dropped by not being decoded. Name is the
+// exact decoded value (DESIGN §8): selection, request construction, and
+// unresponsive matching use it in full, and doctor caps only the display.
 type InstanceEngine struct {
 	Name    string
 	Enabled bool
@@ -158,8 +160,7 @@ func Config(ctx context.Context, base string) (*InstanceConfig, error) {
 		Engines:        make([]InstanceEngine, 0, len(raw.Engines)),
 	}
 	for _, e := range raw.Engines {
-		name, _ := capRunes(e.Name, maxEchoRunes)
-		cfg.Engines = append(cfg.Engines, InstanceEngine{Name: name, Enabled: e.Enabled})
+		cfg.Engines = append(cfg.Engines, InstanceEngine{Name: e.Name, Enabled: e.Enabled})
 	}
 	return cfg, nil
 }
