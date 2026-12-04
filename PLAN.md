@@ -18,6 +18,7 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 | M10 | the help surface | one composed help document — sections are the only sources, `blip --help` the assembly, every spelling pinned byte-identical; the header carries the agent rules (bounding never `head`, stdout/stderr, exit table, config), every section its command's; `--version` top-level-only; the `unknown_command` hint per DESIGN §3 (2026-12-02, job 0287) | done |
 | M11 | Read bounds and Markdown fences | eliminate quadratic cap fitting; one raw-line fence rule across sniffing, outlines, passage packing/ranking and truncation (DESIGN §7, job 0308) | done |
 | M12 | CLI contract cleanup | document the shared `read --max-chars` budget and its omission-marker exception; enforce top-level-only `--version` (DESIGN §3, §7; job 0326) | done |
+| M13 | Managed instance correctness | require the recorded running endpoint to match the published loopback URL, require direct readiness, and repair settings mode before create (DESIGN §9–10; job 0334) | open |
 
 ## Open Issues
 
@@ -33,23 +34,6 @@ when an approved job takes it on.
   [`search.Config`](internal/search/instance.go#L154) truncates the name
   before selection and probing. Preserve exact names for selection,
   requests, and response matching; retain the 500-rune display cap (§8).
-- **`instance up` can print a state URL it never verified.** With an
-  isolated state record naming `example.invalid` at the correct published
-  port, the nerdctl-shim smoke checked loopback but returned the recorded
-  URL with exit 0. [`flow.decide`](internal/instance/instance.go#L228)
-  compares only the port. Verify the endpoint actually returned, preserving
-  the loopback-only managed service and the single URL line on success (§9).
-- **`instance up` treats a redirect as readiness.** In the same shim
-  setup, `/healthz` → 302 `/landing` → 200 passed on both the existing
-  container and cold-start paths. [`waitReady`](internal/instance/instance.go#L495)
-  uses the client's default redirect handling. Require a direct 2xx from
-  `/healthz`; preserve the existing poll bounds and failure cleanup (§9).
-- **Cold start skips settings mode repair when bytes match.** A
-  byte-identical `settings.yml` at `0600` stayed `0600` after successful
-  shim-backed `up`, despite the `0644` bind-source requirement.
-  [`writeSettings`](internal/instance/instance.go#L473) returns before the
-  mode check. Enforce `0644` before create without rewriting identical bytes
-  or changing the file under a running container (§9–10).
 
 ## M1 — Skeleton & configuration
 
@@ -342,3 +326,23 @@ probe identity and the three managed-instance issues remain out of scope.
 Cases and acceptance: [job 0326](work/0326-cli-contract-cleanup.architect/job.md).
 Project gate plus a built-CLI argument sweep and a disposable loopback
 read proving the documented marker overshoot is unchanged.
+
+## M13 — Managed instance correctness
+
+A built CLI at `5f0641d`, with a disposable nerdctl shim and loopback
+server, reproduced all three `instance up` issues: a correct port let
+it print a different host, scheme, path, query or fragment than the
+endpoint it checked; a `/healthz` redirect to a 200 counted as ready;
+and identical settings at 0600 stayed at 0600 through cold and
+replacement creates.
+
+For a running managed container, a noncanonical recorded URL is a
+`state_mismatch`, not a state repair. Require a direct `/healthz` 2xx,
+and ensure the settings bind source is 0644 before create without
+rewriting identical bytes or touching the file under a running
+container. Keep pull-first recreate, cleanup and the single URL line.
+The doctor issue is out of scope.
+
+Cases and acceptance: [job 0334](work/0334-managed-instance-correctness.architect/job.md).
+Project gate and a built-CLI smoke using only an isolated nerdctl shim,
+disposable state, and loopback HTTP. No real container or pull.

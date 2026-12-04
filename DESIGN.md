@@ -626,11 +626,15 @@ settings bind unreadable under SELinux — see DECISIONS.)
      sweeps the label, then `up`);
    - state and container disagree (the recorded backend is not the
      runtime in effect — 2026-11-28, DECISIONS; recorded backend cannot inspect the
-     recorded id; id resolves to a container without our label; recorded port
-     differs from the published port — the comparison applies to a
-     **running** recorded container (a stopped one reports no port; it is
-     the recreate case, never exit 5); a labelled container that is not the
-     recorded id) → exit `5`;
+     recorded id; id resolves to a container without our label; a labelled
+     container is not the recorded id) → exit `5`;
+   - for a **running** recorded container, the recorded URL must exactly
+     equal `http://127.0.0.1:<published-port>` with a valid port (1–65535)
+     and no other components. A disagreement → exit `5` `state_mismatch`
+     identifying the URL disagreement, with empty stdout and no probe,
+     pull, settings change, state repair, or container mutation. A stopped
+     container may report no port; skip the URL comparison and recreate
+     under the same backend, owner and label rules;
    - state present, container gone, no labelled container → cold start;
    - labels `com.blip.settings-sha256` or `com.blip.image` differ from the
      current build → pull the image (verifying it exists) **before** the
@@ -640,13 +644,15 @@ settings bind unreadable under SELinux — see DECISIONS.)
      the machine). A failed `up` that has already removed the recorded
      container deletes `instance.json`: no state record outlives its
      container;
-   - labels match and `/healthz` answers → exit `0`;
-   - labels match but not running/healthy → stop, remove, cold start.
-3. Cold start: choose an ephemeral loopback port; write the embedded
-   settings file only if its bytes differ from disk (never under a running
-   container); pull the image (progress to stderr; pull failure is exit 4);
-   create with a fresh `SEARXNG_SECRET`, start, wait for `/healthz`
-   (200 ms poll, 30 s ceiling), write `instance.json`, print the URL.
+   - labels match and the canonical endpoint returns a direct `/healthz`
+     2xx → exit `0` and print that canonical URL;
+   - labels match but not running/healthy → pull first, stop, remove, then
+     continue cold start without pulling again.
+3. Cold start: choose an ephemeral loopback port; provision the embedded
+   settings file at 0644 before create (§10); pull the image (progress to
+   stderr; pull failure is exit 4); create with a fresh `SEARXNG_SECRET`,
+   start, and wait for a direct `/healthz` 2xx on the published loopback
+   endpoint. Only then write `instance.json` and print the canonical URL.
 
 Containers are **single-run**: no restart policy, no `--rm`/AutoRemove
 (nerdctl rootless rejects `-d --rm` anyway). A stopped container is finished;
@@ -693,9 +699,13 @@ at runtime); the `com.blip.image` label and the state record's
 `version` carry the image ref as passed to create; the stop timeout is
 5 s everywhere (recreate and `down`); the readiness poll goes through
 the egress client with the rule `{127.0.0.1}` (§11.3 — it is a blip
-call), dial 1 s per attempt, 200 ms interval, 30 s ceiling, the caller's
-context always honoured, 2xx = ready — and on readiness failure the
-container is stopped and removed: a failed `up` leaves no container —
+call) and issues `GET /healthz` at the canonical loopback endpoint.
+Only a direct 2xx is ready; redirects are never followed (even on the
+same origin) and count as failed attempts, not terminal errors.
+The dial timeout is 1 s, the attempt timeout 2 s, the poll interval
+200 ms, and the ceiling 30 s; the caller's context is always honoured.
+On readiness failure after create the new container is stopped and
+removed: a failed start leaves no new container —
 best-effort: the reported failure still wins, the stop/remove is
 attempted even on a wedged path, and a cleanup that itself fails names
 the leftover on stderr after the error object; the detached cleanup
@@ -719,8 +729,8 @@ socket on the machine is invisible to blip.
   (`nerdctl cp` refuses stopped containers in rootless mode).
 - Mount the settings **file**, never the directory: the entrypoint chowns a
   bind-mounted config *directory*, which under rootless becomes owned by a
-  subuid the user cannot write. The file is 0644 (the container's `searxng`
-  user, uid 977, must read it; it carries no secret).
+  subuid the user cannot write. The bind source must be 0644 before create
+  (the container's `searxng` user, uid 977, must read it; it carries no secret).
 
 Image: `docker.io/searxng/searxng:<dated tag>`, pinned, multi-arch
 (~96 MB compressed).
@@ -776,13 +786,17 @@ yields 403), so a file is unavoidable. `secret_key` does map: the file carries
 no secret and stays byte-identical across installs; `instance up` passes
 `SEARXNG_SECRET=<random>` in the container environment at create time.
 
-The file is owned by blip: written from the embedded bytes when they differ
-from disk, hand edits overwritten on the next create, never parsed by blip
-(`doctor --probe` checks `format=json` by request, not by reading the file).
-The hash of the embedded bytes is stored in the container label
-`com.blip.settings-sha256`, which `instance up` compares **before** the
-healthy short-circuit. Ordering is stop/remove → write → create: the file is
-never rewritten under a running container.
+The file is owned by blip: written from the embedded bytes when absent or
+when the bytes differ from disk, hand edits overwritten on the next create,
+never parsed by blip (`doctor --probe` checks `format=json` by request, not
+by reading the file). Provision mode 0644 before create even if the bytes
+already match. For matching bytes, change only the mode if needed, without
+rewriting or replacing the file or changing its mtime. Provisioning failure
+is exit 5 `settings_write`, before create. The hash of the embedded bytes is
+stored in the container label `com.blip.settings-sha256`, which `instance up`
+compares **before** the healthy short-circuit. A healthy idempotent `up`
+leaves settings alone; on recreate the order is pull → stop/remove →
+provision → create, so no settings change occurs under the running container.
 
 ## 11. Egress and privacy invariants
 
