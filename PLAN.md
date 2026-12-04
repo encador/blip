@@ -17,7 +17,7 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 | M9 | bounded output, truthful signals | the shared payload budget; verbatim passthrough with a markdown sniff; splitter fence truths; `needs_js` returns content; the §11.3 guard set and credential redaction; search/doctor bounds with an honest taxonomy; instance pull-first, backend compare, interruptible lock per the stress-test review and verification runs (2026-11-28, DESIGN §3, §6–§9, §11) | done |
 | M10 | the help surface | one composed help document — sections are the only sources, `blip --help` the assembly, every spelling pinned byte-identical; the header carries the agent rules (bounding never `head`, stdout/stderr, exit table, config), every section its command's; `--version` top-level-only; the `unknown_command` hint per DESIGN §3 (2026-12-02, job 0287) | done |
 | M11 | Read bounds and Markdown fences | eliminate quadratic cap fitting; one raw-line fence rule across sniffing, outlines, passage packing/ranking and truncation (DESIGN §7, job 0308) | done |
-| M12 | CLI contract cleanup | document the shared `read --max-chars` budget and its omission-marker exception; enforce top-level-only `--version` (DESIGN §3, §7; job 0326) | open |
+| M12 | CLI contract cleanup | document the shared `read --max-chars` budget and its omission-marker exception; enforce top-level-only `--version` (DESIGN §3, §7; job 0326) | done |
 
 ## Open Issues
 
