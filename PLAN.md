@@ -18,7 +18,7 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 | M10 | the help surface | one composed help document — sections are the only sources, `blip --help` the assembly, every spelling pinned byte-identical; the header carries the agent rules (bounding never `head`, stdout/stderr, exit table, config), every section its command's; `--version` top-level-only; the `unknown_command` hint per DESIGN §3 (2026-12-02, job 0287) | done |
 | M11 | Read bounds and Markdown fences | eliminate quadratic cap fitting; one raw-line fence rule across sniffing, outlines, passage packing/ranking and truncation (DESIGN §7, job 0308) | done |
 | M12 | CLI contract cleanup | document the shared `read --max-chars` budget and its omission-marker exception; enforce top-level-only `--version` (DESIGN §3, §7; job 0326) | done |
-| M13 | Managed instance correctness | require the recorded running endpoint to match the published loopback URL, require direct readiness, and repair settings mode before create (DESIGN §9–10; job 0334) | open |
+| M13 | Managed instance correctness | require the recorded running endpoint to match the published loopback URL, require direct readiness, and repair settings mode before create (DESIGN §9–10; job 0334) | done |
 
 ## Open Issues
 
