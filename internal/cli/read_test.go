@@ -2094,3 +2094,110 @@ func TestReadHelpExitFiveNamesItsDesignCauses(t *testing.T) {
 		t.Fatalf("read's exit-5 entry does not lead the unsupported media types with PDFs; measured entry: %q", entry)
 	}
 }
+
+// --- job 0316: one raw-line fence rule at the CLI --for boundary ---
+
+// rawLineFenceCLIMarkdownBody is case 1's fixture, with the closer carrying
+// a tab before its CR in the CRLF form. Measured on base 7ad9369: both line
+// endings exit 3 no_match for "fencedtoken".
+func rawLineFenceCLIMarkdownBody(crlf bool) string {
+	lines := []string{
+		"## Opening",
+		"",
+		"~~~ demo `sample`",
+		"## Not a section",
+		"",
+		"slot[key](fencedtoken)",
+		"~~~~",
+		"",
+		"## Closing",
+		"",
+		"Last thing.",
+	}
+	nl := "\n"
+	if crlf {
+		nl = "\r\n"
+		lines[6] = "~~~~\t"
+	}
+	return strings.Join(lines, nl) + nl
+}
+
+// readForFencedFixture runs --for fencedtoken over a loopback fixture and
+// returns its one successful passage payload and content.
+func readForFencedFixture(t *testing.T, contentType, body string) (map[string]any, string) {
+	t.Helper()
+	page := readPageType(t, contentType, body)
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--for", "fencedtoken", page)
+	if code != 0 {
+		t.Fatalf("read --for fencedtoken: exit code %d, want 0; stderr %q", code, errb.String())
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	doc := arr[0]
+	sections, _ := doc["sections"].([]any)
+	if len(sections) != 1 {
+		t.Fatalf("sections %v, want the one matching fenced passage", sections)
+	}
+	content, _ := doc["content"].(string)
+	return doc, content
+}
+
+func TestReadForRawLineFenceQueries(t *testing.T) {
+	t.Run("case 1 LF", func(t *testing.T) {
+		_, content := readForFencedFixture(t, "text/markdown; charset=utf-8", rawLineFenceCLIMarkdownBody(false))
+		for _, want := range []string{"~~~ demo `sample`", "## Not a section", "slot[key](fencedtoken)", "~~~~"} {
+			if !strings.Contains(content, want) {
+				t.Fatalf("content %q, want the whole fenced block with %q", content, want)
+			}
+		}
+	})
+
+	t.Run("case 1 CRLF", func(t *testing.T) {
+		_, content := readForFencedFixture(t, "text/markdown; charset=utf-8", rawLineFenceCLIMarkdownBody(true))
+		for _, want := range []string{"~~~ demo `sample`", "## Not a section", "slot[key](fencedtoken)", "~~~~"} {
+			if !strings.Contains(content, want) {
+				t.Fatalf("content %q, want the whole fenced block with %q", content, want)
+			}
+		}
+	})
+
+	t.Run("case 2 text/plain", func(t *testing.T) {
+		const body = "## Opening\n\n~~~ demo `sample`\n## Not a section\n\nslot[key](fencedtoken)\n~~~~\n"
+		_, content := readForFencedFixture(t, "text/plain; charset=utf-8", body)
+		for _, want := range []string{"~~~ demo `sample`", "## Not a section", "slot[key](fencedtoken)", "~~~~"} {
+			if !strings.Contains(content, want) {
+				t.Fatalf("content %q, want the whole fenced block with %q", content, want)
+			}
+		}
+	})
+
+	t.Run("case 3 headingless fence", func(t *testing.T) {
+		body := "````go\n" + strings.Repeat("prefix ", 180) + "\n```` not a closer\n\nslot[key](fencedtoken)\n`````\n"
+		_, content := readForFencedFixture(t, "text/markdown; charset=utf-8", body)
+		if !strings.HasPrefix(content, "````go\n") || !strings.HasSuffix(content, "`````\n") {
+			t.Fatalf("content %q, want the complete block from its four-backtick opener to its five-backtick closer", content)
+		}
+		if !strings.Contains(content, strings.Repeat("prefix ", 180)) {
+			t.Fatalf("content %q, want the full 1260-char line kept whole", content)
+		}
+		if !strings.Contains(content, "```` not a closer\n\nslot[key](fencedtoken)\n") {
+			t.Fatalf("content %q, want the shorter run with trailing text kept inside the block and the internal blank line intact", content)
+		}
+	})
+
+	t.Run("case 3 unfenced paragraph stays no_match", func(t *testing.T) {
+		page := readPageType(t, "text/markdown; charset=utf-8", "slot[key](fencedtoken)\n")
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "read", "--allow-private", "--for", "fencedtoken", page)
+		if code != 3 {
+			t.Fatalf("read --for over an unfenced link destination: exit code %d, want 3; stderr %q", code, errb.String())
+		}
+		errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "no_match" {
+			t.Fatalf("error code %q, want no_match: an inline link destination is not ranking text", errCode)
+		}
+	})
+}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/url"
 	"strings"
+	"unicode"
 
 	readability "codeberg.org/readeck/go-readability/v2"
 	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
@@ -411,29 +412,18 @@ func plainMediaType(mediaType string) bool {
 // markdownSniff is the conservative markdown test a text/plain body must
 // pass before it feeds the markdown branch: at least one ATX heading line
 // (at most three leading spaces, one to six #, then a space or the line's
-// end) outside any fence, plus either an opening fence line (at most three
-// leading spaces, then a CommonMark fence) or a second ATX heading line
+// end, a line-ending CR aside) outside any fence, plus either an opening
+// fence line (fenceOpen's raw-line rule) or a second ATX heading line
 // outside any fence. A fence line opens a block whose lines are skipped
-// until its closing run, so a "#" line inside a fence is never the sniff's
-// heading. Prose with one leading "# " line and nothing else stays verbatim
-// (DESIGN §7 content types, revised 2026-11-28).
+// until fenceClose's closing run, so a "#" line inside a fence is never
+// the sniff's heading. Prose with one leading "# " line and nothing else
+// stays verbatim (DESIGN §7 content types, revised 2026-11-28).
 func markdownSniff(body string) bool {
 	headings, fences := 0, 0
 	var mark byte
 	var run int
 	open := false
 	for _, line := range strings.Split(body, "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		indent := 0
-		for indent < len(line) && line[indent] == ' ' {
-			indent++
-		}
-		if indent > 3 {
-			// Four spaces or more is indented code, never a heading or a
-			// fence line (DESIGN §7 extraction notes).
-			continue
-		}
-		line = line[indent:]
 		if open {
 			// Inside a fence every line is fence content: only the closing
 			// run of the same character, at least as long, ends it, and no
@@ -443,35 +433,64 @@ func markdownSniff(body string) bool {
 			}
 			continue
 		}
-		if m, n, ok := fenceLine(line); ok {
+		if m, n, ok := fenceOpen(line); ok {
 			fences++
 			mark, run, open = m, n, true
 			continue
 		}
-		if _, _, ok := atxHeading(line); ok {
-			headings++
+		if rest, ok := fenceIndent(line); ok {
+			// One trailing line-ending CR is not part of the heading line
+			// (a CRLF body's bare "#" is still an ATX heading). The CR is
+			// removed for the ATX test alone: fenceOpen and fenceClose above
+			// and below read the original line.
+			if _, _, ok := atxHeading(strings.TrimSuffix(rest, "\r")); ok {
+				headings++
+			}
 		}
 	}
 	return headings > 0 && (fences > 0 || headings > 1)
 }
 
-// fenceLine reports whether line opens a fenced code block in its CommonMark
-// shape: at most three leading spaces - already stripped - then a run of
-// three or more backticks whose remainder carries no backtick, or a run of
-// three or more tildes. A backtick fence's info string may hold no backtick,
-// so a line-start code span such as "```npm install``` installs it." is not
-// a fence; a language-tagged fence such as "```go" is. It returns the fence
-// character and the opening run's length for fenceClose.
-func fenceLine(line string) (mark byte, run int, ok bool) {
+// fenceIndent returns line's text after at most three leading ASCII spaces.
+// ok is false for four or more spaces, which is indented code (DESIGN §7
+// extraction notes). A leading tab is never indentation: the returned text
+// then starts with the tab, so it matches no fence mark and no ATX heading.
+// Every fence consumer reads the original line through this rule, never a
+// trimmed copy: trimming would turn a retained four-space marker line into
+// a fence.
+func fenceIndent(line string) (rest string, ok bool) {
+	i := 0
+	for i < len(line) && line[i] == ' ' {
+		i++
+	}
+	if i > 3 {
+		return "", false
+	}
+	return line[i:], true
+}
+
+// fenceOpen reports whether line opens a fenced code block: fenceIndent's
+// indentation rule, then a run of three or more identical backticks or
+// tildes. A backtick fence's info string may carry no backtick - a later
+// backtick disqualifies that fence - while a tilde fence's info string may
+// carry backticks. It returns the fence character and the opening run's
+// length for fenceClose. A line-start code span such as
+// "```npm install``` installs it." is not a fence; a language-tagged fence
+// such as "```go" is.
+func fenceOpen(line string) (mark byte, run int, ok bool) {
+	rest, ok := fenceIndent(line)
+	if !ok {
+		return 0, 0, false
+	}
 	for _, m := range []byte{'`', '~'} {
 		n := 0
-		for n < len(line) && line[n] == m {
+		for n < len(rest) && rest[n] == m {
 			n++
 		}
 		if n < 3 {
 			continue
 		}
-		if m == '`' && strings.IndexByte(line[n:], '`') >= 0 {
+		if m == '`' && strings.IndexByte(rest[n:], '`') >= 0 {
 			// The run is an inline code span, not a fence.
 			continue
 		}
@@ -480,18 +499,80 @@ func fenceLine(line string) (mark byte, run int, ok bool) {
 	return 0, 0, false
 }
 
-// fenceClose reports whether line closes the fence opened by a run of run
-// copies of mark: the same character repeated at least as many times, then
-// nothing but spaces or tabs, its leading indentation already stripped.
+// markerShape reports whether line begins, after leading whitespace, with a
+// run of three or more backticks or tildes: the shape every fence delimiter
+// and every marker line fenceOpen refuses shares, a complete inline span
+// included. It is a shape test only, used for block-edge trimming; fenceOpen
+// and fenceClose alone decide what opens or closes a block.
+func markerShape(line string) bool {
+	rest := strings.TrimLeftFunc(line, unicode.IsSpace)
+	for _, m := range []byte{'`', '~'} {
+		n := 0
+		for n < len(rest) && rest[n] == m {
+			n++
+		}
+		if n >= 3 {
+			return true
+		}
+	}
+	return false
+}
+
+// blockText joins one block's accumulated lines and trims its edges, exactly
+// enough for both consumers. A first content line that is delimiter-shaped
+// after its own whitespace keeps its leading indent: fenceOpen alone decides
+// whether that line is a fence, but a short rune cut can drop a refused inline
+// span's closing ticks and leave what reads as one, so trimming the indent
+// would invent a fence. Every other block is trimmed at its leading edge as
+// before, even when a later line is a fence-shaped marker the classifier
+// refused: a later marker never disables the ordinary first-line trim.
+//
+// A block that retained a raw line - a fence, or a fence-shaped marker line
+// the classifier refused - keeps every line as stored after that leading
+// edge: the delimiter indent, a valid indented opener's indent and a would-be
+// closer's trailing space, tab or disqualifying second CR are what the one
+// fence classifier reads, so only line-ending newlines drop. A non-raw block
+// whose delimiter-shaped first line is an inline span keeps its indent and has
+// its trailing edge trimmed as ordinary prose.
+func blockText(lines []string, raw bool) string {
+	text := strings.Join(lines, "\n")
+	if markerShape(lines[0]) {
+		if raw {
+			return strings.TrimRight(text, "\n")
+		}
+		return strings.TrimRightFunc(text, unicode.IsSpace)
+	}
+	if raw {
+		// Ordinary prose ahead of a retained marker keeps the ordinary
+		// first-line trim; the marker line and its trailing data stay as
+		// stored.
+		return strings.TrimLeftFunc(strings.TrimRight(text, "\n"), unicode.IsSpace)
+	}
+	return strings.TrimSpace(text)
+}
+
+// fenceClose reports whether line closes the block opened by a run of run
+// copies of mark: fenceIndent's indentation rule, the same character
+// repeated at least run times, then nothing but spaces or tabs. Exactly one
+// trailing line-ending CR is ignored for classification, so a CRLF body's
+// closer is recognised; any other trailing byte - a second CR included -
+// keeps the block open. The CR is not removed from the line itself, only
+// skipped by the test. A shorter run or trailing text is content inside the
+// block.
 func fenceClose(line string, mark byte, run int) bool {
+	rest, ok := fenceIndent(line)
+	if !ok {
+		return false
+	}
+	rest = strings.TrimSuffix(rest, "\r")
 	n := 0
-	for n < len(line) && line[n] == mark {
+	for n < len(rest) && rest[n] == mark {
 		n++
 	}
 	if n < run {
 		return false
 	}
-	return strings.Trim(line[n:], " \t") == ""
+	return strings.Trim(rest[n:], " \t") == ""
 }
 
 // sectionModel builds the outline entries for the split chunks: ids unique
