@@ -16,7 +16,6 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -240,12 +239,19 @@ func (f *flow) decide(inst state.Instance, labelled []string) *failure {
 	if container.Labels[ownerLabel] != f.owner {
 		return &failure{exitState, codeStateMismatch, fmt.Sprintf("container %s (recorded in %s) does not carry %s=%s", container.ID, f.statePath, ownerLabel, f.owner)}
 	}
-	port, ok := portOfURL(inst.URL)
-	// The port is compared only while the container runs: a real daemon
+	port := container.HostPort
+	// The endpoint is compared only while the container runs: a real daemon
 	// reports no published port for a stopped container, and a stopped one is
-	// recreated below regardless of the port its state url names.
-	if container.Running && (!ok || port != container.HostPort) {
-		return &failure{exitState, codeStateMismatch, fmt.Sprintf("state url %q does not match the published port %d of container %s", inst.URL, container.HostPort, container.ID)}
+	// recreated below regardless of the url its state record names. A running
+	// record must name the exact managed endpoint — scheme, loopback host and
+	// published port, no other component — because that is the one address
+	// readiness verifies and success returns; the comparison comes before any
+	// probe, pull or mutation, so a disagreement changes nothing.
+	if container.Running && (inst.URL != managedURL(port) || !validPort(port)) {
+		if validPort(port) {
+			return &failure{exitState, codeStateMismatch, fmt.Sprintf("state url %q does not agree with the managed endpoint %q of container %s; run 'blip instance down' to clear it", inst.URL, managedURL(port), container.ID)}
+		}
+		return &failure{exitState, codeStateMismatch, fmt.Sprintf("state url %q does not agree with a managed endpoint: container %s publishes no valid port %d; run 'blip instance down' to clear it", inst.URL, container.ID, port)}
 	}
 	for _, id := range labelled {
 		if !sameContainer(id, inst.ContainerID) {
@@ -264,7 +270,7 @@ func (f *flow) decide(inst state.Instance, labelled []string) *failure {
 	if !container.Running {
 		return f.recreate(container, "the container is not running")
 	}
-	if !waitReady(f.ctx, port) {
+	if !waitReady(f.ctx, managedURL(port)) {
 		return f.recreate(container, "the container never answered /healthz")
 	}
 	fmt.Fprintln(f.stdout, inst.URL)
@@ -405,18 +411,19 @@ func (f *flow) createStartWait() *failure {
 		f.cleanup(id)
 		return &failure{exitFailure, codeRuntimeError, fmt.Sprintf("inspect container %s: %v", id, err)}
 	}
-	if container.HostPort <= 0 {
+	if !validPort(container.HostPort) {
 		f.cleanup(id)
 		return &failure{exitFailure, codeStartFailed, fmt.Sprintf("container %s published no loopback port", id)}
 	}
-	if !waitReady(f.ctx, container.HostPort) {
+	baseURL := managedURL(container.HostPort)
+	if !waitReady(f.ctx, baseURL) {
 		// A failed up leaves no container.
 		f.cleanup(id)
-		return &failure{exitFailure, codeStartFailed, fmt.Sprintf("container %s never answered http://127.0.0.1:%d/healthz", id, container.HostPort)}
+		return &failure{exitFailure, codeStartFailed, fmt.Sprintf("container %s never answered %s/healthz", id, baseURL)}
 	}
 
 	inst := state.Instance{
-		URL:         fmt.Sprintf("http://127.0.0.1:%d", container.HostPort),
+		URL:         baseURL,
 		ContainerID: id,
 		Backend:     f.backend.Name(),
 		Version:     f.image,
@@ -473,7 +480,10 @@ func (f *flow) cleanup(id string) {
 func (f *flow) writeSettings() error {
 	disk, err := os.ReadFile(f.settingsPath)
 	if err == nil && bytes.Equal(disk, settingsBytes) {
-		return nil
+		// The bytes are right but the bind source must be readable by the
+		// container's own user, so the mode is corrected on the file that is
+		// there: no rewrite, no replacement, no mtime change.
+		return f.enforceSettingsMode()
 	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
@@ -489,12 +499,35 @@ func (f *flow) writeSettings() error {
 	return os.Chmod(f.settingsPath, 0o644)
 }
 
-// waitReady polls http://127.0.0.1:<port>/healthz through the egress client
+// enforceSettingsMode brings an already-correct settings file to §10's 0644
+// without touching its contents: the mode is skipped when it is already right,
+// and a chmod keeps the inode, the bytes and the mtime.
+func (f *flow) enforceSettingsMode() error {
+	info, err := os.Stat(f.settingsPath)
+	if err != nil {
+		return err
+	}
+	// Perm() drops the setuid, setgid and sticky bits, so an equal-bytes file
+	// at 01644, 02644 or 04644 would otherwise skip the chmod and reach the
+	// container as something other than §10's exact 0644. The whole mode is
+	// compared, special bits included.
+	if info.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky) == 0o644 {
+		return nil
+	}
+	return os.Chmod(f.settingsPath, 0o644)
+}
+
+// waitReady polls the managed endpoint's /healthz through the egress client
 // (dial 1 s, 2 s per attempt, 200 ms interval, 30 s ceiling, 2xx = ready)
-// until it answers, the ceiling passes or the caller's context ends.
-func waitReady(ctx context.Context, port int) bool {
+// until it answers, the ceiling passes or the caller's context ends. Only a
+// direct 2xx is ready: this client refuses to follow redirects, so a 3xx is a
+// failed attempt the poll retries like any other non-2xx answer.
+func waitReady(ctx context.Context, baseURL string) bool {
 	client := egress.NewWithTimeout(healthzDialTimeout, healthzAttemptTimeout, "127.0.0.1")
-	rawURL := fmt.Sprintf("http://127.0.0.1:%d/healthz", port)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	rawURL := baseURL + "/healthz"
 	deadline := time.Now().Add(healthzCeiling)
 	for {
 		if ctx.Err() != nil {
@@ -554,18 +587,14 @@ func newSecret() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-// portOfURL is the loopback port a state url names.
-func portOfURL(raw string) (int, bool) {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return 0, false
-	}
-	port, err := strconv.Atoi(u.Port())
-	if err != nil || port <= 0 {
-		return 0, false
-	}
-	return port, true
+// managedURL is the one endpoint blip manages an instance at: the exact
+// loopback base URL for a published port, with no path, query or fragment.
+func managedURL(port int) string {
+	return fmt.Sprintf("http://127.0.0.1:%d", port)
 }
+
+// validPort reports whether port is one a container can publish.
+func validPort(port int) bool { return port >= 1 && port <= 65535 }
 
 // acquireLock takes the instance lock: $XDG_RUNTIME_DIR/blip/ then
 // $TMPDIR/blip-<uid>/ then /tmp/blip-<uid>/, holding it until the returned

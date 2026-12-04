@@ -3520,3 +3520,891 @@ func TestUpMalformedOrIncompleteRecordKept(t *testing.T) {
 		})
 	}
 }
+
+// The M13 fixtures record method and path themselves, because the testutil
+// server keeps neither method nor a guarantee against other requests.
+
+// testTrace is the method and path of every request a handler answered.
+type testTrace struct {
+	mu      sync.Mutex
+	entries []string
+}
+
+// record appends one request's method and path.
+func (tr *testTrace) record(r *http.Request) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.entries = append(tr.entries, r.Method+" "+r.URL.Path)
+}
+
+// snapshot returns the recorded requests, in order.
+func (tr *testTrace) snapshot() []string {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return append([]string(nil), tr.entries...)
+}
+
+// healthzAttempts counts the GET /healthz requests recorded so far.
+func (tr *testTrace) healthzAttempts() int {
+	n := 0
+	for _, entry := range tr.snapshot() {
+		if entry == http.MethodGet+" /healthz" {
+			n++
+		}
+	}
+	return n
+}
+
+// testWantTrace asserts the fixture handler answered exactly want, in order.
+func testWantTrace(t *testing.T, tr *testTrace, want ...string) {
+	t.Helper()
+	got := tr.snapshot()
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("healthz server recorded %v, want exactly %v", got, want)
+	}
+}
+
+// testRespondDirect installs the direct readiness fixture: GET /healthz answers
+// 204, everything else 404, and every request is recorded.
+func testRespondDirect(s *testutil.SearXNG, tr *testTrace) {
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		tr.record(r)
+		if r.URL.Path != "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+// testRespondTransientHealthz installs the transient redirect fixture: the
+// first /healthz answers 302 to /landing, later ones 204, and /landing 200.
+// Every request is recorded; onDirect runs before the direct 204 is written.
+func testRespondTransientHealthz(s *testutil.SearXNG, tr *testTrace, onDirect func()) {
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		tr.record(r)
+		switch r.URL.Path {
+		case "/healthz":
+			if tr.healthzAttempts() == 1 {
+				w.Header().Set("Location", "/landing")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			if onDirect != nil {
+				onDirect()
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case "/landing":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// testWantReadOnly asserts the run only listed and inspected: no pull and no
+// create, start, stop or remove.
+func testWantReadOnly(t *testing.T, f *runtime.Fake) {
+	t.Helper()
+	for _, call := range f.Calls() {
+		if call.Op != "list" && call.Op != "inspect" {
+			t.Fatalf("call log %v carries a %s call, want only list and inspect", testCallLog(f.Calls()), call.Op)
+		}
+	}
+}
+
+// testWantOrder asserts log carries entries in this order, each after the last.
+func testWantOrder(t *testing.T, log []string, entries ...string) {
+	t.Helper()
+	last := -1
+	for _, entry := range entries {
+		at := testIndexOf(log, entry)
+		if at < 0 {
+			t.Fatalf("call log %v lacks %q", log, entry)
+		}
+		if at <= last {
+			t.Fatalf("call log %v, want %v in order", log, entries)
+		}
+		last = at
+	}
+}
+
+// testFile is a path, its FileInfo (identity and mtime) and the bytes held.
+type testFile struct {
+	path string
+	info os.FileInfo
+	data []byte
+}
+
+// testCaptureFile stats and reads path.
+func testCaptureFile(t *testing.T, path string) testFile {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return testFile{path: path, info: info, data: data}
+}
+
+// testWantSameFile asserts got is still before (identity, bytes, aged mtime) at wantMode.
+func testWantSameFile(t *testing.T, what string, got, before testFile, wantMode os.FileMode) {
+	t.Helper()
+	if got.info == nil {
+		t.Fatalf("the %s at %s is missing, want the untouched file", what, got.path)
+	}
+	if !os.SameFile(before.info, got.info) {
+		t.Fatalf("the %s at %s was replaced, want the same file", what, got.path)
+	}
+	if !bytes.Equal(got.data, before.data) {
+		t.Fatalf("%s bytes %q, want the unchanged %q", what, got.data, before.data)
+	}
+	if !got.info.ModTime().Equal(before.info.ModTime()) {
+		t.Fatalf("%s mtime moved to %v, want the untouched %v", what, got.info.ModTime(), before.info.ModTime())
+	}
+	if mode := got.info.Mode().Perm(); mode != wantMode {
+		t.Fatalf("%s mode %o, want %o", what, mode, wantMode)
+	}
+}
+
+// testWantExactMode asserts got's complete mode, including Linux special bits,
+// is want. Perm() alone hides setuid, setgid and sticky.
+func testWantExactMode(t *testing.T, what string, got testFile, want os.FileMode) {
+	t.Helper()
+	if got.info == nil {
+		t.Fatalf("the %s at %s is missing, want mode %v", what, got.path, want)
+	}
+	if mode := got.info.Mode(); mode != want {
+		t.Fatalf("%s mode %v (%#o), want exactly %v (%#o) including special bits", what, mode, uint32(mode), want, uint32(want))
+	}
+}
+
+// testFileObservation is one backend call and the settings file it saw.
+type testFileObservation struct {
+	op   string
+	file testFile
+}
+
+// testObserveBackend wraps the Fake and records the settings bind source at
+// pull, create, stop and remove: at create the Spec's BindSource, the file the
+// container actually mounts; elsewhere the state-dir settings path.
+type testObserveBackend struct {
+	runtime.Backend
+	settingsPath string
+	mu           sync.Mutex
+	seen         []testFileObservation
+}
+
+// observe records the file at path for op; a missing file gets nil info.
+func (b *testObserveBackend) observe(op, path string) {
+	observed := testFile{path: path}
+	if info, err := os.Stat(path); err == nil {
+		observed.info = info
+		observed.data, _ = os.ReadFile(path)
+	}
+	b.mu.Lock()
+	b.seen = append(b.seen, testFileObservation{op: op, file: observed})
+	b.mu.Unlock()
+}
+
+func (b *testObserveBackend) Pull(ctx context.Context, image string, progress io.Writer) error {
+	b.observe("pull", b.settingsPath)
+	return b.Backend.Pull(ctx, image, progress)
+}
+
+func (b *testObserveBackend) Create(ctx context.Context, spec runtime.Spec) (string, error) {
+	b.observe("create", spec.BindSource)
+	return b.Backend.Create(ctx, spec)
+}
+
+func (b *testObserveBackend) Stop(ctx context.Context, id string, seconds int) error {
+	b.observe("stop", b.settingsPath)
+	return b.Backend.Stop(ctx, id, seconds)
+}
+
+func (b *testObserveBackend) Remove(ctx context.Context, id string) error {
+	b.observe("remove", b.settingsPath)
+	return b.Backend.Remove(ctx, id)
+}
+
+// settingsAt returns the settings file the first observation of op saw.
+func (b *testObserveBackend) settingsAt(t *testing.T, op string) testFile {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, observed := range b.seen {
+		if observed.op == op {
+			return observed.file
+		}
+	}
+	t.Fatalf("the backend observed no %s call", op)
+	return testFile{}
+}
+
+// Case (M13 task 1): a matching running record with a direct 204 is served
+// from the canonical URL. The run prints exactly that line, probes once, and
+// leaves the state record and the equal-bytes settings file (0600, aged)
+// untouched — the same files, not merely the same bytes.
+func TestUpIdempotentDirect204KeepsStateAndSettings(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	var trace testTrace
+	testRespondDirect(s, &trace)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: "seeded-1",
+		Backend:     "fake",
+		Version:     testDefaultImage,
+		StartedAt:   time.Now().UTC(),
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o600)
+	testAgeFile(t, env.statePath())
+	testAgeFile(t, env.settingsPath())
+	beforeState := testCaptureFile(t, env.statePath())
+	beforeSettings := testCaptureFile(t, env.settingsPath())
+	if got := beforeSettings.info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("seeded settings mode %o, want the case's 0600", got)
+	}
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+	testWantTrace(t, &trace, "GET /healthz")
+	testWantReadOnly(t, fake)
+	testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+	testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o600)
+}
+
+// Case (M13 task 1): a running record whose url names the matching published
+// port but is not the exact canonical http://127.0.0.1:<port> is a URL
+// disagreement. Each variant is exit 5 state_mismatch with empty stdout, zero
+// HTTP requests, no pull or other runtime call, an untouched settings file and
+// an untouched state record, and the message names both the recorded url and
+// the expected endpoint. The existing wrong-port and malformed-url cases stay
+// the controls.
+func TestUpRecordedURLDisagreement(t *testing.T) {
+	cases := []struct {
+		name string
+		url  func(port int) string
+	}{
+		{
+			name: "foreign host",
+			url:  func(port int) string { return fmt.Sprintf("http://example.invalid:%d", port) },
+		},
+		{
+			name: "localhost instead of 127.0.0.1",
+			url:  func(port int) string { return fmt.Sprintf("http://localhost:%d", port) },
+		},
+		{
+			name: "https scheme",
+			url:  func(port int) string { return fmt.Sprintf("https://127.0.0.1:%d", port) },
+		},
+		{
+			name: "path added",
+			url:  func(port int) string { return testUrlFor(port) + "/searxng" },
+		},
+		{
+			name: "query added",
+			url:  func(port int) string { return testUrlFor(port) + "/?q=1" },
+		},
+		{
+			name: "fragment added",
+			url:  func(port int) string { return testUrlFor(port) + "/#top" },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testutil.Start(t)
+			var trace testTrace
+			testRespondDirect(s, &trace)
+			port := testPortOf(t, s)
+			recorded := tc.url(port)
+			fake := &runtime.Fake{}
+			testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+			testWriteState(t, env.statePath(), state.Instance{
+				URL:         recorded,
+				ContainerID: "seeded-1",
+				Backend:     "fake",
+				Version:     testDefaultImage,
+			})
+			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+			testAgeFile(t, env.statePath())
+			testAgeFile(t, env.settingsPath())
+			beforeState := testCaptureFile(t, env.statePath())
+			beforeSettings := testCaptureFile(t, env.settingsPath())
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+			message := testWantFailure(t, code, stdout, stderr, 5, "state_mismatch")
+
+			if !strings.Contains(message, recorded) {
+				t.Fatalf("state_mismatch message %q names no recorded url %q", message, recorded)
+			}
+			if !strings.Contains(message, testUrlFor(port)) {
+				t.Fatalf("state_mismatch message %q names no expected endpoint %q", message, testUrlFor(port))
+			}
+			testWantTrace(t, &trace) // no probe on either address
+			testWantReadOnly(t, fake)
+			testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+			testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+		})
+	}
+}
+
+// Case (M13 task 1): a stopped recorded container with no published port and a
+// noncanonical url still recreates. The run pulls first, then stops and
+// removes the old container, creates and starts a fresh one, probes once
+// directly, and saves and prints the newly verified canonical URL.
+func TestUpStoppedNoncanonicalURLRecreates(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	var trace testTrace
+	testRespondDirect(s, &trace)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, "seeded-1", false, 0, testDefaultImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         "https://example.invalid:41000/old?q=1#top",
+		ContainerID: "seeded-1",
+		Backend:     "fake",
+		Version:     testDefaultImage,
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	fake.Publish(port)
+
+	// The fixture's facts, measured before the flow runs: the recorded
+	// container is stopped and publishes no port, so only the recreate path
+	// can produce a running instance.
+	container, err := fake.Inspect(context.Background(), "seeded-1")
+	if err != nil {
+		t.Fatalf("inspect the seeded container: %v", err)
+	}
+	if container.Running {
+		t.Fatal("the seeded container runs, want the stopped state the recreate path acts on")
+	}
+	if container.HostPort != 0 {
+		t.Fatalf("seeded container publishes port %d, want none", container.HostPort)
+	}
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the new canonical URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+
+	recreated := testOnlyLabelled(t, fake)
+	testWantOrder(t, testCallLog(fake.Calls()),
+		"pull:"+testDefaultImage,
+		"stop:seeded-1",
+		"remove:seeded-1",
+		"create:"+testContainerName(),
+		"start:"+recreated,
+	)
+	testWantTrace(t, &trace, "GET /healthz")
+
+	inst, err := state.Load(env.statePath())
+	if err != nil {
+		t.Fatalf("load the saved state: %v", err)
+	}
+	if inst.URL != testUrlFor(port) {
+		t.Fatalf("saved state url %q, want the new canonical %q", inst.URL, testUrlFor(port))
+	}
+	if inst.ContainerID != recreated {
+		t.Fatalf("saved state container_id %q, want the recreated %q", inst.ContainerID, recreated)
+	}
+}
+
+// Case (M13 task 1): a first /healthz that answers 302 to /landing, then a
+// direct 204, is not ready on the redirect. The poll must issue a second
+// /healthz and never request /landing. Running leaves the container and its
+// files alone; cold start saves the state record only after the direct 204.
+func TestUpTransientRedirectThenDirect204(t *testing.T) {
+	cases := []struct {
+		name string
+		cold bool
+	}{
+		{name: "running"},
+		{name: "cold", cold: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testutil.Start(t)
+			var trace testTrace
+			var stateAtDirect chan error
+			var onDirect func()
+			if tc.cold {
+				stateAtDirect = make(chan error, 1)
+				onDirect = func() {
+					_, err := os.Stat(env.statePath())
+					// A regression that answers the first redirect and keeps
+					// retrying calls this more than once; the capture must not
+					// block the handler while the flow is still being measured.
+					select {
+					case stateAtDirect <- err:
+					default:
+					}
+				}
+			}
+			testRespondTransientHealthz(s, &trace, onDirect)
+			port := testPortOf(t, s)
+			fake := &runtime.Fake{}
+			var beforeState, beforeSettings testFile
+			if !tc.cold {
+				testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+				testWriteState(t, env.statePath(), state.Instance{
+					URL:         testUrlFor(port),
+					ContainerID: "seeded-1",
+					Backend:     "fake",
+					Version:     testDefaultImage,
+				})
+			}
+			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+			fake.Publish(port)
+			if !tc.cold {
+				testAgeFile(t, env.statePath())
+				testAgeFile(t, env.settingsPath())
+				beforeState = testCaptureFile(t, env.statePath())
+				beforeSettings = testCaptureFile(t, env.settingsPath())
+			}
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+			if code != 0 {
+				t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+			}
+			if stdout != testUrlFor(port)+"\n" {
+				t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+			}
+			testWantTrace(t, &trace, "GET /healthz", "GET /healthz")
+
+			if tc.cold {
+				if err := <-stateAtDirect; !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("state record stat while the direct 204 was served: %v, want %v", err, os.ErrNotExist)
+				}
+				inst, err := state.Load(env.statePath())
+				if err != nil {
+					t.Fatalf("load the saved state after success: %v", err)
+				}
+				if inst.URL != testUrlFor(port) {
+					t.Fatalf("saved state url %q, want the canonical %q", inst.URL, testUrlFor(port))
+				}
+				return
+			}
+			testWantReadOnly(t, fake)
+			testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+			testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+		})
+	}
+}
+
+// Case (M13 task 1): a cold start whose /healthz always redirects to a 200
+// /landing never follows it. The poll keeps retrying GET /healthz — never
+// /landing or anything else — until the caller's deadline, then the run is
+// exit 4 start_failed with empty stdout, the new container stopped and
+// removed, and no state record.
+func TestUpPersistentRedirectColdFailsAtCallerDeadline(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	var trace testTrace
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		trace.record(r)
+		switch r.URL.Path {
+		case "/healthz":
+			w.Header().Set("Location", "/landing")
+			w.WriteHeader(http.StatusFound)
+		case "/landing":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+
+	// A public caller deadline, far longer than one poll interval and far
+	// shorter than the production readiness ceiling: the run must retry the
+	// redirect and fail because that deadline passes, not on the first 302.
+	const callerDeadline = time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), callerDeadline)
+	defer cancel()
+	var out, errb bytes.Buffer
+	began := time.Now()
+	code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+	elapsed := time.Since(began)
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("caller context ended with %v, want the deadline to have passed", ctx.Err())
+	}
+
+	got := trace.snapshot()
+	if len(got) < 2 {
+		t.Fatalf("healthz server recorded %v, want repeated GET /healthz attempts", got)
+	}
+	for _, entry := range got {
+		if entry != "GET /healthz" {
+			t.Fatalf("healthz server recorded %v, want only GET /healthz requests", got)
+		}
+	}
+	testWantFailure(t, code, out.String(), errb.String(), 4, "start_failed")
+	if elapsed < callerDeadline-250*time.Millisecond {
+		t.Fatalf("up gave up after %v with a %v caller deadline: the redirect was not retried until the deadline", elapsed, callerDeadline)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("up took %v with a %v caller deadline", elapsed, callerDeadline)
+	}
+
+	created := testCreatedID(t, fake)
+	log := testCallLog(fake.Calls())
+	stop := testIndexOf(log, "stop:"+created)
+	remove := testIndexOf(log, "remove:"+created)
+	if stop < 0 || remove < 0 || stop > remove {
+		t.Fatalf("call log %v, want a stop of %s before its remove", log, created)
+	}
+	testNoLabelled(t, fake)
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s exists after a failed cold start (stat err %v)", env.statePath(), err)
+	}
+}
+
+// Case (M13 task 1): equal embedded settings at 0600 are corrected to 0644 at
+// the bind source before create without rewriting or replacing the file: same
+// identity, bytes and aged mtime, on a cold start and on a stale-label
+// recreate. The recreate pulls before it stops and removes the old container,
+// and the old settings are still 0600 at those calls. Already-0644 equal bytes
+// stay untouched.
+func TestUpSettingsEqualBytesMode(t *testing.T) {
+	cases := []struct {
+		name     string
+		seeded   os.FileMode
+		recreate bool
+		sticky   bool
+	}{
+		{name: "cold", seeded: 0o600},
+		{name: "stale settings label recreate", seeded: 0o600, recreate: true},
+		{name: "already 0644 stays unchanged", seeded: 0o644},
+		{name: "sticky special bit cleared", seeded: os.ModeSticky | 0o644, sticky: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testutil.Start(t)
+			var trace testTrace
+			testRespondDirect(s, &trace)
+			port := testPortOf(t, s)
+			fake := &runtime.Fake{}
+			if tc.recreate {
+				testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, strings.Repeat("0", 64))
+				testWriteState(t, env.statePath(), state.Instance{
+					URL:         testUrlFor(port),
+					ContainerID: "seeded-1",
+					Backend:     "fake",
+					Version:     testDefaultImage,
+				})
+			}
+			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, tc.seeded)
+			if tc.sticky {
+				if err := os.Chmod(env.settingsPath(), tc.seeded); err != nil {
+					t.Fatalf("chmod the sticky fixture %s: %v", env.settingsPath(), err)
+				}
+				info, err := os.Stat(env.settingsPath())
+				if err != nil {
+					t.Fatalf("stat the sticky fixture %s: %v", env.settingsPath(), err)
+				}
+				if info.Mode()&os.ModeSticky == 0 {
+					t.Fatalf("fixture mode %v carries no sticky bit, want %v", info.Mode(), tc.seeded)
+				}
+				if info.Mode().Perm() != 0o644 {
+					t.Fatalf("fixture mode %v has permissions %o, want 0644", info.Mode(), info.Mode().Perm())
+				}
+			}
+			testAgeFile(t, env.settingsPath())
+			before := testCaptureFile(t, env.settingsPath())
+			fake.Publish(port)
+			backend := &testObserveBackend{Backend: fake, settingsPath: env.settingsPath()}
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: backend})
+			if code != 0 {
+				t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+			}
+			if stdout != testUrlFor(port)+"\n" {
+				t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+			}
+			testWantTrace(t, &trace, "GET /healthz")
+			atCreate := backend.settingsAt(t, "create")
+			testWantSameFile(t, "settings bind source at create", atCreate, before, 0o644)
+			if tc.sticky {
+				testWantExactMode(t, "settings bind source at create", atCreate, 0o644)
+			}
+			if tc.recreate {
+				testWantOrder(t, testCallLog(fake.Calls()),
+					"pull:"+testDefaultImage,
+					"stop:seeded-1",
+					"remove:seeded-1",
+					"create:"+testContainerName(),
+				)
+				for _, op := range []string{"pull", "stop", "remove"} {
+					testWantSameFile(t, "settings file at "+op, backend.settingsAt(t, op), before, tc.seeded)
+				}
+			}
+			after := testCaptureFile(t, env.settingsPath())
+			testWantSameFile(t, "settings file after success", after, before, 0o644)
+			if tc.sticky {
+				testWantExactMode(t, "settings file after success", after, 0o644)
+			}
+		})
+	}
+}
+
+// Case (M13 review pin): a running record whose published port is outside the
+// managed range is refused even when the state url spells the same invalid
+// endpoint. Published 0 and 70000 are both exit 5 state_mismatch with empty
+// stdout, no HTTP request, no pull or mutation, and both files untouched.
+func TestUpRunningInvalidPublishedPortDisagrees(t *testing.T) {
+	cases := []struct {
+		name string
+		port int
+	}{
+		{name: "zero", port: 0},
+		{name: "above range", port: 70000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testutil.Start(t)
+			var trace testTrace
+			testRespondDirect(s, &trace)
+			recorded := testUrlFor(tc.port)
+			fake := &runtime.Fake{}
+			testSeedBlip(t, fake, "seeded-1", true, tc.port, testDefaultImage, testSettingsSHA256())
+			testWriteState(t, env.statePath(), state.Instance{
+				URL:         recorded,
+				ContainerID: "seeded-1",
+				Backend:     "fake",
+				Version:     testDefaultImage,
+			})
+			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+			testAgeFile(t, env.statePath())
+			testAgeFile(t, env.settingsPath())
+			beforeState := testCaptureFile(t, env.statePath())
+			beforeSettings := testCaptureFile(t, env.settingsPath())
+
+			// The fixture's facts, measured before the flow runs: the seeded
+			// container runs while publishing the invalid port the row names.
+			container, err := fake.Inspect(context.Background(), "seeded-1")
+			if err != nil {
+				t.Fatalf("inspect the seeded container: %v", err)
+			}
+			if !container.Running {
+				t.Fatal("the seeded container is stopped, want the running state the URL gate acts on")
+			}
+			if container.HostPort != tc.port {
+				t.Fatalf("seeded container publishes port %d, want %d", container.HostPort, tc.port)
+			}
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+			message := testWantFailure(t, code, stdout, stderr, 5, "state_mismatch")
+			if !strings.Contains(message, recorded) {
+				t.Fatalf("state_mismatch message %q names no recorded url %q", message, recorded)
+			}
+			if !strings.Contains(message, strconv.Itoa(tc.port)) {
+				t.Fatalf("state_mismatch message %q names no published port %d", message, tc.port)
+			}
+			testWantTrace(t, &trace) // no probe of the invalid endpoint
+			testWantReadOnly(t, fake)
+			testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+			testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+		})
+	}
+}
+
+// Case (M13 review pin): a cold start whose Fake publishes 70000 creates and
+// starts the container, then refuses the invalid read-back port. The failure
+// is exit 4 start_failed with empty stdout, the created container is stopped
+// before it is removed, and no state record is written.
+func TestUpColdInvalidPublishedPortFailsStart(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+	fake.Publish(70000)
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	testWantFailure(t, code, stdout, stderr, 4, "start_failed")
+
+	created := testCreatedID(t, fake)
+	testWantOrder(t, testCallLog(fake.Calls()),
+		"create:"+testContainerName(),
+		"start:"+created,
+		"stop:"+created,
+		"remove:"+created,
+	)
+	testNoLabelled(t, fake)
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s exists after a failed cold start (stat err %v)", env.statePath(), err)
+	}
+}
+
+// testPullContextBackend wraps the Fake and records the context its Pull saw.
+// A recreate whose readiness wait ends on the caller's deadline calls Pull
+// with that canceled context; the wrapper returns the context's error instead
+// of letting the Fake pull, so the composition is observable.
+type testPullContextBackend struct {
+	runtime.Backend
+	mu       sync.Mutex
+	observed error
+}
+
+func (b *testPullContextBackend) Pull(ctx context.Context, image string, progress io.Writer) error {
+	err := ctx.Err()
+	b.mu.Lock()
+	b.observed = err
+	b.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("test: pull %s: %w", image, err)
+	}
+	return b.Backend.Pull(ctx, image, progress)
+}
+
+func (b *testPullContextBackend) contextErr() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.observed
+}
+
+// Case (M13 review pin): one representative running persistent redirect under
+// a caller deadline. The healthz poll retries only GET /healthz until the
+// deadline, then the existing recreate path calls Pull, whose wrapper sees the
+// canceled context and returns its error: the run is exit 4 pull_failed with
+// no stop, remove or mutation and both files untouched. The cold-start error
+// is the separate cold case's contract, not this one's.
+func TestUpRunningPersistentRedirectPullFailsAtCallerDeadline(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	var trace testTrace
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		trace.record(r)
+		switch r.URL.Path {
+		case "/healthz":
+			w.Header().Set("Location", "/landing")
+			w.WriteHeader(http.StatusFound)
+		case "/landing":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: "seeded-1",
+		Backend:     "fake",
+		Version:     testDefaultImage,
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	testAgeFile(t, env.statePath())
+	testAgeFile(t, env.settingsPath())
+	beforeState := testCaptureFile(t, env.statePath())
+	beforeSettings := testCaptureFile(t, env.settingsPath())
+	backend := &testPullContextBackend{Backend: fake}
+
+	const callerDeadline = time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), callerDeadline)
+	defer cancel()
+	var out, errb bytes.Buffer
+	began := time.Now()
+	code := Up(ctx, UpOptions{Backend: backend}, &out, &errb)
+	elapsed := time.Since(began)
+
+	got := trace.snapshot()
+	if len(got) < 2 {
+		t.Fatalf("healthz server recorded %v, want repeated GET /healthz attempts", got)
+	}
+	for _, entry := range got {
+		if entry != "GET /healthz" {
+			t.Fatalf("healthz server recorded %v, want only GET /healthz requests", got)
+		}
+	}
+	testWantFailure(t, code, out.String(), errb.String(), 4, "pull_failed")
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("caller context ended with %v, want the deadline to have passed", ctx.Err())
+	}
+	if observed := backend.contextErr(); !errors.Is(observed, context.DeadlineExceeded) {
+		t.Fatalf("Pull observed context %v, want %v", observed, context.DeadlineExceeded)
+	}
+	if elapsed < callerDeadline-250*time.Millisecond {
+		t.Fatalf("up gave up after %v with a %v caller deadline: the redirect was not retried until the deadline", elapsed, callerDeadline)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("up took %v with a %v caller deadline", elapsed, callerDeadline)
+	}
+
+	testWantNoMutations(t, fake)
+	testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+	testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+	container, err := fake.Inspect(context.Background(), "seeded-1")
+	if err != nil {
+		t.Fatalf("inspect the seeded container after the failure: %v", err)
+	}
+	if !container.Running {
+		t.Fatal("the seeded container is stopped after a failed pull, want it untouched")
+	}
+	if labelled := testOnlyLabelled(t, fake); labelled != "seeded-1" {
+		t.Fatalf("labelled container %q, want the untouched seeded-1", labelled)
+	}
+}
+
+// Case (M13 review pin): equal embedded settings at 0000 are unreadable under
+// this process's effective UID, so the cold start refuses with exit 5
+// settings_write before any pull or create and writes no state record. A
+// process with root or another read override can read the fixture; that run
+// skips rather than asserting a refusal it cannot produce.
+func TestUpSettingsUnreadableEqualBytesFails(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o000)
+	if err := os.Chmod(env.settingsPath(), 0o000); err != nil {
+		t.Fatalf("chmod the 0000 settings fixture: %v", err)
+	}
+	before, err := os.Stat(env.settingsPath())
+	if err != nil {
+		t.Fatalf("stat the 0000 settings fixture: %v", err)
+	}
+	if before.Mode().Perm() != 0o000 {
+		t.Fatalf("settings fixture mode %v, want 0000", before.Mode())
+	}
+	if _, err := os.ReadFile(env.settingsPath()); err == nil {
+		t.Skip("the 0000 settings fixture is readable by this process (root or read override); the refusal cannot be observed")
+	}
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	testWantFailure(t, code, stdout, stderr, 5, "settings_write")
+	if pulls := testCountOp(fake.Calls(), "pull"); pulls != 0 {
+		t.Fatalf("%d pulls, want none: the settings read precedes the pull: %v", pulls, testCallLog(fake.Calls()))
+	}
+	testWantNoMutations(t, fake)
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s exists after a failed settings write (stat err %v)", env.statePath(), err)
+	}
+	after, err := os.Stat(env.settingsPath())
+	if err != nil {
+		t.Fatalf("stat the settings file after the failure: %v", err)
+	}
+	if !os.SameFile(before, after) {
+		t.Fatalf("the refused up replaced the settings file at %s", env.settingsPath())
+	}
+	if after.Mode() != 0o000 {
+		t.Fatalf("settings file mode %v after the refusal, want the untouched 0000", after.Mode())
+	}
+}
