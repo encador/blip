@@ -351,14 +351,19 @@ transform is generic, no class names, no site list (the GitHub
 `div.markdown-heading` shape, measured 27 source headings → 0 surviving,
 restored to 15 by the unwrap). Tables render as GFM markdown tables with
 minimal cell padding, from the stock `plugin/table` of the html-to-markdown
-module (§12's listed packages unchanged). The splitter's fence tracking
-is CommonMark-shaped (2026-11-28, DECISIONS, superseding the 2026-11-25
-boundary entry's "cosmetic" claim): a fence opens only on a line-start
-run of 3+ backticks or tildes with ≤3 leading spaces and nothing but
-whitespace after the run, and closes only on a run of the same character
-at least as long — a line-start ``` code span is never a fence; a heading
-line carries ≤3 leading spaces, deeper indentation is code; chunk
-trimming never strips a code line's indentation.
+module (§12's listed packages unchanged). Markdown sniffing, section
+splitting, passage packing and scoring, and the cap cascade use the same
+raw-line fence rule (2026-12-04, DECISIONS). An opener has zero to three
+ASCII spaces (no leading tab), then a run of at least three backticks or
+at least three tildes. Only the backtick form forbids backticks in its
+info string, so a line-start backtick code span is not a fence. A closer
+has the same indentation rule, the same character repeated at least as
+many times as in the opener, and only spaces or tabs after the run. A
+line-ending CR is ignored for classification, not stripped to make the
+line parse. An ATX heading is only recognized outside a fence and with
+at most three leading spaces and no leading tab. Trimming preserves a
+retained indented marker line's indentation so it does not become a
+fence; this is not parsing indented code blocks.
 
 **Known limitations, recorded not chased** (2026-11-28, DECISIONS):
 setext (`===`/`---`) headings are not recognised — the markdown branch is
@@ -380,8 +385,9 @@ entries drop), then the main field — content, links or passages — takes
 the remainder through the 2026-11-27 cascade unchanged within it: whole
 items drop from the tail first, and when a single remaining item alone
 exceeds the remainder it is cut at its finest internal boundary —
-paragraphs (blank lines, fences atomic), then lines, then runes — the
-marker counting what was omitted; a section is never reduced below its
+paragraphs (blank lines outside fences), then lines, then runes. A
+recognized fence is atomic throughout and drops whole if it cannot fit.
+The marker counts what was omitted; a section is never reduced below its
 heading line, and the headingless default view is preamble-only and
 rides the same cascade. Every field reports its own omissions through
 the marker forms (`… M outline entries omitted (C chars)` and the
@@ -407,7 +413,10 @@ view:
   zero-score chunks are never filler (DECISIONS 2026-11-25: the model
   has no score field, so filler would look ranked). BM25 with k1=1.2,
   b=0.75, idf=ln(1+(N-df+0.5)/(df+0.5)), the length unit the rune
-  count of the chunk text. `sections` carries one entry per passage —
+  count of the chunk text. Packing keeps recognized fences atomic, even
+  when one exceeds the packing target. Scoring tokenizes fenced code as
+  code; ordinary inline link destinations outside fences are excluded.
+  `sections` carries one entry per passage —
   the parent section's
   `id`/`level`/`title` and the passage's own `chars` (duplicate parent ids
   allowed) — and `content` is the passages in rank order, each under its

@@ -16,6 +16,7 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 | M8 | measured-defect fixes | absolute `--max-chars` cascade; content-type branch with `unsupported_type`; heading-wrapper unwrap; GFM tables and row chunking; browser-shaped read headers; six-key search envelope with hostless-URL drops; engine pruning to the measured green set per DESIGN §6–§8, §11, §13 (2026-11-27) | done |
 | M9 | bounded output, truthful signals | the shared payload budget; verbatim passthrough with a markdown sniff; splitter fence truths; `needs_js` returns content; the §11.3 guard set and credential redaction; search/doctor bounds with an honest taxonomy; instance pull-first, backend compare, interruptible lock per the stress-test review and verification runs (2026-11-28, DESIGN §3, §6–§9, §11) | done |
 | M10 | the help surface | one composed help document — sections are the only sources, `blip --help` the assembly, every spelling pinned byte-identical; the header carries the agent rules (bounding never `head`, stdout/stderr, exit table, config), every section its command's; `--version` top-level-only; the `unknown_command` hint per DESIGN §3 (2026-12-02, job 0287) | done |
+| M11 | Read bounds and Markdown fences | eliminate quadratic cap fitting; one raw-line fence rule across sniffing, outlines, passage packing/ranking and truncation (DESIGN §7, job 0308) | working |
 
 ## M1 — Skeleton & configuration
 
@@ -271,3 +272,21 @@ Acceptance: the project gate at every task close and the milestone
 close; my closing run — the spelling sweep, the error paths, the
 composed document read end to end with nothing left that only an
 AGENTS.md teaches.
+
+## M11 — Read bounds and Markdown fences
+
+Repository audit at `cfc68b8` (2026-12-04): project gate and race suite
+passed, but a 416,000-byte document with 32,000 short paragraphs took
+11.5 s to return 55 content runes at cap 16. A 12,000-section document
+took 7.65 s on the capped section path. The two fit loops reassemble
+prefixes, doing quadratic work. Separately, the fence recognizers
+disagree: a legal tilde info string with a backtick breaks the outline,
+a delimiter followed by text ends a block early for `--for`, and a
+four-space-indented delimiter causes truncation to drop subsequent prose.
+All measured on the built CLI against disposable loopback responses.
+
+Cases and acceptance: `work/0308-read-bounds-and-fences.architect/job.md`.
+Keep the existing payload budget and bytes for cap fitting; pin the
+named fence corrections through public extraction and the CLI. Project
+gate, before/after public benchmarks, and a closing local CLI run: each
+large fixture finishes in under 3 s with the specified output.
