@@ -28,6 +28,19 @@ func readPage(t *testing.T, body string) string {
 	return readPageType(t, "text/html; charset=utf-8", body)
 }
 
+// readPageStatus serves body under the given status and Content-Type and
+// returns its URL.
+func readPageStatus(t *testing.T, status int, contentType, body string) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		w.WriteHeader(status)
+		fmt.Fprint(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
 // deadURL returns a loopback URL that nothing listens on.
 func deadURL(t *testing.T) string {
 	t.Helper()
@@ -110,6 +123,36 @@ func TestReadSingleFailureIsStderrObject(t *testing.T) {
 	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
 	if errCode != "unreachable" {
 		t.Fatalf("error code %q, want unreachable", errCode)
+	}
+}
+
+// Case filed by review 0306 (uncovered #1) — the representative CLI pin for
+// read's http_error exit, tying read's exit-5 line to the boundary: a URL
+// whose final status is 404, with a short text/html body, is exit 5 with
+// error.code http_error and nothing on stdout. The review's other four read
+// cases (a bad Location, the body cap, the start-tag cap, the 5-hop limit)
+// are permutations pinned at the internal/read boundary (fetch_test.go,
+// extract_test.go) and are not repeated here.
+func TestReadHTTPErrorExitFive(t *testing.T) {
+	missing := readPageStatus(t, http.StatusNotFound, "text/html; charset=utf-8",
+		`<!doctype html><html><head><meta charset="utf-8"><title>Missing</title></head>`+
+			`<body><p>This page is not here.</p></body></html>`)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", missing)
+	if code != 5 {
+		t.Fatalf("read: exit code %d, want 5 (a non-2xx final status is a policy error)", code)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a single-URL http_error failure writes nothing to stdout, got %q", out.String())
+	}
+	line := strings.TrimSpace(errb.String())
+	if strings.Count(line, "\n") != 0 {
+		t.Fatalf("stderr must be a single-line JSON error object: %q", errb.String())
+	}
+	errCode, _ := decodeErr(t, line)
+	if errCode != "http_error" {
+		t.Fatalf("error code %q, want http_error", errCode)
 	}
 }
 
@@ -663,6 +706,24 @@ func TestReadHelpStaysText(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Usage:") {
 		t.Fatalf("read --help must print usage, got %q", out.String())
+	}
+}
+
+// Case 2 of job 0289 (routing) — `read --help` prints read's own section,
+// exit 0, stderr empty: the read flags block and read's own usage block, and
+// no header Commands: index. Measured at this base: read --help prints the
+// global block plus "Read flags" — no read usage line, and the header's
+// Commands: index is present (the old global fallback).
+func TestReadHelpIsItsOwnSection(t *testing.T) {
+	isolate(t)
+
+	text := runHelp(t, "read", "--help")
+	wantSectionUsage(t, "read --help", text, "read")
+	if !strings.Contains(text, "Read flags") {
+		t.Fatalf("read --help does not carry the read flags block: %q", text)
+	}
+	if strings.Contains(text, "Commands:") {
+		t.Fatalf("read --help carries the header's Commands: index: %q", text)
 	}
 }
 
@@ -1909,5 +1970,127 @@ func TestReadSectionNoSectionEchoBoundedMultiURL(t *testing.T) {
 		if n := len([]rune(msg)); n > messageBound {
 			t.Fatalf("entry %d error.message is %d runes, want %d at most (the 200-rune echo plus its wording)", i, n, messageBound)
 		}
+	}
+}
+
+// The read section's facts, frozen by job 0295 (task 2 of
+// work/0287-agent-help.architect/job.md): the usage forms (positional,
+// repeatable URLs; `-` reads the list from stdin), the output shape (one JSON
+// array, one object per URL in order), the flags (the whole-payload
+// --max-chars budget, the mutually exclusive views, --allow-private), the
+// multi-URL semantics (per-entry error.code, exit 0 on partial, 7 when nothing
+// produced content, a single URL keeping its own 3/4/5), the bounding line, the
+// redirect rule, and the exit codes. One row per fact; see helpFactCase.
+// Measured at this base: the flags row reddens on the whole-payload budget;
+// every other row reddens on content the section does not carry at all (no
+// stdin form, no output shape, no multi-URL prose, no bounding line, no
+// redirect rule, no exit table).
+func TestReadHelpContent(t *testing.T) {
+	isolate(t)
+	args := []string{"read", "--help"}
+	runHelpFactCases(t, []helpFactCase{
+		{
+			name: "usage forms",
+			args: args,
+			want: []string{"blip read", "<url", "stdin"},
+			// "repeatable" alone is not enough: read's flag text uses it for
+			// --section (`one section by id or heading text; repeatable`), so the
+			// fact is pinned as repeatable URLs, near the usage's <url…> token.
+			regexps: []string{`(?i)(url[^.]{0,120}repeat|repeat[^.]{0,120}url)`},
+		},
+		{
+			name: "output shape",
+			args: args,
+			want: []string{"JSON array", "object"},
+			wantAny: [][]string{
+				{"in order", "same order", "input order"},
+			},
+		},
+		{
+			name: "flags",
+			args: args,
+			want: []string{"--max-chars", "20000", "--outline", "--section", "--for", "--links", "mutually exclusive", "--allow-private"},
+			wantAny: [][]string{
+				{"whole payload", "whole-payload", "whole output", "entire payload", "across all URLs"},
+				{"0 means the default", "0 → the default", "0 selects the default", "0 keeps the default", "0 restores the default"},
+			},
+		},
+		{
+			// Pinned by job 0298 from review 0297's uncovered facts: the views
+			// paragraph must say the cap composes with the views. The window
+			// starts at the view-flag sentence and crosses its period, so the
+			// read-flag listing (where --max-chars precedes --outline and no
+			// view sentence precedes it) cannot satisfy it; deleting the
+			// composition sentence reddens the row.
+			name: "views compose with the cap",
+			args: args,
+			want: []string{"--max-chars"},
+			regexps: []string{
+				`(?i)(view flags|mutually exclusive)[\s\S]{0,240}--max-chars[\s\S]{0,80}(composes|capping)`,
+			},
+		},
+		{
+			name: "multi-URL semantics",
+			args: args,
+			want: []string{"error.code", "at least one", "url"},
+			wantAny: [][]string{
+				{"exit 0", "exit code 0"},
+				{"3/4/5", "3, 4, 5", "3, 4 and 5", "its own 3", "single URL keeps", "own code"},
+			},
+		},
+		{
+			name:    "bounding line",
+			args:    args,
+			want:    []string{"--max-chars"},
+			regexps: []string{`(?i)(\bhead\b[^.]{0,300}--max-chars|--max-chars[^.]{0,300}\bhead\b)`},
+		},
+		{
+			name: "redirects",
+			args: args,
+			want: []string{"registrable", "redirect", "silent"},
+			wantAny: [][]string{
+				{"5 hops", "five hops", "≤ 5", "<= 5", "max 5", "at most 5"},
+			},
+		},
+		{
+			name:  "exit codes",
+			args:  args,
+			codes: []string{"0", "2", "3", "4", "5", "7"},
+		},
+	})
+}
+
+// Case 3 of job 0299's contract, frozen by job 0301: read's exit-5 line names
+// its DESIGN §7 causes — a refused cross-site redirect (redirect_blocked), an
+// unsupported media type led by PDFs (unsupported_type: the 2026-11-27
+// DECISIONS row makes every PDF exit 5), a body over the internal cap
+// (too_large), and a non-2xx final status (http_error). The case's other half,
+// `blip --help`'s 5-row naming "unsupported media type", is
+// TestHelpHeaderFiveRowNamesUnsupportedMediaType (cli_test.go). The 0303 review
+// found http_error missing: fetch returns read.CodeHTTPError for a non-2xx final
+// status and read.go:266 maps that code to exit 5, so an exit-5 line that does
+// not name it omits a cause its command emits, and this case fails until the
+// writer names it.
+func TestReadHelpExitFiveNamesItsDesignCauses(t *testing.T) {
+	isolate(t)
+	entry := strings.ToLower(helpExitEntry(t, "read", runHelp(t, "read", "--help"), "5"))
+	t.Logf("measured read code-5 entry: %q", entry)
+
+	causes := []struct {
+		name    string
+		markers []string
+	}{
+		{name: "a refused cross-site redirect (redirect_blocked)", markers: []string{"redirect_blocked", "redirect"}},
+		{name: "an unsupported media type (unsupported_type)", markers: []string{"unsupported_type", "unsupported media type", "unsupported type"}},
+		{name: "a body over the internal cap (too_large)", markers: []string{"too_large", "too large", "cap"}},
+		{name: "a non-2xx final status (http_error)", markers: []string{"http_error", "non-2xx", "status"}},
+	}
+	for _, cause := range causes {
+		if !containsAnyFold(entry, cause.markers) {
+			t.Fatalf("read's exit-5 entry does not name %s (none of %q); measured entry: %q", cause.name, cause.markers, entry)
+		}
+	}
+	if !strings.Contains(entry, "pdf") {
+		t.Fatalf("read's exit-5 entry does not lead the unsupported media types with PDFs; measured entry: %q", entry)
 	}
 }

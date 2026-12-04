@@ -24,35 +24,6 @@ const (
 	codeSearchUnavailable = "search.unavailable"
 )
 
-// doctorUsage is the doctor-specific help text (always text, exit 0). It
-// names the probe flags, and keeps a Commands section because the shared
-// stub-era pin (TestStubCommandURLPrecedence, "post-word bad url does not
-// hide help") asserts that `doctor --url=garbage --help` prints the word
-// "Commands".
-const doctorUsage = `Usage:
-  blip doctor [flags]
-
-Diagnose the local setup: the resolved instance URL and its source, the
-instance record, and /healthz reachability. Offline and fast by default,
-with no engine traffic.
-
-Flags:
-      --probe          also read /config and probe engines (online, slower)
-      --engines a,b    engines to probe (requires --probe)
-      --all-engines    probe every engine in /config (requires --probe)
-      --url string     instance URL (overrides $BLIP_SEARXNG_URL and state)
-      --help           show this help
-      --version        print build information
-
-Commands:
-  blip search             search the instance
-  blip read               read a document or artifact
-  blip instance up|down   start or stop the local instance
-
-Exit codes:
-  0 healthy · 2 bad arguments · 4 unreachable or unconfigured · 5 problems found
-`
-
 // doctorProblem is one entry of the payload's problems array; code comes from
 // DESIGN §8's closed registry, message is human prose.
 type doctorProblem struct {
@@ -104,18 +75,16 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 	allEngines := fs.Bool("all-engines", false, "probe every engine in /config")
 	url := fs.String("url", "", "instance URL")
 	help := fs.Bool("help", false, "show help")
-	version := fs.Bool("version", false, "print build information")
 	if err := fs.Parse(args); err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 
-	// --help and --version are always text, and win over any --url.
+	// --help is always text, and wins over any --url. --version is
+	// top-level only, so a per-command --version is pflag's unknown-flag
+	// error, exit 2 invalid_flag.
 	if *help {
-		fmt.Fprint(stdout, doctorUsage)
+		fmt.Fprint(stdout, helpDoctor)
 		return exitOK
-	}
-	if *version {
-		return writeVersion(stdout)
 	}
 
 	// A post-word --url takes the same precedence as search's: it replaces

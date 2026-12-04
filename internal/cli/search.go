@@ -47,35 +47,6 @@ func echoFlagValue(s string) (quoted string, cut bool) {
 	return fmt.Sprintf("%q", string(runes[:maxEchoRunes])), true
 }
 
-// searchUsage is the search-specific help text (always text, exit 0). It
-// names every flag and the query syntax the instance parses itself, including
-// the refused external bangs.
-const searchUsage = `Usage:
-  blip search [flags] <query…>
-  blip search --query - [flags]
-
-Search the SearXNG instance and print the envelope, or one URL per line
-with --urls.
-
-Flags:
-  -n, --limit int          maximum results to show (default 10)
-      --time-range string  restrict results to day|week|month|year
-      --urls               print one result URL per line instead of the envelope
-      --query string       query text; only "-" (read stdin) is accepted
-      --url string         instance URL (overrides $BLIP_SEARXNG_URL and state)
-      --help               show this help
-      --version            print build information
-
-Query syntax:
-  Engine, category and language selection are part of the query; SearXNG
-  parses them itself. Common forms:
-    !gh nerdctl           search GitHub
-    !images red panda     search the images category
-    :fr !wp Wau Holland   French results, Wikipedia
-  A matched bang is stripped from the echoed query. "!!" external bangs are
-  refused: they redirect to a third-party engine, which blip never follows.
-`
-
 // timeRanges is the exact set --time-range accepts.
 var timeRanges = map[string]bool{
 	"day":   true,
@@ -97,18 +68,15 @@ func runSearch(ctx context.Context, args []string, globalURL string, globalURLSe
 	queryFlag := fs.String("query", "", "query text; only \"-\" (stdin) is accepted")
 	url := fs.String("url", "", "instance URL")
 	help := fs.Bool("help", false, "show help")
-	version := fs.Bool("version", false, "print build information")
 	if err := fs.Parse(args); err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 
-	// --help and --version are always text.
+	// --help is always text. --version is top-level only, so a per-command
+	// --version is pflag's unknown-flag error, exit 2 invalid_flag.
 	if *help {
-		fmt.Fprint(stdout, searchUsage)
+		fmt.Fprint(stdout, helpSearch)
 		return exitOK
-	}
-	if *version {
-		return writeVersion(stdout)
 	}
 
 	// A --url passed after the command word replaces the one passed before

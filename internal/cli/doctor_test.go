@@ -489,6 +489,24 @@ func TestDoctorHelp(t *testing.T) {
 	}
 }
 
+// Case 2 of job 0289 (routing) — `doctor --help` prints doctor's own section,
+// exit 0, stderr empty: the probe flag, and none of the header's Commands:
+// block, which the composed document owns. Measured at this base: doctor's
+// text still carries its own Commands: block and never appears inside
+// `blip --help`, so the Commands: assertion is the one that reddens.
+func TestDoctorHelpIsItsOwnSection(t *testing.T) {
+	isolateConfigEnv(t)
+
+	text := runHelp(t, "doctor", "--help")
+	wantSectionUsage(t, "doctor --help", text, "doctor")
+	if !strings.Contains(text, "--probe") {
+		t.Fatalf("doctor --help does not mention --probe: %q", text)
+	}
+	if strings.Contains(text, "Commands:") {
+		t.Fatalf("doctor --help carries a Commands: block, which the composed header owns: %q", text)
+	}
+}
+
 // Job 0105 — pins adjudicated by the runner from review 0104. In the review's
 // numbering these are cases 1–4; review case 5 (a state url of "http://") was
 // discarded as a pure composition of case 8's usable-http(s) rule.
@@ -1584,4 +1602,38 @@ func TestDoctorProbePreflightWrongShapeEntries(t *testing.T) {
 	if probes, engineNames := doctorProbeRecorded(t, s); len(probes) != 0 {
 		t.Fatalf("an entry-wrong preflight body recorded %d probe requests (engines %v), want none: %+v", len(probes), engineNames, probes)
 	}
+}
+
+// The doctor section's facts, frozen by job 0295 (task 2 of
+// work/0287-agent-help.architect/job.md): the existing diagnosis content is
+// folded into the section, the findings-are-the-payload line (stdout JSON on
+// failing diagnoses too), and its exit codes. One row per fact; see
+// helpFactCase.
+// Measured at this base: the diagnosis and exit-code rows are already carried
+// by the section task 1 folded in (green, regression pins); the
+// findings-are-the-payload row reddens — the section never names stdout, JSON
+// or the findings.
+func TestDoctorHelpContent(t *testing.T) {
+	isolate(t)
+	args := []string{"doctor", "--help"}
+	runHelpFactCases(t, []helpFactCase{
+		{
+			name: "diagnosis content folded in",
+			args: args,
+			want: []string{"diagnose", "/healthz", "--probe", "--engines", "--all-engines"},
+		},
+		{
+			name: "findings are the payload",
+			args: args,
+			want: []string{"stdout", "JSON", "findings"},
+			wantAny: [][]string{
+				{"failing", "failure", "problems found", "even when"},
+			},
+		},
+		{
+			name:  "exit codes",
+			args:  args,
+			codes: []string{"0", "4", "5"},
+		},
+	})
 }

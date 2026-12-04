@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -316,7 +317,10 @@ func TestInstanceUpHelp(t *testing.T) {
 }
 
 // TestInstanceDownHelp: down's help is text, exit 0, carries --url, and
-// carries neither --runtime nor --image (M7 case 8).
+// carries no --runtime (M7 case 8). Corrected in place by job 0289: the
+// composed surface has one merged instance section covering up and down, and
+// that section carries --image (up's flag) — the old pin forbade --image in
+// down's help, a text the merged section cannot satisfy.
 func TestInstanceDownHelp(t *testing.T) {
 	testCLIIsolate(t)
 	fake := &runtime.Fake{}
@@ -337,12 +341,95 @@ func TestInstanceDownHelp(t *testing.T) {
 	if strings.Contains(text, "--runtime") {
 		t.Fatalf("instance down --help mentions --runtime, which down no longer takes: %q", text)
 	}
-	if strings.Contains(text, "--image") {
-		t.Fatalf("instance down --help mentions --image, which down does not take: %q", text)
-	}
 	if errb.Len() != 0 {
 		t.Fatalf("instance down --help wrote to stderr: %q", errb.String())
 	}
+}
+
+// Case 2 of job 0289 (routing) — `instance --help`, `instance up --help` and
+// `instance down --help` all print the one merged instance section, exit 0,
+// stderr empty: the up usage block, --image, the down sentence; none of them
+// prints another command's section. Measured at this base: bare
+// `instance --help` prints the global block (no --image, no down sentence),
+// up and down print their own separate texts, and down's carries no --image.
+func TestInstanceHelpPrintsOneMergedSection(t *testing.T) {
+	testCLIIsolate(t)
+	testCLIWithBackend(t, &runtime.Fake{})
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "instance", args: []string{"instance", "--help"}},
+		{name: "instance up", args: []string{"instance", "up", "--help"}},
+		{name: "instance down", args: []string{"instance", "down", "--help"}},
+	}
+	texts := make([]string, 0, len(cases))
+	for _, tc := range cases {
+		text := runHelp(t, tc.args...)
+		wantSectionUsage(t, tc.name, text, "instance up")
+		if !strings.Contains(text, "--image") {
+			t.Fatalf("%s --help does not carry the merged section's --image flag: %q", tc.name, text)
+		}
+		if !strings.Contains(text, "Stop and remove the local instance") {
+			t.Fatalf("%s --help does not carry the down sentence: %q", tc.name, text)
+		}
+		for _, other := range []string{"--limit", "--max-chars", "--probe"} {
+			if strings.Contains(text, other) {
+				t.Fatalf("%s --help prints another command's flag %q: %q", tc.name, other, text)
+			}
+		}
+		texts = append(texts, text)
+	}
+	for i := 1; i < len(texts); i++ {
+		if texts[i] != texts[0] {
+			t.Fatalf("%s --help prints a different text from %s --help, want the one merged instance section", cases[i].name, cases[0].name)
+		}
+	}
+}
+
+// Case 1 of the sweep review 0291, the one spot where help does not win over
+// a bad --url: `instance --url garbage up --help` and `instance --url garbage
+// down --help` must be exit 0 with the instance section and empty stderr,
+// like every other spelling in the sweep. The mirror `blip --url garbage
+// instance up --help` already exits 0 with that section (measured), so the two
+// positions disagree only here.
+// Measured at this base: exit 2, `invalid_flag` "invalid --url \"garbage\""
+// and no help text: the pre-word branch parses with SetInterspersed(false),
+// stops at `up`/`down`, so its preHelp never sees the post-word --help, and the
+// URL check fails before up/down's own flagset parses. Both subtests fail here
+// for that reason.
+func TestInstancePreWordBadURLDoesNotHideHelp(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "up", args: []string{"instance", "--url", "garbage", "up", "--help"}},
+		{name: "down", args: []string{"instance", "--url", "garbage", "down", "--help"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testCLIIsolate(t)
+			testCLIWithBackend(t, &runtime.Fake{})
+
+			text := runHelp(t, tc.args...)
+			wantSectionUsage(t, tc.name, text, "instance up")
+		})
+	}
+}
+
+// Case 3 of review 0291: the post-word bad --url does not hide up's help —
+// `instance up --url garbage --help` is exit 0 with the instance section and
+// empty stderr, since up's own flagset sees --help and --url is validated
+// afterwards. The pre-word mirror is the red pin above.
+// Measured at this base: exit 0, 378 bytes opening with "blip instance up",
+// stderr empty — green.
+func TestInstanceUpPostWordBadURLDoesNotHideHelp(t *testing.T) {
+	testCLIIsolate(t)
+	testCLIWithBackend(t, &runtime.Fake{})
+
+	text := runHelp(t, "instance", "up", "--url", "garbage", "--help")
+	wantSectionUsage(t, "instance up --url garbage --help", text, "instance up")
 }
 
 // TestInstanceDownFlagSurface: down takes no --image; it is exit 2
@@ -794,5 +881,161 @@ func TestInstanceURLFlagHelpSaysValidatedNotUsed(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The instance section's facts, frozen by job 0295 (task 2 of
+// work/0287-agent-help.architect/job.md): `up` prints only the URL line to
+// stdout (the `SEARXNG_URL=$(blip instance up)` substitution), progress and
+// warnings on stderr; `down` is best-effort and prints nothing on stdout;
+// `--image`; and the exit codes. One row per fact; see helpFactCase.
+// Measured at this base: the --image row is already carried by the merged
+// section task 1 moved in (green, regression pin); the up/stdout, down and
+// exit-code rows redden — the section never names the streams, the
+// substitution form, best-effort down, or its exit codes.
+func TestInstanceHelpContent(t *testing.T) {
+	isolate(t)
+	args := []string{"instance", "--help"}
+	runHelpFactCases(t, []helpFactCase{
+		{
+			name: "up prints only the URL line",
+			args: args,
+			want: []string{"stdout", "stderr", "warnings"},
+			wantAny: [][]string{
+				{"SEARXNG_URL=$(blip instance up)", "SEARXNG_URL=$(blip instance", "$(blip instance up)"},
+				{"progress", "status lines"},
+			},
+		},
+		{
+			// Tightened by job 0298 from review 0297: "best-effort" alone used
+			// to satisfy this row, and "stdout" could come from up's URL-line
+			// sentence. The regexp keeps down, best-effort and the
+			// nothing-on-stdout fact in one sentence: it cannot cross a period,
+			// and down's usage line reaches up's stdout only across the period
+			// after "print its URL.". Deleting "and nothing is printed on
+			// stdout" reddens the row.
+			name: "down is best-effort",
+			args: args,
+			want: []string{"down", "stdout"},
+			regexps: []string{
+				`(?i)down[^.]{0,240}best-effort[^.]{0,240}((nothing|no output)[^.]{0,120}stdout|stdout[^.]{0,120}(nothing|no output))`,
+			},
+		},
+		{
+			name: "image flag",
+			args: args,
+			want: []string{"--image"},
+		},
+		{
+			name:  "exit codes",
+			args:  args,
+			codes: []string{"0", "4", "5"},
+		},
+	})
+}
+
+// TestInstanceHelpRoutingByteIdentity pins the pre-word --help routing for the
+// merged instance section: a --help before or after the subcommand word prints
+// the same bytes, and it wins over a bad --url before the word too. It joins
+// the routing-case idiom of TestInstanceSubcommandWithGlobalsBeforeWord
+// (search_test.go); the byte comparison lives here, so a section missing a flag
+// or the down text reddens, not just the opening usage block.
+// Measured at this base: all three spellings print the merged section
+// byte-identically (0294 made the routing uniform) — regression pins.
+func TestInstanceHelpRoutingByteIdentity(t *testing.T) {
+	isolate(t)
+	cases := []struct {
+		name      string
+		args      []string
+		reference []string
+	}{
+		{
+			name:      "help before down",
+			args:      []string{"instance", "--help", "down"},
+			reference: []string{"instance", "down", "--help"},
+		},
+		{
+			name:      "help before up wins over a bad url",
+			args:      []string{"instance", "--help", "up", "--url", "garbage"},
+			reference: []string{"instance", "up", "--help"},
+		},
+		{
+			name:      "help before up",
+			args:      []string{"instance", "--help", "up"},
+			reference: []string{"instance", "up", "--help"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := runHelp(t, tc.reference...)
+			got := runHelp(t, tc.args...)
+			if got != want {
+				t.Fatalf("%v printed %d bytes, not the %d bytes of %v:\n--- got ---\n%s\n--- want ---\n%s", tc.args, len(got), len(want), tc.reference, got, want)
+			}
+		})
+	}
+}
+
+// Case 4 of job 0299's contract, frozen by job 0301: the merged instance
+// section states its exit codes per subcommand — up 0/4/5, with 5 naming the
+// adopt_refused, state_mismatch and settings_write causes (DESIGN §9); down
+// 0/4, best-effort and never 5 (DESIGN §5) — and the --image line is scoped to
+// up, saying down rejects the flag.
+// Measured before the fix: the block reads "0 success · 4 no runtime or
+// backend failure · 5 state mismatch" for both commands at once — no
+// per-subcommand split, one of the three 5 causes, and nothing saying down
+// never exits 5 — while the --image line ("image ref (default the pinned
+// build)") names no subcommand; so this case fails today for those reasons.
+func TestInstanceHelpStatesExitCodesPerSubcommand(t *testing.T) {
+	isolate(t)
+	text := runHelp(t, "instance", "--help")
+	block := helpExitCodeBlock(t, "instance", text)
+	flat := strings.Join(strings.Fields(block), " ")
+	lower := strings.ToLower(flat)
+	t.Logf("measured instance exit-codes block: %q", flat)
+
+	if !regexp.MustCompile(`(?i)\bup\b[^.]{0,160}\b0\b[^.]{0,160}\b4\b[^.]{0,160}\b5\b`).MatchString(flat) {
+		t.Fatalf("the instance exit-codes block does not state up's codes as 0/4/5; measured block: %q", flat)
+	}
+	for _, cause := range []string{"adopt_refused", "state_mismatch", "settings_write"} {
+		if !strings.Contains(lower, cause) {
+			t.Fatalf("the instance exit-codes block does not name up's %q cause for exit 5; measured block: %q", cause, flat)
+		}
+	}
+
+	// down is the second half: 0/4 and, if 5 is mentioned at all (it may be,
+	// to say down never exits it — DESIGN §5), only negated. Splitting at the
+	// word keeps the two subcommands' codes apart: up's 5 cannot stand in for
+	// down's.
+	downAt := regexp.MustCompile(`(?i)\bdown\b`).FindStringIndex(flat)
+	if downAt == nil {
+		t.Fatalf("the instance exit-codes block never names down; its codes are stated per subcommand: %q", flat)
+	}
+	down := flat[downAt[0]:]
+	if !regexp.MustCompile(`\b0\b`).MatchString(down) || !regexp.MustCompile(`\b4\b`).MatchString(down) {
+		t.Fatalf("the instance exit-codes block does not state down's codes as 0/4; measured down half: %q", down)
+	}
+	if regexp.MustCompile(`\b5\b`).MatchString(down) &&
+		!containsAnyFold(down, []string{"never 5", "never exit 5", "never exits 5", "not 5", "no 5", "cannot exit 5", "cannot be 5", "does not exit 5", "do not exit 5"}) {
+		t.Fatalf("the instance exit-codes block names 5 by down unnegated, but down never exits 5 (DESIGN §5); measured down half: %q", down)
+	}
+
+	var imageLine string
+	for _, line := range strings.Split(text, "\n") {
+		if fields := strings.Fields(line); len(fields) > 0 && fields[0] == "--image" {
+			imageLine = strings.TrimSpace(line)
+			break
+		}
+	}
+	if imageLine == "" {
+		t.Fatalf("the merged instance section carries no --image listing:\n%s", text)
+	}
+	t.Logf("measured --image line: %q", imageLine)
+	lowered := strings.ToLower(imageLine)
+	if !strings.Contains(lowered, "up") || !strings.Contains(lowered, "down") {
+		t.Fatalf("the --image line %q is not scoped to up (it must name down as the command that refuses the flag)", imageLine)
+	}
+	if !containsAnyFold(lowered, []string{"rejects", "rejected", "not accepted", "does not take", "does not accept", "up only", "up-only", "only for up", "not down"}) {
+		t.Fatalf("the --image line %q does not say down rejects the flag: %q", imageLine, text)
 	}
 }

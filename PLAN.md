@@ -15,6 +15,7 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 | M7 | Single managed runtime | drop docker/podman and `--runtime`; nerdctl-only detection, Fake wire flip per DESIGN §9 (2026-11-27) | done |
 | M8 | measured-defect fixes | absolute `--max-chars` cascade; content-type branch with `unsupported_type`; heading-wrapper unwrap; GFM tables and row chunking; browser-shaped read headers; six-key search envelope with hostless-URL drops; engine pruning to the measured green set per DESIGN §6–§8, §11, §13 (2026-11-27) | done |
 | M9 | bounded output, truthful signals | the shared payload budget; verbatim passthrough with a markdown sniff; splitter fence truths; `needs_js` returns content; the §11.3 guard set and credential redaction; search/doctor bounds with an honest taxonomy; instance pull-first, backend compare, interruptible lock per the stress-test review and verification runs (2026-11-28, DESIGN §3, §6–§9, §11) | done |
+| M10 | the help surface | one composed help document — sections are the only sources, `blip --help` the assembly, every spelling pinned byte-identical; the header carries the agent rules (bounding never `head`, stdout/stderr, exit table, config), every section its command's; `--version` top-level-only; the `unknown_command` hint per DESIGN §3 (2026-12-02, job 0287) | done |
 
 ## M1 — Skeleton & configuration
 
@@ -240,3 +241,33 @@ clean `Referer` and stripped `url` on a credentialed hop; CGNAT and the
 special-purpose ranges refused; the live instance smoke `up` →
 `search` → `down` → idempotent `up`, a typo'd `--image` leaving the
 healthy instance standing.
+
+## M10 — the help surface
+
+blip's only consumers are agents, and the usage rules they need lived
+in per-machine AGENTS.md prose, not in blip. Measured at HEAD
+`8fcd7ee` (2026-12-02, every command run): `blip read --help` prints
+the global usage block with a flag list bolted on — no usage line, no
+envelope semantics, no exit codes — bare `blip instance --help` does
+the same; and the rules agents actually miss (bound output with the
+tool's own flags, never `head`; `read`'s per-URL `error.code` entries
+with exit 0 on partial success; the stdout/stderr split) appear in
+none of the six help texts.
+
+Owner decisions (2026-12-02): help becomes one composed document —
+the sections are the only sources, `blip --help` assembles them at
+print time; `blip <command> --help` prints its section. No `help`
+subcommand and `--version` top-level only (the duplicate-surface
+rule); the `unknown_command` message suggests `blip --help`. All
+texts in one file, `internal/cli/help.go`; the AGENTS.md rewrite is
+the user's own edit afterwards, out of scope.
+
+Cases: per task in `work/0287-agent-help.architect/job.md` — the
+surface task pins byte-identity across all spellings and
+byte-embedding of each section in the composed document; the content
+task pins one fact per case across the header and the five sections.
+
+Acceptance: the project gate at every task close and the milestone
+close; my closing run — the spelling sweep, the error paths, the
+composed document read end to end with nothing left that only an
+AGENTS.md teaches.
