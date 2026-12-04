@@ -19,7 +19,7 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 | M11 | Read bounds and Markdown fences | eliminate quadratic cap fitting; one raw-line fence rule across sniffing, outlines, passage packing/ranking and truncation (DESIGN §7, job 0308) | done |
 | M12 | CLI contract cleanup | document the shared `read --max-chars` budget and its omission-marker exception; enforce top-level-only `--version` (DESIGN §3, §7; job 0326) | done |
 | M13 | Managed instance correctness | require the recorded running endpoint to match the published loopback URL, require direct readiness, and repair settings mode before create (DESIGN §9–10; job 0334) | done |
-| M14 | Doctor probe identity | use full `/config` engine names for selection, requests, and failure matching; keep the display cap (DESIGN §8; job 0345) | open |
+| M14 | Doctor probe identity | use full `/config` engine names for selection, requests, and failure matching; keep the display cap (DESIGN §8; job 0345) | done |
 
 ## Open Issues
 
