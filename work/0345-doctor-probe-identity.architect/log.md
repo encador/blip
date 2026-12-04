@@ -11,5 +11,6 @@ Blocked: -
 
 ## Work
 - approved: execute 0345 (M14 only)
+- scoped: assigned the doctor identity issue to M14 and froze DESIGN §8
 
 ## Decisions

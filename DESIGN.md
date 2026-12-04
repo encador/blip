@@ -549,10 +549,15 @@ honoured). Every instance-facing response body caps at 8 MiB — a body
 over the cap is the existing unusable-body finding for its step
 (`config.unreadable` for `/config`, `search.unavailable` for the
 preflight, the engine's `error` for a probe; 2026-11-28, DECISIONS).
-`engines[].name` and `engines[].error` echo capped at 500 runes. There is
-no total deadline across engines: the sequence runs on per-engine budgets,
-and `--all-engines` against a stock instance runs as long as its engine
-list takes — §8's wall-time line describes the managed set only.
+In the JSON payload, `engines[].name` and `engines[].error` echo at most
+their first 500 runes, without a truncation marker. That cap is for display
+only: the full decoded name from `/config` is used for selection, the
+`engines` query value, and exact matching in `unresponsive_engines`.
+Distinct engines can have the same displayed name; the display value is
+not necessarily a valid `--engines` value. There is no total deadline
+across engines: the sequence runs on per-engine budgets, and
+`--all-engines` against a stock instance runs as long as its engine list
+takes — §8's wall-time line describes the managed set only.
 
 **The per-engine probe** is one
 `GET /search?q=blip-doctor&format=json&engines=<name>` — SearXNG's `engines`
@@ -573,7 +578,8 @@ name unknown to `/config` → exit `2` `invalid_flag` naming it, checked
 after `/config` and before any probe request. `--engines`/`--all-engines`
 without `--probe` → exit `2`; both together allowed, the named set wins;
 `--engines` values are trimmed and a blank-after-trim value is
-`invalid_flag`.
+`invalid_flag`. The trimmed value must match the full decoded name,
+not a displayed prefix.
 
 Output JSON:
 `{ok, url, source, reachable, instance, version, limiter, public_instance,

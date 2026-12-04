@@ -19,6 +19,7 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 | M11 | Read bounds and Markdown fences | eliminate quadratic cap fitting; one raw-line fence rule across sniffing, outlines, passage packing/ranking and truncation (DESIGN §7, job 0308) | done |
 | M12 | CLI contract cleanup | document the shared `read --max-chars` budget and its omission-marker exception; enforce top-level-only `--version` (DESIGN §3, §7; job 0326) | done |
 | M13 | Managed instance correctness | require the recorded running endpoint to match the published loopback URL, require direct readiness, and repair settings mode before create (DESIGN §9–10; job 0334) | done |
+| M14 | Doctor probe identity | use full `/config` engine names for selection, requests, and failure matching; keep the display cap (DESIGN §8; job 0345) | open |
 
 ## Open Issues
 
@@ -27,13 +28,7 @@ link the evidence, and note any constraint a fix must preserve. An entry
 neither schedules work nor authorizes a fix. Move it into milestone scope
 when an approved job takes it on.
 
-- **`doctor --probe` truncates engine identity, not just display.** A
-  loopback `/config` fixture advertised a 501-rune name. Doctor sent only
-  500 runes, missed the failure entry keyed by the full name, and reported
-  success. Passing the full name to `--engines` returned `invalid_flag`.
-  [`search.Config`](internal/search/instance.go#L154) truncates the name
-  before selection and probing. Preserve exact names for selection,
-  requests, and response matching; retain the 500-rune display cap (§8).
+None.
 
 ## M1 — Skeleton & configuration
 
@@ -346,3 +341,19 @@ The doctor issue is out of scope.
 Cases and acceptance: [job 0334](work/0334-managed-instance-correctness.architect/job.md).
 Project gate and a built-CLI smoke using only an isolated nerdctl shim,
 disposable state, and loopback HTTP. No real container or pull.
+
+## M14 — Doctor probe identity
+
+A loopback fixture at `fa5103e` advertised two 501-rune names with the
+same 500-rune prefix. `doctor --probe` sent the prefix, missed the failure
+entry keyed by the full name, and exited 0. `--all-engines` sent the
+same prefix twice. Named selection rejected either full name and accepted
+the prefix as both engines. `search.Config` clipped the names before doctor
+could select them or send the requests.
+
+Use full decoded names for selection, requests, and failure matching.
+Keep the 500-rune JSON display cap and the existing payload, probe order,
+bounds, and exit taxonomy.
+
+Cases and acceptance: [job 0345](work/0345-doctor-probe-identity.architect/job.md).
+Project gate and five built-CLI cases using a disposable loopback fixture.
