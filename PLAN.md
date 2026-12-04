@@ -17,6 +17,39 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 | M9 | bounded output, truthful signals | the shared payload budget; verbatim passthrough with a markdown sniff; splitter fence truths; `needs_js` returns content; the §11.3 guard set and credential redaction; search/doctor bounds with an honest taxonomy; instance pull-first, backend compare, interruptible lock per the stress-test review and verification runs (2026-11-28, DESIGN §3, §6–§9, §11) | done |
 | M10 | the help surface | one composed help document — sections are the only sources, `blip --help` the assembly, every spelling pinned byte-identical; the header carries the agent rules (bounding never `head`, stdout/stderr, exit table, config), every section its command's; `--version` top-level-only; the `unknown_command` hint per DESIGN §3 (2026-12-02, job 0287) | done |
 | M11 | Read bounds and Markdown fences | eliminate quadratic cap fitting; one raw-line fence rule across sniffing, outlines, passage packing/ranking and truncation (DESIGN §7, job 0308) | done |
+| M12 | CLI contract cleanup | document the shared `read --max-chars` budget and its omission-marker exception; enforce top-level-only `--version` (DESIGN §3, §7; job 0326) | open |
+
+## Open Issues
+
+Confirmed issues not yet assigned to a milestone. Record what was observed,
+link the evidence, and note any constraint a fix must preserve. An entry
+neither schedules work nor authorizes a fix. Move it into milestone scope
+when an approved job takes it on.
+
+- **`doctor --probe` truncates engine identity, not just display.** A
+  loopback `/config` fixture advertised a 501-rune name. Doctor sent only
+  500 runes, missed the failure entry keyed by the full name, and reported
+  success. Passing the full name to `--engines` returned `invalid_flag`.
+  [`search.Config`](internal/search/instance.go#L154) truncates the name
+  before selection and probing. Preserve exact names for selection,
+  requests, and response matching; retain the 500-rune display cap (§8).
+- **`instance up` can print a state URL it never verified.** With an
+  isolated state record naming `example.invalid` at the correct published
+  port, the nerdctl-shim smoke checked loopback but returned the recorded
+  URL with exit 0. [`flow.decide`](internal/instance/instance.go#L228)
+  compares only the port. Verify the endpoint actually returned, preserving
+  the loopback-only managed service and the single URL line on success (§9).
+- **`instance up` treats a redirect as readiness.** In the same shim
+  setup, `/healthz` → 302 `/landing` → 200 passed on both the existing
+  container and cold-start paths. [`waitReady`](internal/instance/instance.go#L495)
+  uses the client's default redirect handling. Require a direct 2xx from
+  `/healthz`; preserve the existing poll bounds and failure cleanup (§9).
+- **Cold start skips settings mode repair when bytes match.** A
+  byte-identical `settings.yml` at `0600` stayed `0600` after successful
+  shim-backed `up`, despite the `0644` bind-source requirement.
+  [`writeSettings`](internal/instance/instance.go#L473) returns before the
+  mode check. Enforce `0644` before create without rewriting identical bytes
+  or changing the file under a running container (§9–10).
 
 ## M1 — Skeleton & configuration
 
@@ -290,3 +323,22 @@ Keep the existing payload budget and bytes for cap fitting; pin the
 named fence corrections through public extraction and the CLI. Project
 gate, before/after public benchmarks, and a closing local CLI run: each
 large fixture finishes in under 3 s with the specified output.
+
+## M12 — CLI contract cleanup
+
+Two CLI mismatches remain after M10–M11. The `read` section calls
+`--max-chars` a cap on the whole output; DESIGN §7 shares the budget
+across content and view metadata and explicitly excludes omission
+markers. [Tester 0325, finding 2](work/0325-smoke-raw-line-fences.tester/log.md#findings)
+measured 32 content runes at cap 5. The fallback parsers still accept
+`--version` after `instance` and unknown command words despite DESIGN §3;
+on `a32c47e` those spellings printed version and exited 0, while
+`instance up --version` correctly exited 2 `invalid_flag`.
+
+Scope: help wording and argument dispatch only. Preserve the budget and
+payload, help composition and routing, and `--url` precedence. Doctor
+probe identity and the three managed-instance issues remain out of scope.
+
+Cases and acceptance: [job 0326](work/0326-cli-contract-cleanup.architect/job.md).
+Project gate plus a built-CLI argument sweep and a disposable loopback
+read proving the documented marker overshoot is unchanged.
