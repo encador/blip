@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -7664,4 +7665,252 @@ func TestExtractMarkdownHeadinglessIndentedBody(t *testing.T) {
 		t.Fatalf("content %q, want the body verbatim %q: the first line's four-space indent is kept", doc.Content, headlessIndentedBody)
 	}
 	checkBodyVerbatim(t, doc, headlessIndentedBody)
+}
+
+// --- task 1 (job 0310): linear prefix-cap pins ---
+
+// linearCapParagraph is the repeated paragraph of the first public
+// extraction case: 32 000 copies of it, capped at 16 chars, keep exactly
+// the first paragraph and count the rest.
+const linearCapParagraph = "abc def ghi\n\n"
+
+func TestExtractLinearCapKeepsWholeParagraph(t *testing.T) {
+	// Case 1: the prefix fit is linear and changes no behaviour. Measured
+	// through the real pipeline: the 11-rune first paragraph and the blank
+	// line fit the 16-char cap, the other 31 999 paragraphs drop whole and
+	// are counted (351 989 chars), the outline is empty and the payload is
+	// truncated.
+	body := strings.Repeat(linearCapParagraph, 32000)
+	doc, err := read.Extract("http://example.org/linear-cap-paragraphs", pageResult(body, "text/markdown; charset=utf-8"), 16)
+	if err != nil {
+		t.Fatalf("a repeated-paragraph body must extract: %v", err)
+	}
+	const want = "abc def ghi\n\n… 31999 paragraphs omitted (351989 chars)\n"
+	if doc.Content != want {
+		t.Fatalf("content %q, want exactly %q", doc.Content, want)
+	}
+	if doc.Chars != 55 {
+		t.Fatalf("chars %d, want the measured 55", doc.Chars)
+	}
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: the body has no heading", doc.Outline)
+	}
+	if !doc.Truncated {
+		t.Fatal("the body exceeds the cap; truncated must be true")
+	}
+}
+
+// linearCapSectionsBody is the second public extraction case: 12 000
+// sections "## Topic i" with one 12-word paragraph each, in document
+// order from Topic 0.
+func linearCapSectionsBody() string {
+	var b strings.Builder
+	for i := 0; i < 12000; i++ {
+		fmt.Fprintf(&b, "## Topic %d\n\n", i)
+		for j := 0; j < 12; j++ {
+			b.WriteString("content ")
+		}
+		b.WriteString("\n\n")
+	}
+	return b.String()
+}
+
+func TestExtractLinearCapKeepsWholeSections(t *testing.T) {
+	// Case 2: at the 1 500 000-char cap the outline keeps all 12 000
+	// entries and the content keeps Topic 0 through Topic 10712, dropping
+	// the trailing 1 287 sections whole (144 144 chars). Measured through
+	// the real pipeline: chars 1 210 211 and truncated true.
+	body := linearCapSectionsBody()
+	doc, err := read.Extract("http://example.org/linear-cap-sections", pageResult(body, "text/markdown; charset=utf-8"), 1500000)
+	if err != nil {
+		t.Fatalf("a 12 000-section body must extract: %v", err)
+	}
+	if len(doc.Outline) != 12000 {
+		t.Fatalf("outline has %d entries, want all 12 000", len(doc.Outline))
+	}
+	// The outline keeps every title, in document order, not just its count
+	// and endpoints.
+	wantTitles := make([]string, 12000)
+	for i := range wantTitles {
+		wantTitles[i] = fmt.Sprintf("Topic %d", i)
+	}
+	gotTitles := make([]string, len(doc.Outline))
+	for i, s := range doc.Outline {
+		gotTitles[i] = s.Title
+	}
+	if !slices.Equal(gotTitles, wantTitles) {
+		for i := range wantTitles {
+			if gotTitles[i] != wantTitles[i] {
+				t.Fatalf("outline[%d] title %q, want %q: every outline title stays, in document order", i, gotTitles[i], wantTitles[i])
+			}
+		}
+	}
+	// The content keeps the whole ordered heading sequence Topic 0 through
+	// Topic 10712, each section whole, and nothing after it.
+	var gotHeadings []string
+	for _, line := range strings.Split(doc.Content, "\n") {
+		if strings.HasPrefix(line, "## Topic ") {
+			gotHeadings = append(gotHeadings, line)
+		}
+	}
+	wantHeadings := make([]string, 0, 10713)
+	for i := 0; i <= 10712; i++ {
+		wantHeadings = append(wantHeadings, fmt.Sprintf("## Topic %d", i))
+	}
+	if !slices.Equal(gotHeadings, wantHeadings) {
+		for i := range wantHeadings {
+			if i >= len(gotHeadings) {
+				t.Fatalf("content has %d section headings, want %d: Topic %d onward is missing", len(gotHeadings), len(wantHeadings), i)
+			}
+			if gotHeadings[i] != wantHeadings[i] {
+				t.Fatalf("content heading %d is %q, want %q: the kept heading sequence is document-ordered", i, gotHeadings[i], wantHeadings[i])
+			}
+		}
+		t.Fatalf("content has %d section headings, want %d: Topic 10713 or later was kept", len(gotHeadings), len(wantHeadings))
+	}
+	const tail = "… 1287 sections omitted (144144 chars)\n"
+	if !strings.HasSuffix(doc.Content, tail) {
+		t.Fatalf("content %s, want the exact tail %q", shortContent(doc.Content), tail)
+	}
+	if doc.Chars != 1210211 {
+		t.Fatalf("chars %d, want the measured 1 210 211", doc.Chars)
+	}
+	if !doc.Truncated {
+		t.Fatal("sections were dropped; truncated must be true")
+	}
+}
+
+// --- task 1 (job 0313): linear prefix-cap boundary pins ---
+
+const (
+	linearCapBoundaryPreamble     = "Opening notes for the record before any section starts."
+	linearCapBoundaryAlphaHeading = "## Alpha Details"
+	linearCapBoundaryAlphaFirst   = "Alpha first paragraph carries the opening detail and ends here."
+	linearCapBoundaryAlphaSecond  = "Alpha second paragraph adds a distinct width with café notes and closes here."
+	linearCapBoundaryAlphaThird   = "Alpha third paragraph is deliberately a different width again and stops."
+	linearCapBoundaryOmegaHeading = "## Omega Wrap"
+	linearCapBoundaryOmegaPara    = "Omega closing paragraph records the final note."
+)
+
+// linearCapBoundaryBody is the one UTF-8 markdown fixture for the four
+// boundary caps: a 55-rune preamble, "Alpha Details" (234-rune chunk:
+// heading 16, paragraphs 63, 77 and 72 - the 77-rune paragraph carries
+// café) and "Omega Wrap" (62-rune chunk: heading 13, paragraph 47).
+// Measured through the real pipeline, its whole content is 356 runes
+// including the final LF, and its two outline entries weigh 30 and 23
+// runes (53 in all).
+const linearCapBoundaryBody = linearCapBoundaryPreamble + "\n\n" +
+	linearCapBoundaryAlphaHeading + "\n\n" +
+	linearCapBoundaryAlphaFirst + "\n\n" +
+	linearCapBoundaryAlphaSecond + "\n\n" +
+	linearCapBoundaryAlphaThird + "\n\n" +
+	linearCapBoundaryOmegaHeading + "\n\n" +
+	linearCapBoundaryOmegaPara + "\n"
+
+// linearCapBoundaryOpening is the preamble, the first heading and the
+// first paragraph joined: 138 runes, measured, without a final LF.
+const linearCapBoundaryOpening = linearCapBoundaryPreamble + "\n\n" +
+	linearCapBoundaryAlphaHeading + "\n\n" +
+	linearCapBoundaryAlphaFirst
+
+func TestExtractLinearCapBoundary(t *testing.T) {
+	// Four caps measured from the default pipeline with both outline
+	// entries kept: the outline charges its 53 runes first, leaving the
+	// body the balance. 409 = 53 + the 356-rune whole content (final LF
+	// included); 408 is one under. 191 = 53 + the 138-rune
+	// preamble-plus-heading-plus-first-paragraph inner width (final LF
+	// excluded); 190 is one under that inner width.
+	cases := []struct {
+		name          string
+		maxChars      int
+		wantContent   string
+		wantChars     int
+		wantTruncated bool
+		wantOutline   int
+	}{
+		{
+			name:          "exact whole-content width keeps everything",
+			maxChars:      409,
+			wantContent:   linearCapBoundaryBody,
+			wantChars:     356,
+			wantTruncated: false,
+			wantOutline:   2,
+		},
+		{
+			name:     "one under drops the trailing section whole",
+			maxChars: 408,
+			wantContent: linearCapBoundaryOpening + "\n\n" +
+				linearCapBoundaryAlphaSecond + "\n\n" +
+				linearCapBoundaryAlphaThird + "\n\n… 1 sections omitted (62 chars)\n",
+			wantChars:     325,
+			wantTruncated: true,
+			wantOutline:   2,
+		},
+		{
+			name:          "exact inner width keeps the first paragraph only",
+			maxChars:      191,
+			wantContent:   linearCapBoundaryOpening + "\n\n… 1 sections, 2 paragraphs omitted (211 chars)\n",
+			wantChars:     187,
+			wantTruncated: true,
+			wantOutline:   2,
+		},
+		{
+			name:     "one under cuts the first paragraph and counts its tail",
+			maxChars: 190,
+			wantContent: linearCapBoundaryPreamble + "\n\n" +
+				linearCapBoundaryAlphaHeading + "\n\n" +
+				"Alpha first paragraph carries the opening detail and ends here\n\n" +
+				"… 1 sections, 2 paragraphs omitted (211 chars)\n… 1 chars omitted\n",
+			wantChars:     204,
+			wantTruncated: true,
+			wantOutline:   2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := read.Extract("http://example.org/linear-cap-boundary", pageResult(linearCapBoundaryBody, "text/markdown; charset=utf-8"), tc.maxChars)
+			if err != nil {
+				t.Fatalf("the markdown boundary fixture must extract: %v", err)
+			}
+			if doc.Content != tc.wantContent {
+				t.Fatalf("content %q, want exactly %q", doc.Content, tc.wantContent)
+			}
+			if doc.Chars != tc.wantChars {
+				t.Fatalf("chars %d, want the measured %d", doc.Chars, tc.wantChars)
+			}
+			if doc.Truncated != tc.wantTruncated {
+				t.Fatalf("truncated %v, want %v", doc.Truncated, tc.wantTruncated)
+			}
+			if doc.NeedsJS {
+				t.Fatal("needs_js must be false: the fixture carries no script")
+			}
+			if len(doc.Outline) != tc.wantOutline {
+				t.Fatalf("outline has %d entries, want the %d kept entries", len(doc.Outline), tc.wantOutline)
+			}
+		})
+	}
+}
+
+func BenchmarkExtractLinearCapParagraph(b *testing.B) {
+	body := strings.Repeat(linearCapParagraph, 32000)
+	fr := pageResult(body, "text/markdown; charset=utf-8")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := read.Extract("http://example.org/linear-cap-paragraphs", fr, 16); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkExtractLinearCapSections(b *testing.B) {
+	body := linearCapSectionsBody()
+	fr := pageResult(body, "text/markdown; charset=utf-8")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := read.Extract("http://example.org/linear-cap-sections", fr, 1500000); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

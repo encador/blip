@@ -588,12 +588,12 @@ func looksLikeAutolink(s string) bool {
 // exactly at the cap by the fit measure (its terminator's newline is the
 // accepted overshoot) drops and cuts nothing, so it is not truncated.
 func assemble(preamble string, sections []mdSection, maxChars int) (string, bool) {
-	full := joinParts(preamble, chunks(sections), "")
-	if runeCount(full) <= maxChars {
+	parts := chunks(sections)
+	if joinedTotal(preamble, parts) <= maxChars {
 		// The whole body fits the cap: nothing was dropped or cut.
-		return full, false
+		return joinParts(preamble, parts, ""), false
 	}
-	r := capCascade(preamble, chunks(sections), maxChars, true)
+	r := capCascade(preamble, parts, maxChars, true)
 	return r.content("sections"), r.truncated()
 }
 
@@ -665,10 +665,26 @@ func (r capResult) content(noun string) string {
 // --for passes the top-ranked passage's own nature.
 func capCascade(prefix string, items []string, maxChars int, firstHeaded bool) capResult {
 	r := capResult{prefix: prefix}
-	whole := func(n int) int { return runeCount(joinParts(prefix, items[:n], "")) }
+	prefixWidth := partWidth(prefix)
+	prefixWhole := 0
+	if prefixWidth > 0 {
+		prefixWhole = prefixWidth + 1
+	}
 
+	// Scan the items once, carrying the running joinParts width. The fit
+	// test is monotone, so the first candidate over the cap ends the scan.
+	width := prefixWidth
 	kept := 0
-	for kept < len(items) && whole(kept+1) <= maxChars {
+	for kept < len(items) {
+		candidate := addJoinWidth(width, partWidth(items[kept]))
+		total := candidate
+		if total > 0 {
+			total++
+		}
+		if total > maxChars {
+			break
+		}
+		width = candidate
 		kept++
 	}
 	switch {
@@ -678,13 +694,15 @@ func capCascade(prefix string, items []string, maxChars int, firstHeaded bool) c
 	case kept > 0:
 		// The kept prefix fits; the tail drops whole.
 		r.parts = items[:kept]
-	case len(items) > 0 && whole(0) <= maxChars:
+	case len(items) > 0 && prefixWhole <= maxChars:
 		// The prefix fits but not even the first item does: cut that item
 		// within. When its heading line alone exceeds the cap it drops
-		// whole, its whole chunk counted.
-		cut, paras, paraChars, tailChars, ok := capCutOne(items[0], firstHeaded, func(text string) bool {
-			return joinedWidth(prefix, []string{text}) <= maxChars
-		})
+		// whole, its whole chunk counted. A candidate is measured as the
+		// prefix plus its own width, never rebuilt to be counted.
+		fit := func(w int) bool {
+			return addJoinWidth(prefixWidth, w) <= maxChars
+		}
+		cut, paras, paraChars, tailChars, ok := capCutOne(items[0], firstHeaded, fit)
 		if ok {
 			r.parts = []string{cut}
 			r.paras, r.paraChars, r.tailChars = paras, paraChars, tailChars
@@ -694,9 +712,10 @@ func capCascade(prefix string, items []string, maxChars int, firstHeaded bool) c
 		// item - a headingless body, or the preamble left alone - and is
 		// cut within. The preamble privileges no line, so its cut cannot
 		// fail: the rune level always fits, and ok is discarded as true.
-		cut, paras, paraChars, tailChars, _ := capCutOne(prefix, false, func(text string) bool {
-			return joinedWidth("", []string{text}) <= maxChars
-		})
+		fit := func(w int) bool {
+			return w <= maxChars
+		}
+		cut, paras, paraChars, tailChars, _ := capCutOne(prefix, false, fit)
 		r.prefix = cut
 		r.paras, r.paraChars, r.tailChars = paras, paraChars, tailChars
 	}
@@ -722,8 +741,11 @@ func capCascade(prefix string, items []string, maxChars int, firstHeaded bool) c
 // heading is data, cut like any other line, so nothing can vanish. Every
 // item rides the one cascade: paragraphs, then whole lines, then runes,
 // the rune level only when not even one whole line fits. fits reports
-// whether a candidate item text fits the cap.
-func capCutOne(text string, headed bool, fits func(string) bool) (kept string, paras, paraChars, tailChars int, ok bool) {
+// whether a candidate text of the given rune width fits the cap; a zero
+// width means no emitted text. Paragraph candidates are measured from a
+// running width, while the line and rune fallbacks keep their original
+// string-shaped checks over that fit.
+func capCutOne(text string, headed bool, fits func(width int) bool) (kept string, paras, paraChars, tailChars int, ok bool) {
 	heading, body := "", text
 	if headed {
 		if line, rest, isHeading := splitHeadingLine(text); isHeading {
@@ -738,26 +760,34 @@ func capCutOne(text string, headed bool, fits func(string) bool) (kept string, p
 		parts = append(parts, blocks...)
 		return strings.Join(parts, "\n\n")
 	}
+	fitsText := func(text string) bool { return fits(partWidth(text)) }
 
 	blocks := capBlocks(body)
 	if len(blocks) == 0 {
 		// A heading-only item has no block to cut: it is either its
 		// heading line alone or it drops whole.
-		if !fits(join(nil)) {
+		if !fitsText(join(nil)) {
 			return "", 0, 0, 0, false
 		}
 		return join(nil), 0, 0, 0, true
 	}
+
 	// Whole trailing paragraphs drop first, the first paragraph always
-	// remaining as the block to cut inside.
+	// remaining as the block to cut inside. Measure the full join once,
+	// then carry its width down as trailing blocks drop, so no candidate
+	// prefix is rebuilt.
 	n := len(blocks)
-	for n > 1 && !fits(join(blocks[:n])) {
+	width := joinedWidth(heading, blocks)
+	for n > 1 && !fits(width) {
 		n--
+		w := runeCount(blocks[n])
+		paraChars += w
+		width -= w + 2
 	}
-	if fits(join(blocks[:n])) {
-		return join(blocks[:n]), len(blocks) - n, runeChars(blocks[n:]), 0, true
+	if fits(width) {
+		return join(blocks[:n]), len(blocks) - n, paraChars, 0, true
 	}
-	if !fits(join(nil)) {
+	if !fitsText(join(nil)) {
 		// The heading line alone exceeds the cap: the item drops whole.
 		return "", 0, 0, 0, false
 	}
@@ -772,8 +802,8 @@ func capCutOne(text string, headed bool, fits func(string) bool) (kept string, p
 
 	// The heading line fits alone: cut inside the first paragraph at its
 	// last line boundary that fits, then at runes. The line count is a
-	// monotone fit search, so binary-search it rather than re-joining and
-	// re-counting the whole paragraph once per line removed.
+	// monotone fit search, so binary-search it; each string candidate is
+	// measured through fitsText, and only the chosen prefix is joined.
 	first := blocks[0]
 	dropped := len(blocks) - 1
 	paraChars = runeChars(blocks[1:])
@@ -781,7 +811,7 @@ func capCutOne(text string, headed bool, fits func(string) bool) (kept string, p
 	lo, hi := 0, len(lines)
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
-		if fits(join([]string{strings.Join(lines[:mid], "\n")})) {
+		if fitsText(join([]string{strings.Join(lines[:mid], "\n")})) {
 			lo = mid
 		} else {
 			hi = mid - 1
@@ -797,7 +827,7 @@ func capCutOne(text string, headed bool, fits func(string) bool) (kept string, p
 		lo, hi := 0, len(runes)
 		for lo < hi {
 			mid := (lo + hi + 1) / 2
-			if fits(join([]string{string(runes[:mid])})) {
+			if fitsText(join([]string{string(runes[:mid])})) {
 				lo = mid
 			} else {
 				hi = mid - 1
@@ -911,25 +941,47 @@ func splitHeadingLine(text string) (heading, body string, ok bool) {
 	return line, rest, true
 }
 
+// partWidth is one part's rune width as joinParts measures it: a
+// whitespace-only part contributes nothing, so a zero width means no
+// emitted text.
+func partWidth(part string) int {
+	if strings.TrimSpace(part) == "" {
+		return 0
+	}
+	return runeCount(part)
+}
+
+// addJoinWidth appends one part of width w to a joinParts payload whose
+// current width is width (zero when empty). A zero-width part is ignored
+// and takes no separator.
+func addJoinWidth(width, w int) int {
+	if w == 0 {
+		return width
+	}
+	if width > 0 {
+		width += 2
+	}
+	return width + w
+}
+
 // joinedWidth is the rune width of joinParts without the newline it ends
 // the content with: the cap measures the content itself, and that last
 // newline is the body's own terminator.
 func joinedWidth(prefix string, parts []string) int {
-	n := 0
-	add := func(s string) {
-		if strings.TrimSpace(s) == "" {
-			return
-		}
-		if n > 0 {
-			n += 2
-		}
-		n += runeCount(s)
-	}
-	add(prefix)
+	width := addJoinWidth(0, partWidth(prefix))
 	for _, p := range parts {
-		add(p)
+		width = addJoinWidth(width, partWidth(p))
 	}
-	return n
+	return width
+}
+
+// joinedTotal is runeCount(joinParts(preamble, parts, "")): the joined
+// width plus the terminating newline a nonempty payload carries.
+func joinedTotal(preamble string, parts []string) int {
+	if width := joinedWidth(preamble, parts); width > 0 {
+		return width + 1
+	}
+	return 0
 }
 
 // runeChars sums the rune counts of parts.
