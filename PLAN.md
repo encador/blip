@@ -22,7 +22,7 @@ see [DESIGN.md](DESIGN.md) for the current contract.
 | M13 | Managed instance correctness | require the recorded running endpoint to match the published loopback URL, require direct readiness, and repair settings mode before create (DESIGN §9–10; job 0334) | done |
 | M14 | Doctor probe identity | use full `/config` engine names for selection, requests, and failure matching; keep the display cap (DESIGN §8; job 0345) | done |
 | M15 | Managed engine set | seven enabled engines for web, developer lookups and images; keep DuckDuckGo and Brave web enabled regardless of probe or search results (DESIGN §8, §10; job 0354) | done |
-| M16 | Refresh the default managed image | pull SearXNG `:latest` on each eligible `instance up` and reuse healthy containers only if the pulled digest matches; preserve explicit overrides (DESIGN §9; job 0360) | open |
+| M16 | Refresh the default managed image | pull SearXNG `:latest` on each eligible `instance up` and reuse healthy containers only if the pulled digest matches; preserve explicit overrides (DESIGN §9; job 0360) | done |
 
 ## Open Issues
 
