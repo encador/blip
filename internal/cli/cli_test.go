@@ -1528,3 +1528,55 @@ from the instance state.
 
 Exit codes:
 `
+
+// M16 (architect job 0360 task 1) — the instance section, and every spelling
+// that composes it, states the new default and what `up` does with it:
+// `docker.io/searxng/searxng:latest` is the default; the default ref is
+// pulled on every eligible up; it is reused when the container already
+// matches the pulled digest; `--image` overrides the default and `down`
+// rejects it.
+//
+// The facts live in the section's flags block, the one stretch
+// TestHelpUntouchedRegionsStayByteForByte drops for the instance section, so
+// the rest of the section stays byte-identical and this case is the whole
+// help change. Red against this base: the --image line still says "default
+// the pinned build" and names neither :latest, the refresh nor the reuse
+// rule.
+func TestHelpInstanceDescribesLatestDefaultAndRefresh(t *testing.T) {
+	isolate(t)
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "composed document", args: []string{"--help"}},
+		{name: "instance", args: []string{"instance", "--help"}},
+		{name: "instance up", args: []string{"instance", "up", "--help"}},
+		{name: "instance down", args: []string{"instance", "down", "--help"}},
+	}
+	facts := []string{
+		"--image",
+		"overrides the default",
+		"docker.io/searxng/searxng:latest",
+		"pulled on every eligible up",
+		"reused when the container already matches the pulled digest",
+		"down rejects",
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			text := runHelp(t, tc.args...)
+			for _, fact := range facts {
+				if !strings.Contains(text, fact) {
+					t.Fatalf("%v help does not carry %q:\n%s", tc.args, fact, text)
+				}
+			}
+		})
+	}
+
+	// The new facts belong to the flags block alone: the section's frozen
+	// remainder is pinned byte-for-byte elsewhere and must not grow them.
+	section := runHelp(t, "instance", "--help")
+	rest := helpWithoutFlagsBlock(t, "instance", section)
+	if strings.Contains(rest, "docker.io/searxng/searxng:latest") {
+		t.Fatalf("the default ref appears outside the instance flags block; the frozen remainder must stay byte-identical:\n%s", rest)
+	}
+}

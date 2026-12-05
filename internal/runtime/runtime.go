@@ -42,21 +42,41 @@ type enginePort struct {
 
 // Container is the container shape the instance flow reads back from a
 // runtime: identity, the labels blip verifies, liveness and the published
-// loopback port. Image is the ref from the com.blip.image label, not the
-// runtime's own image field (nerdctl's inspect .Image is a sha).
+// loopback port. Image is the ref from the com.blip.image label; ImageDigest
+// is the runtime's own repository target digest for the image the container
+// actually runs, read from the same docker-shape inspect that answers the rest
+// of the shape: nerdctl's `.Image`, the Fake's stored identity.
+//
+// Backends that can also refresh a mutable tag implement ImageBackend.
 type Container struct {
-	ID       string
-	Name     string
-	Image    string
-	Labels   map[string]string
-	Running  bool
-	HostPort int
+	ID          string
+	Name        string
+	Image       string
+	ImageDigest string
+	Labels      map[string]string
+	Running     bool
+	HostPort    int
+}
+
+// ImageBackend is the optional surface the M16 default-image refresh needs:
+// resolving a mutable ref to its local repository target digest, registering
+// the exact local alias a digest create needs, and verifying that alias by its
+// exact full name. The container's actual image identity is not here: every
+// backend answers it in Container.ImageDigest from the one Inspect the flow
+// already makes. Explicit-ref flows keep the smaller Backend.
+type ImageBackend interface {
+	ResolveDigest(ctx context.Context, ref string) (digest string, err error)
+	Tag(ctx context.Context, source, target string) error
+	VerifyAlias(ctx context.Context, alias, digest string) error
 }
 
 // Spec is one container to create. HostPort 0 means the runtime picks the
 // port (read back via Inspect after Start) — the Fake's test seam; a nonzero
 // HostPort is how blip drives nerdctl, allocating the loopback port in Go and
-// passing it in. BindSource is mounted read-only at BindTarget.
+// passing it in. BindSource is mounted read-only at BindTarget. An immutable
+// Image (repo@sha256:…) whose com.blip.image label names a different selected
+// ref is created with --pull never: the flow resolved it and registered the
+// local alias itself.
 type Spec struct {
 	Name       string
 	Image      string

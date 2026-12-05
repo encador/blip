@@ -196,7 +196,10 @@ down is best-effort: every step is attempted, the first failure is reported
 once, and nothing is printed on stdout.
 
 Flags:
-      --image string    image ref for up (default the pinned build); down rejects it
+      --image string    image ref for up (down rejects); overrides the default
+                        docker.io/searxng/searxng:latest, pulled on every eligible up
+                        and reused when the container already matches the pulled digest,
+                        when it is healthy and its settings are unchanged
 
 The global --url flag is validated here and not used: the destination comes
 from the instance state.

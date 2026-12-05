@@ -61,7 +61,8 @@ const (
 	imageLabel    = "com.blip.image"
 	settingsLabel = "com.blip.settings-sha256"
 
-	defaultImage     = "docker.io/searxng/searxng:2026.11.23-a7163d091"
+	defaultImage     = "docker.io/searxng/searxng:latest"
+	defaultRepo      = "docker.io/searxng/searxng"
 	containerPrefix  = "blip-searxng-"
 	settingsFileName = "settings.yml"
 	settingsTarget   = "/etc/searxng/settings.yml"
@@ -95,7 +96,8 @@ const (
 )
 
 // UpOptions is `blip instance up`'s input. Backend nil means Detect finds the
-// managed runtime (nerdctl in PATH); Image empty means the pinned default.
+// managed runtime (nerdctl in PATH); Image empty means the default image,
+// `docker.io/searxng/searxng:latest`, which is refreshed on every eligible run.
 type UpOptions struct {
 	Image   string
 	Backend runtime.Backend
@@ -133,6 +135,7 @@ func Up(ctx context.Context, opts UpOptions, stdout, stderr io.Writer) int {
 		ctx:          ctx,
 		backend:      backend,
 		image:        image,
+		refresh:      image == defaultImage,
 		owner:        owner,
 		statePath:    statePath,
 		settingsPath: filepath.Join(filepath.Dir(statePath), settingsFileName),
@@ -165,6 +168,15 @@ type flow struct {
 	settingsPath string
 	stdout       io.Writer
 	stderr       io.Writer
+	// refresh marks the default `:latest` run that pulls once after the guards
+	// and creates from the local target digest the pull resolved.
+	refresh bool
+	// digest is the local target digest the refresh resolved; empty before the
+	// pull, or for a non-refresh run.
+	digest string
+	// pinned reports that the exact `tag <latest> <repo>@<digest>` alias has
+	// been registered and verified, so a later create needs no second tag.
+	pinned bool
 	// leftover names the container a failed cleanup could not remove; it is
 	// rendered after the error object, once the failure is decided.
 	leftover string
@@ -259,6 +271,13 @@ func (f *flow) decide(inst state.Instance, labelled []string) *failure {
 		}
 	}
 
+	// The M16 refresh follows every ownership, state and running-URL guard:
+	// one pull and one local target resolution happen before any healthy
+	// readiness check or reuse. A failure here changes nothing.
+	if err := f.refreshImage(); err != nil {
+		return err
+	}
+
 	// The labels are compared before the healthy short-circuit: a new binary
 	// recreates, there is no --recreate flag.
 	if got := container.Labels[settingsLabel]; got != settingsDigest() {
@@ -267,10 +286,29 @@ func (f *flow) decide(inst state.Instance, labelled []string) *failure {
 	if got := container.Labels[imageLabel]; got != f.image {
 		return f.recreate(container, fmt.Sprintf("the image %q is not the image in effect %q", got, f.image))
 	}
+	// The selected label and the image the container actually runs are
+	// separate facts: a tag can move while the label still names it. Only a
+	// refresh has a pulled target to compare; an explicit ref keeps its
+	// pre-M16 label-and-settings contract. The actual identity is the one the
+	// Inspect above already reported, never a second inspect.
+	if f.refresh && container.ImageDigest != f.digest {
+		return f.recreate(container, fmt.Sprintf("the running image digest %q is not the pulled %q", container.ImageDigest, f.digest))
+	}
 	if !container.Running {
 		return f.recreate(container, "the container is not running")
 	}
 	if !waitReady(f.ctx, managedURL(port)) {
+		// A default refresh that is cut short by the caller's cancellation is
+		// not a failed readiness: the caller already has the one pull this
+		// run performs, so it gets the previous canceled-refresh shape —
+		// exit 4 pull_failed — and the recorded container is left untouched.
+		// An explicit ref has no refresh to preserve and keeps its recreate
+		// path, whose own pull carries the caller's cancellation.
+		if f.refresh {
+			if err := f.ctx.Err(); err != nil {
+				return &failure{exitFailure, codePullFailed, fmt.Sprintf("refresh %s was interrupted: %v", f.image, err)}
+			}
+		}
 		return f.recreate(container, "the container never answered /healthz")
 	}
 	fmt.Fprintln(f.stdout, inst.URL)
@@ -294,10 +332,17 @@ func sameContainer(a, b string) bool {
 // recreate is §9's mutation path. The pull comes first, whatever the reason:
 // it is the one step that can fail outside the machine, so it may never follow
 // the stop and remove that destroy a healthy container. A failed pull leaves
-// the container and its state record exactly as they were.
+// the container and its state record exactly as they were. Every local step
+// runs on the caller's context: a caller that cancels during the destructive
+// half leaves the old container un-replaced rather than half-replaced.
 func (f *flow) recreate(container runtime.Container, reason string) *failure {
 	fmt.Fprintf(f.stderr, "blip: recreating container %s: %s\n", container.ID, reason)
 	if fail := f.pull(); fail != nil {
+		return fail
+	}
+	// A resolved digest needs its exact local alias before anything is
+	// destroyed: the alias is the form the digest create will use.
+	if fail := f.pin(); fail != nil {
 		return fail
 	}
 	if fail := f.stopAndRemove(container.ID); fail != nil {
@@ -359,13 +404,77 @@ func (f *flow) writeSettingsOrFail() *failure {
 	return nil
 }
 
-// pull verifies the image is present, forwarding progress to stderr. A failure
-// is exit 4 pull_failed and happens before any mutation.
+// pull refreshes the default image or verifies an explicit ref is present,
+// forwarding progress to stderr. A refresh pulls once per run and resolves the
+// local target digest; a second call in the same run is a no-op. A failure is
+// exit 4 pull_failed and happens before any mutation.
 func (f *flow) pull() *failure {
+	if f.refresh {
+		return f.refreshImage()
+	}
 	if err := f.backend.Pull(f.ctx, f.image, f.stderr); err != nil {
 		return &failure{exitFailure, codePullFailed, fmt.Sprintf("pull %s: %v", f.image, err)}
 	}
 	return nil
+}
+
+// refreshImage performs the default run's one pull and validates the canonical
+// local target digest it resolves. An already-resolved run does nothing, so a
+// recreate's pull-first step never fetches a second time.
+func (f *flow) refreshImage() *failure {
+	if !f.refresh || f.digest != "" {
+		return nil
+	}
+	if err := f.backend.Pull(f.ctx, f.image, f.stderr); err != nil {
+		return &failure{exitFailure, codePullFailed, fmt.Sprintf("pull %s: %v", f.image, err)}
+	}
+	images, ok := f.backend.(runtime.ImageBackend)
+	if !ok {
+		return &failure{exitFailure, codePullFailed, fmt.Sprintf("resolve the local target of %s: the runtime cannot report image digests", f.image)}
+	}
+	digest, err := images.ResolveDigest(f.ctx, f.image)
+	if err != nil {
+		return &failure{exitFailure, codePullFailed, fmt.Sprintf("resolve the local target of %s: %v", f.image, err)}
+	}
+	if !validImageDigest(digest) {
+		return &failure{exitFailure, codePullFailed, fmt.Sprintf("resolve the local target of %s: %q is not a canonical sha256 digest", f.image, digest)}
+	}
+	f.digest = digest
+	return nil
+}
+
+// pin registers the exact local alias a digest create needs — `tag <selected
+// latest> <repo>@<digest>` — and validates that alias by its exact full name in
+// the `images --no-trunc --format '{{json .}}'` rows. Native `image inspect`
+// of the alias is not the check: it can report the tag's own target instead of
+// the alias's. It runs only on a refresh that is about to create or recreate,
+// and only once per run.
+func (f *flow) pin() *failure {
+	if !f.refresh || f.pinned {
+		return nil
+	}
+	target := f.createImage()
+	images, ok := f.backend.(runtime.ImageBackend)
+	if !ok {
+		return &failure{exitFailure, codeRuntimeError, "the runtime cannot register a local image alias"}
+	}
+	if err := images.Tag(f.ctx, f.image, target); err != nil {
+		return &failure{exitFailure, codePullFailed, fmt.Sprintf("register image alias %s: %v", target, err)}
+	}
+	if err := images.VerifyAlias(f.ctx, target, f.digest); err != nil {
+		return &failure{exitFailure, codePullFailed, fmt.Sprintf("verify image alias %s: %v", target, err)}
+	}
+	f.pinned = true
+	return nil
+}
+
+// createImage is the image a create names: the resolved repository digest for
+// a refresh, the selected ref for every explicit --image.
+func (f *flow) createImage() string {
+	if f.refresh && f.digest != "" {
+		return defaultRepo + "@" + f.digest
+	}
+	return f.image
 }
 
 // createStartWait is the cold start's mutation half: a fresh secret, create,
@@ -378,7 +487,7 @@ func (f *flow) createStartWait() *failure {
 
 	spec := runtime.Spec{
 		Name:     containerPrefix + f.owner,
-		Image:    f.image,
+		Image:    f.createImage(),
 		HostPort: 0, // the daemon picks, read back via inspect after start
 		Env:      map[string]string{secretVariable: secret},
 		Labels: map[string]string{
@@ -389,10 +498,28 @@ func (f *flow) createStartWait() *failure {
 		BindSource: f.settingsPath,
 		BindTarget: settingsTarget,
 	}
+	if fail := f.pin(); fail != nil {
+		return fail
+	}
 	fmt.Fprintf(f.stderr, "blip: creating container %s\n", spec.Name)
 	id, err := f.backend.Create(f.ctx, spec)
 	if err != nil {
 		return &failure{exitFailure, codeStartFailed, fmt.Sprintf("create container %s: %v", spec.Name, err)}
+	}
+	// A default refresh creates from an immutable alias it verified, so the
+	// container the create actually made must run that same target. The check
+	// happens before Start: a wrong container is never started. An explicit
+	// ref keeps its pre-M16 post-start contract.
+	if f.refresh {
+		created, err := f.backend.Inspect(f.ctx, id)
+		if err != nil {
+			f.cleanup(id)
+			return &failure{exitFailure, codeStartFailed, fmt.Sprintf("inspect created container %s: %v", id, err)}
+		}
+		if created.ImageDigest != f.digest {
+			f.cleanup(id)
+			return &failure{exitFailure, codeStartFailed, fmt.Sprintf("created container %s runs image digest %q, not the pulled %q", id, created.ImageDigest, f.digest)}
+		}
 	}
 	fmt.Fprintf(f.stderr, "blip: starting container %s\n", id)
 	if err := f.backend.Start(f.ctx, id); err != nil {
@@ -595,6 +722,21 @@ func managedURL(port int) string {
 
 // validPort reports whether port is one a container can publish.
 func validPort(port int) bool { return port >= 1 && port <= 65535 }
+
+// validImageDigest reports whether digest is the canonical local identity the
+// refresh accepts: the `sha256:` prefix and exactly 64 lowercase hex digits.
+func validImageDigest(digest string) bool {
+	const prefix = "sha256:"
+	if !strings.HasPrefix(digest, prefix) || len(digest) != len(prefix)+64 {
+		return false
+	}
+	for _, c := range digest[len(prefix):] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
 
 // acquireLock takes the instance lock: $XDG_RUNTIME_DIR/blip/ then
 // $TMPDIR/blip-<uid>/ then /tmp/blip-<uid>/, holding it until the returned

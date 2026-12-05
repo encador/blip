@@ -488,15 +488,18 @@ func TestNerdctlStartStopRemove(t *testing.T) {
 // answer measured on real nerdctl 2.4.2: Name has no leading slash, .Image is
 // the image sha, the ref is the com.blip.image label, the published port is
 // a string under NetworkSettings.Ports["8080/tcp"].
+const inspectDigest = "sha256:0b104e2e1117b0ca83a36f3ac6ecda7d9ee948ccea6ead74750a03e1b856229a"
+
 const inspectJSON = `{"Id":"abc123","Created":"2026-11-26T12:00:00Z","Name":"blip-x",` +
-	`"State":{"Status":"running","Running":true,"Paused":false,"Restarting":false},"Image":"sha256:0b104e2e1117b0ca83a36f3ac6ecda7d9ee948ccea6ead74750a03e1b856229a",` +
+	`"State":{"Status":"running","Running":true,"Paused":false,"Restarting":false},"Image":"` + inspectDigest + `",` +
 	`"Config":{"Labels":{"com.blip.image":"` + imageRef + `","com.blip.searxng":"1000"}},` +
 	`"NetworkSettings":{"Ports":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"9377"}]}}}`
 
 // Case 5 — inspect decodes the docker shape: Running from State.Running,
 // HostPort from NetworkSettings.Ports, Labels, Name and ID; Image comes from
-// the com.blip.image label, never from the sha .Image. A no-such-object exit
-// 1 wraps the NotFound sentinel.
+// the com.blip.image label while ImageDigest comes from the wire's own .Image,
+// independently of that label. A no-such-object exit 1 wraps the NotFound
+// sentinel.
 func TestNerdctlInspect(t *testing.T) {
 	t.Run("docker shape", func(t *testing.T) {
 		fake := startFakeNerdctl(t, nerdctlStep{stdout: inspectJSON})
@@ -507,18 +510,22 @@ func TestNerdctlInspect(t *testing.T) {
 			t.Fatalf("Inspect: %v", err)
 		}
 		want := runtime.Container{
-			ID:       "abc123",
-			Name:     "blip-x",
-			Image:    imageRef,
-			Labels:   map[string]string{"com.blip.image": imageRef, "com.blip.searxng": "1000"},
-			Running:  true,
-			HostPort: 9377,
+			ID:          "abc123",
+			Name:        "blip-x",
+			Image:       imageRef,
+			ImageDigest: inspectDigest,
+			Labels:      map[string]string{"com.blip.image": imageRef, "com.blip.searxng": "1000"},
+			Running:     true,
+			HostPort:    9377,
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("Container %+v, want %+v", got, want)
 		}
 		if got.Image != imageRef {
 			t.Fatalf("Image %q, want the com.blip.image label %q, never the sha from .Image", got.Image, imageRef)
+		}
+		if got.ImageDigest != inspectDigest {
+			t.Fatalf("ImageDigest %q, want the wire's .Image %q, independently of the label %q", got.ImageDigest, inspectDigest, imageRef)
 		}
 
 		argv := fake.single(t)
@@ -794,4 +801,166 @@ func TestNerdctlPullNilProgress(t *testing.T) {
 			t.Fatalf("argv %q, want [pull %s]", argv, imageRef)
 		}
 	})
+}
+
+// Case 13 (M16, architect job 0360 task 1): a create whose Image is the
+// immutable repository reference the flow resolved — `repo@sha256:…` — carries
+// the docker-CLI no-implicit-pull flag as its own argv pair `--pull never`
+// before the image, while the labels still name the selected ref (the
+// `:latest` tag, not the digest). The job settles the spelling as the separate
+// pair; the image stays the last argument, so nerdctl can never re-resolve the
+// mutable tag. Nothing supplies a pull from create's side: the flow's one
+// explicit pull is the only fetch.
+//
+// Measured on nerdctl 2.4.2 (architect job 0360): `repo@sha256:…` is
+// inspectable and create accepts `--pull never`. Red against this base, whose
+// create argv has no --pull at all and renders the image as passed.
+func TestNerdctlCreateImmutableRefPinsNoPull(t *testing.T) {
+	const (
+		latestRef    = "docker.io/searxng/searxng:latest"
+		latestDigest = "sha256:0b104e2e1117b0ca83a36f3ac6ecda7d9ee948ccea6ead74750a03e1b856229a"
+	)
+	immutableRef := "docker.io/searxng/searxng@" + latestDigest
+
+	spec := nerdctlCreateSpec()
+	spec.Image = immutableRef
+	spec.Labels = map[string]string{
+		"com.blip.image":           latestRef,
+		"com.blip.searxng":         "1000",
+		"com.blip.settings-sha256": strings.Repeat("ab", 32),
+	}
+	fake := startFakeNerdctl(t, nerdctlStep{stdout: "newid\n"})
+	backend := fake.backend(t)
+
+	id, err := backend.Create(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Create from the immutable ref: %v", err)
+	}
+	if id != "newid" {
+		t.Fatalf("Create returned id %q, want the fake's stdout line newid", id)
+	}
+
+	argv := fake.single(t)
+	if len(argv) < 3 || argv[0] != "create" {
+		t.Fatalf("argv %q, want a create invocation", argv)
+	}
+	if got := argv[len(argv)-1]; got != immutableRef {
+		t.Fatalf("image argument %q, want the immutable ref %q last, never the mutable tag %q", got, immutableRef, latestRef)
+	}
+	pullAt := -1
+	for i, arg := range argv {
+		if arg == "--pull" || strings.HasPrefix(arg, "--pull=") {
+			if pullAt >= 0 {
+				t.Fatalf("argv %q carries %d --pull flags, want exactly one", argv, 2)
+			}
+			pullAt = i
+		}
+	}
+	if pullAt < 0 {
+		t.Fatalf("argv %q carries no --pull flag; an immutable create must forbid the implicit pull", argv)
+	}
+	if argv[pullAt] != "--pull" || pullAt+1 >= len(argv) || argv[pullAt+1] != "never" {
+		t.Fatalf("argv %q: the no-pull flag is not the separate pair --pull never", argv)
+	}
+
+	labels := map[string]string{}
+	for i := 3; i < pullAt; i++ {
+		if argv[i] != "-l" {
+			continue
+		}
+		key, value, ok := strings.Cut(argv[i+1], "=")
+		if !ok {
+			t.Fatalf("label %q is not k=v", argv[i+1])
+		}
+		labels[key] = value
+	}
+	if !reflect.DeepEqual(labels, spec.Labels) {
+		t.Fatalf("labels %v, want every label %v", labels, spec.Labels)
+	}
+	if got := labels["com.blip.image"]; got != latestRef {
+		t.Fatalf("com.blip.image label %q, want the selected ref %q, not the resolved digest", got, latestRef)
+	}
+	for _, arg := range argv {
+		if arg == "--rm" || arg == "--restart" || strings.HasPrefix(arg, "--restart=") {
+			t.Fatalf("argv %q carries %q; containers are single-run", argv, arg)
+		}
+	}
+}
+
+// Case 14 (M16 review pin, job 0373): VerifyAlias is the exact-name check the
+// default refresh's alias pin needs, reached through the public
+// runtime.ImageBackend surface rather than an internal type. Measured on
+// nerdctl 2.4.2 (job 0360/0372): `images --no-trunc --format '{{json .}}'`
+// prints one JSON Name/Digest element per line, Name the exact local reference
+// including `repo@sha256:…`.
+//
+// The alias is present only when exactly one row's Name equals it exactly,
+// that row parses, and its Digest is non-empty and the expected one. A digest
+// that appears only under another Name, a duplicated exact Name, a malformed
+// JSON line and an exact Name with an empty Digest are all errors; an
+// unambiguous exact row succeeds. Green on this base: the validation already
+// behaves this way.
+func TestNerdctlVerifyAlias(t *testing.T) {
+	const (
+		alias = "docker.io/searxng/searxng@" + inspectDigest
+		// otherDigest is a representative second local target: the digest
+		// under some other Name, or a foreign row's own target.
+		otherDigest = "sha256:5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d"
+	)
+	row := func(name, digest string) string {
+		return fmt.Sprintf(`{"Name":%q,"Digest":%q}`, name, digest)
+	}
+	cases := []struct {
+		name    string
+		stdout  string
+		wantErr bool
+	}{
+		{
+			name:   "exact unambiguous row",
+			stdout: row(imageRef, otherDigest) + "\n" + row(alias, inspectDigest) + "\n",
+		},
+		{
+			name:    "no row names the alias though the digest appears elsewhere",
+			stdout:  row(imageRef, inspectDigest) + "\n" + row("docker.io/library/alpine:latest", otherDigest) + "\n",
+			wantErr: true,
+		},
+		{
+			name:    "duplicate exact name",
+			stdout:  row(alias, inspectDigest) + "\n" + row(alias, inspectDigest) + "\n",
+			wantErr: true,
+		},
+		{
+			name:    "malformed JSON line",
+			stdout:  `{"Name":"` + alias + `","Digest":` + "\n",
+			wantErr: true,
+		},
+		{
+			name:    "matching name with empty digest",
+			stdout:  row(alias, "") + "\n" + row("docker.io/library/alpine:latest", inspectDigest) + "\n",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := startFakeNerdctl(t, nerdctlStep{stdout: tc.stdout})
+			backend := fake.backend(t)
+			images, ok := backend.(runtime.ImageBackend)
+			if !ok {
+				t.Fatalf("the nerdctl backend %T does not expose runtime.ImageBackend", backend)
+			}
+
+			err := images.VerifyAlias(context.Background(), alias, inspectDigest)
+			if tc.wantErr && err == nil {
+				t.Fatalf("VerifyAlias with rows %q returned nil, want an error", tc.stdout)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("VerifyAlias with rows %q: %v", tc.stdout, err)
+			}
+			want := []string{"images", "--no-trunc", "--format", "{{json .}}"}
+			if argv := fake.single(t); !reflect.DeepEqual(argv, want) {
+				t.Fatalf("argv %q, want %q", argv, want)
+			}
+		})
+	}
 }

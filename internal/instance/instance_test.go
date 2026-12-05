@@ -62,11 +62,39 @@ const (
 	testLabelSettings = "com.blip.settings-sha256"
 )
 
-// The pinned image refs: §9's default, and case 8's `--image`.
+// The image refs these cases name. M16's default is the official `:latest`;
+// the lifecycle cases frozen before it pin the legacy dated ref explicitly,
+// so their assertions stay about the path they were frozen for.
 const (
-	testDefaultImage = "docker.io/searxng/searxng:2026.11.23-a7163d091"
-	testOtherImage   = "docker.io/searxng/searxng:9.9.9"
+	testLatestImage = "docker.io/searxng/searxng:latest"
+	testDatedImage  = "docker.io/searxng/searxng:2026.11.23-a7163d091"
+	testOtherImage  = "docker.io/searxng/searxng:9.9.9"
 )
+
+// M16's immutable identities, measured on this host (architect job 0360).
+// testLatestDigest is the local `:latest` repository target; testDatedDigest
+// and testDatedConfigID are the legacy dated container's repository target
+// (docker-shape inspect `.Image`) and its image config `.Id`. The moved-tag
+// digests are synthetic: the case needs two distinct local targets and only
+// the first is measured. testPullTextDigest is a decoy printed by the fixture
+// pull: a flow that quotes pull's "Digest:" line instead of inspecting the
+// local target must not create with it.
+const (
+	testLatestDigest   = "sha256:0b104e2e1117b0ca83a36f3ac6ecda7d9ee948ccea6ead74750a03e1b856229a"
+	testDatedDigest    = "sha256:a7fc607aa6723f5a8982105bcc5ffba4d1b9fc7c6922a31a88d6e4cba49ef12a"
+	testDatedConfigID  = "sha256:99f68128b7e0795bfa0a27b5ef86a0a224c18db5c39964f794e4a48c946f5478"
+	testMovedDigest    = "sha256:1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff001"
+	testRetargetDigest = "sha256:2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00112"
+	testPullTextDigest = "sha256:feedfacadefeedfacadefeedfacadefeedfacadefeedfacadefeedfacadefeedface"
+	// testForeignRowDigest is a representative `images --no-trunc` row for an
+	// unrelated local image: the exact-row lookup must ignore rows it did not
+	// ask for.
+	testForeignRowDigest = "sha256:5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d"
+)
+
+// testRepoRef is the immutable repository reference for a digest, the shape
+// the create of the default image must carry.
+func testRepoRef(digest string) string { return "docker.io/searxng/searxng@" + digest }
 
 // The 64-hex-char ids a daemon stores, as the closing smoke measured them, and
 // the 12-char prefix `nerdctl ps -q` lists for testFullID. The two full ids
@@ -433,6 +461,16 @@ func testWantNoMutations(t *testing.T, f *runtime.Fake) {
 	}
 }
 
+// testWantNoRefresh asserts a refused or guarded run pulled nothing. M16's
+// default-image refresh follows every ownership, state and running-URL check,
+// so a guard refusal must never reach the registry.
+func testWantNoRefresh(t *testing.T, f *runtime.Fake) {
+	t.Helper()
+	if pulls := testCountOp(f.Calls(), "pull"); pulls != 0 {
+		t.Fatalf("%d pull calls, want none before a guard refusal: %v", pulls, testCallLog(f.Calls()))
+	}
+}
+
 // testWantRecreate asserts the recorded order stop(seeded), remove(seeded), then
 // create — the recreate order DESIGN §9–§10 pins, with the settings write
 // between the remove and the create.
@@ -484,7 +522,7 @@ func TestUpColdStart(t *testing.T) {
 	fake := &runtime.Fake{}
 	fake.Publish(port)
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 	}
@@ -511,8 +549,8 @@ func TestUpColdStart(t *testing.T) {
 	if container.Name != testContainerName() {
 		t.Fatalf("created container name %q, want %q", container.Name, testContainerName())
 	}
-	if got := container.Labels[testLabelImage]; got != testDefaultImage {
-		t.Fatalf("image label %q, want the pinned default %q", got, testDefaultImage)
+	if got := container.Labels[testLabelImage]; got != testDatedImage {
+		t.Fatalf("image label %q, want the pinned default %q", got, testDatedImage)
 	}
 	if got := container.Labels[testLabelSettings]; got != testSettingsSHA256() {
 		t.Fatalf("settings label %q, want the embedded bytes' sha256 %q", got, testSettingsSHA256())
@@ -540,8 +578,8 @@ func TestUpColdStart(t *testing.T) {
 	if inst.Backend != "fake" {
 		t.Fatalf("state backend %q, want %q", inst.Backend, "fake")
 	}
-	if inst.Version != testDefaultImage {
-		t.Fatalf("state version %q, want the image ref %q", inst.Version, testDefaultImage)
+	if inst.Version != testDatedImage {
+		t.Fatalf("state version %q, want the image ref %q", inst.Version, testDatedImage)
 	}
 	if got := testPerm(t, env.statePath()); got != 0o600 {
 		t.Fatalf("state file mode %o, want 0600", got)
@@ -586,11 +624,11 @@ func TestUpColdStart(t *testing.T) {
 	}
 
 	// Pull progress is forwarded verbatim: the Fake writes "Pulling <ref>".
-	if !testHasLine(stderr, "Pulling "+testDefaultImage) {
+	if !testHasLine(stderr, "Pulling "+testDatedImage) {
 		t.Fatalf("stderr lacks the pull progress line; got %q", stderr)
 	}
-	if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != testDefaultImage {
-		t.Fatalf("pulled %v, want [%s]", pulled, testDefaultImage)
+	if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != testDatedImage {
+		t.Fatalf("pulled %v, want [%s]", pulled, testDatedImage)
 	}
 
 	// The readiness poll recorded a blip request, and it is the only kind of
@@ -622,7 +660,7 @@ func TestUpFreshSecrets(t *testing.T) {
 	fake := &runtime.Fake{}
 	fake.Publish(port)
 
-	if code, _, stderr := testRunUp(t, UpOptions{Backend: fake}); code != 0 {
+	if code, _, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake}); code != 0 {
 		t.Fatalf("first up: exit %d, want 0; stderr %q", code, stderr)
 	}
 	first := testOnlyLabelled(t, fake)
@@ -638,7 +676,7 @@ func TestUpFreshSecrets(t *testing.T) {
 	}
 	fake.Publish(port)
 
-	if code, _, stderr := testRunUp(t, UpOptions{Backend: fake}); code != 0 {
+	if code, _, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake}); code != 0 {
 		t.Fatalf("second up: exit %d, want 0; stderr %q", code, stderr)
 	}
 	second := testOnlyLabelled(t, fake)
@@ -660,18 +698,18 @@ func TestUpIdempotent(t *testing.T) {
 	s := testStartHealthz(t)
 	port := testPortOf(t, s)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
 		ContainerID: "seeded-1",
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 		StartedAt:   time.Now().UTC(),
 	})
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
 	old := testAgeFile(t, env.settingsPath())
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 	}
@@ -704,12 +742,12 @@ func TestUpIdempotentShortListedID(t *testing.T) {
 	s := testStartHealthz(t)
 	port := testPortOf(t, s)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, testFullID, true, port, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, testFullID, true, port, testDatedImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
 		ContainerID: testFullID,
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 		StartedAt:   time.Now().UTC(),
 	})
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
@@ -729,7 +767,7 @@ func TestUpIdempotentShortListedID(t *testing.T) {
 		t.Fatalf("listed id %q, want the 12-char prefix %q of the stored %q", got, testFullID[:12], testFullID)
 	}
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 	}
@@ -739,6 +777,7 @@ func TestUpIdempotentShortListedID(t *testing.T) {
 
 	// Zero mutation calls: the labelled id is the same container, abbreviated.
 	testWantNoMutations(t, fake)
+	testWantNoRefresh(t, fake)
 	if got := testMtime(t, env.settingsPath()); !got.Equal(old) {
 		t.Fatalf("settings mtime moved to %v, want the untouched %v", got, old)
 	}
@@ -754,12 +793,12 @@ func TestUpIdempotentShortRecordedID(t *testing.T) {
 	s := testStartHealthz(t)
 	port := testPortOf(t, s)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, testFullID, true, port, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, testFullID, true, port, testDatedImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
 		ContainerID: testFullID[:12],
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 		StartedAt:   time.Now().UTC(),
 	})
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
@@ -787,7 +826,7 @@ func TestUpIdempotentShortRecordedID(t *testing.T) {
 		t.Fatalf("the recorded short id resolved to %q, want the stored %q", container.ID, testFullID)
 	}
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 	}
@@ -797,6 +836,7 @@ func TestUpIdempotentShortRecordedID(t *testing.T) {
 
 	// Zero mutation calls: the short recorded id is the same container.
 	testWantNoMutations(t, fake)
+	testWantNoRefresh(t, fake)
 	if got := testMtime(t, env.settingsPath()); !got.Equal(old) {
 		t.Fatalf("settings mtime moved to %v, want the untouched %v", got, old)
 	}
@@ -806,7 +846,7 @@ func TestUpIdempotentShortRecordedID(t *testing.T) {
 func TestUpAdoptRefused(t *testing.T) {
 	testNewInstanceEnv(t)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, "orphan-1", true, 41000, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "orphan-1", true, 41000, testDatedImage, testSettingsSHA256())
 
 	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
 	message := testWantFailure(t, code, stdout, stderr, 5, "adopt_refused")
@@ -814,6 +854,7 @@ func TestUpAdoptRefused(t *testing.T) {
 		t.Fatalf("adopt_refused message %q does not name `blip instance down`", message)
 	}
 	testWantNoMutations(t, fake)
+	testWantNoRefresh(t, fake)
 }
 
 // Case 5: every state/container disagreement is exit 5 state_mismatch with no
@@ -836,7 +877,7 @@ func TestUpStateMismatch(t *testing.T) {
 					URL:         testUrlFor(port),
 					ContainerID: "unlabelled-1",
 					Backend:     "fake",
-					Version:     testDefaultImage,
+					Version:     testDatedImage,
 				})
 			},
 		},
@@ -848,13 +889,13 @@ func TestUpStateMismatch(t *testing.T) {
 			// prefix-equal comparison must not swallow a different container.
 			name: "short id that is not a prefix of the recorded",
 			setup: func(t *testing.T, env testInstanceEnv, fake *runtime.Fake, port int) {
-				testSeedBlip(t, fake, testFullID, true, port, testDefaultImage, testSettingsSHA256())
-				testSeedBlip(t, fake, testOtherFullID, true, port+1, testDefaultImage, testSettingsSHA256())
+				testSeedBlip(t, fake, testFullID, true, port, testDatedImage, testSettingsSHA256())
+				testSeedBlip(t, fake, testOtherFullID, true, port+1, testDatedImage, testSettingsSHA256())
 				testWriteState(t, env.statePath(), state.Instance{
 					URL:         testUrlFor(port),
 					ContainerID: testFullID[:12],
 					Backend:     "fake",
-					Version:     testDefaultImage,
+					Version:     testDatedImage,
 				})
 			},
 			wantMessage: "is not the recorded",
@@ -864,12 +905,12 @@ func TestUpStateMismatch(t *testing.T) {
 			// the published one.
 			name: "state url port differs",
 			setup: func(t *testing.T, env testInstanceEnv, fake *runtime.Fake, port int) {
-				testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+				testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, testSettingsSHA256())
 				testWriteState(t, env.statePath(), state.Instance{
 					URL:         testUrlFor(port + 1),
 					ContainerID: "seeded-1",
 					Backend:     "fake",
-					Version:     testDefaultImage,
+					Version:     testDatedImage,
 				})
 			},
 		},
@@ -878,13 +919,13 @@ func TestUpStateMismatch(t *testing.T) {
 			// is not it.
 			name: "leftover labelled container",
 			setup: func(t *testing.T, env testInstanceEnv, fake *runtime.Fake, port int) {
-				testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
-				testSeedBlip(t, fake, "leftover-2", true, port+1, testDefaultImage, testSettingsSHA256())
+				testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, testSettingsSHA256())
+				testSeedBlip(t, fake, "leftover-2", true, port+1, testDatedImage, testSettingsSHA256())
 				testWriteState(t, env.statePath(), state.Instance{
 					URL:         testUrlFor(port),
 					ContainerID: "seeded-1",
 					Backend:     "fake",
-					Version:     testDefaultImage,
+					Version:     testDatedImage,
 				})
 			},
 		},
@@ -918,6 +959,7 @@ func TestUpStateMismatch(t *testing.T) {
 				t.Fatalf("state_mismatch message %q does not carry the row's reason %q", message, tc.wantMessage)
 			}
 			testWantNoMutations(t, fake)
+			testWantNoRefresh(t, fake)
 		})
 	}
 }
@@ -933,10 +975,10 @@ func TestUpStaleStateColdStarts(t *testing.T) {
 		URL:         testUrlFor(port + 1),
 		ContainerID: "gone",
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 	})
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 	}
@@ -968,19 +1010,19 @@ func TestUpSettingsLabelMismatchRecreates(t *testing.T) {
 	s := testStartHealthz(t)
 	port := testPortOf(t, s)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, strings.Repeat("0", 64))
+	testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, strings.Repeat("0", 64))
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
 		ContainerID: "seeded-1",
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 	})
 	// Hand-edited settings: differing bytes, so a rewrite is observable.
 	testWriteFile(t, env.settingsPath(), []byte("use_default_settings: false\n"), 0o644)
 	testAgeFile(t, env.settingsPath())
 	fake.Publish(port)
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 	}
@@ -1023,12 +1065,12 @@ func TestUpImageMismatchRecreates(t *testing.T) {
 	s := testStartHealthz(t)
 	port := testPortOf(t, s)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
 		ContainerID: "seeded-1",
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 	})
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
 	fake.Publish(port)
@@ -1073,17 +1115,17 @@ func TestUpStoppedContainerRecreates(t *testing.T) {
 	s := testStartHealthz(t)
 	port := testPortOf(t, s)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, "seeded-1", false, port, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "seeded-1", false, port, testDatedImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
 		ContainerID: "seeded-1",
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 	})
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
 	fake.Publish(port)
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 	}
@@ -1118,12 +1160,12 @@ func TestUpStoppedShortListedIDRecreateUsesFullID(t *testing.T) {
 	s := testStartHealthz(t)
 	port := testPortOf(t, s)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, testFullID, false, port, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, testFullID, false, port, testDatedImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
 		ContainerID: testFullID,
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 		StartedAt:   time.Now().UTC(),
 	})
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
@@ -1154,7 +1196,7 @@ func TestUpStoppedShortListedIDRecreateUsesFullID(t *testing.T) {
 		t.Fatalf("seeded container publishes port %d, want %d", container.HostPort, port)
 	}
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 	}
@@ -1205,7 +1247,7 @@ func TestUpSettingsCompare(t *testing.T) {
 			testWriteFile(t, env.settingsPath(), tc.disk, 0o644)
 			old := testAgeFile(t, env.settingsPath())
 
-			code, _, stderr := testRunUp(t, UpOptions{Backend: fake})
+			code, _, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 			if code != 0 {
 				t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 			}
@@ -1433,7 +1475,7 @@ func TestUpHealthzFlakyThenReady(t *testing.T) {
 	fake := &runtime.Fake{}
 	fake.Publish(port)
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 	}
@@ -1457,7 +1499,7 @@ func TestUpReadinessTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var out, errb bytes.Buffer
-	code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+	code := Up(ctx, UpOptions{Image: testDatedImage, Backend: fake}, &out, &errb)
 	testWantFailure(t, code, out.String(), errb.String(), 4, "start_failed")
 
 	// A failed up leaves no container.
@@ -1473,7 +1515,7 @@ func TestUpPullFailure(t *testing.T) {
 	fake.Publish(port)
 	fake.Fail("pull", errors.New("registry unreachable"))
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	testWantFailure(t, code, stdout, stderr, 4, "pull_failed")
 	if creates := testCountOp(fake.Calls(), "create"); creates != 0 {
 		t.Fatalf("%d creates after a failed pull, want none: %v", creates, testCallLog(fake.Calls()))
@@ -1492,7 +1534,7 @@ func TestUpCreateFailure(t *testing.T) {
 	fake.Publish(port)
 	fake.Fail("create", errors.New("engine said no"))
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	testWantFailure(t, code, stdout, stderr, 4, "start_failed")
 	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("state file %s exists after a failed create (stat err %v)", env.statePath(), err)
@@ -1510,7 +1552,7 @@ func TestUpNameConflict(t *testing.T) {
 	// An unlabelled container already holds the flow's name.
 	fake.Seed(runtime.Container{ID: "squatter", Name: testContainerName(), Running: true, HostPort: 0})
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	testWantFailure(t, code, stdout, stderr, 4, "start_failed")
 	if creates := testCountOp(fake.Calls(), "create"); creates != 1 {
 		t.Fatalf("%d create attempts, want exactly the one that hit the conflict: %v", creates, testCallLog(fake.Calls()))
@@ -1542,7 +1584,7 @@ func TestUpLockSerialises(t *testing.T) {
 	var firstOut, firstErr bytes.Buffer
 	firstDone := make(chan int, 1)
 	go func() {
-		firstDone <- Up(context.Background(), UpOptions{Backend: fake}, &firstOut, &firstErr)
+		firstDone <- Up(context.Background(), UpOptions{Image: testDatedImage, Backend: fake}, &firstOut, &firstErr)
 	}()
 
 	// Wait until the first up is inside its poll, holding the lock.
@@ -1553,7 +1595,7 @@ func TestUpLockSerialises(t *testing.T) {
 	var secondOut, secondErr bytes.Buffer
 	secondDone := make(chan int, 1)
 	go func() {
-		secondDone <- Up(context.Background(), UpOptions{Backend: fake}, &secondOut, &secondErr)
+		secondDone <- Up(context.Background(), UpOptions{Image: testDatedImage, Backend: fake}, &secondOut, &secondErr)
 	}()
 
 	// The second up cannot finish while the first holds the lock.
@@ -1597,12 +1639,12 @@ func TestUpUnhealthyRecreates(t *testing.T) {
 	s.RespondHealthz(500)
 	port := testPortOf(t, s)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
 		ContainerID: "seeded-1",
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 	})
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
 	fake.Publish(port)
@@ -1610,7 +1652,7 @@ func TestUpUnhealthyRecreates(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var out, errb bytes.Buffer
-	code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+	code := Up(ctx, UpOptions{Image: testDatedImage, Backend: fake}, &out, &errb)
 	testWantFailure(t, code, out.String(), errb.String(), 4, "start_failed")
 
 	// The unhealthy container went first, then the fresh one was created and
@@ -1642,7 +1684,7 @@ func TestUpErrorsAreJSONObjects(t *testing.T) {
 				fake := &runtime.Fake{}
 				fake.Publish(port)
 				fake.Fail("create", errors.New("engine said no"))
-				return testRunUp(t, UpOptions{Backend: fake})
+				return testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 			},
 			code: "start_failed",
 		},
@@ -1651,8 +1693,8 @@ func TestUpErrorsAreJSONObjects(t *testing.T) {
 			run: func(t *testing.T) (int, string, string) {
 				testNewInstanceEnv(t)
 				fake := &runtime.Fake{}
-				testSeedBlip(t, fake, "orphan-1", true, 41000, testDefaultImage, testSettingsSHA256())
-				return testRunUp(t, UpOptions{Backend: fake})
+				testSeedBlip(t, fake, "orphan-1", true, 41000, testDatedImage, testSettingsSHA256())
+				return testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 			},
 			code: "adopt_refused",
 		},
@@ -1701,7 +1743,7 @@ func TestUpCleanupBestEffort(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var out, errb bytes.Buffer
-	code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+	code := Up(ctx, UpOptions{Image: testDatedImage, Backend: fake}, &out, &errb)
 	testWantFailure(t, code, out.String(), errb.String(), 4, "start_failed")
 
 	// The stop was attempted and is the one the injection failed; the remove
@@ -1777,7 +1819,7 @@ func TestUpCleanupSurvivesCancelledContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var out, errb bytes.Buffer
-	code := Up(ctx, UpOptions{Backend: testCtxGuardBackend{backend: fake}}, &out, &errb)
+	code := Up(ctx, UpOptions{Image: testDatedImage, Backend: testCtxGuardBackend{backend: fake}}, &out, &errb)
 	testWantFailure(t, code, out.String(), errb.String(), 4, "start_failed")
 
 	// The caller's context is dead, so the Fake saw neither stop nor remove:
@@ -1804,7 +1846,7 @@ func TestUpSettingsModeOnRewrite(t *testing.T) {
 		t.Fatalf("seeded settings mode %o, want 0600", got)
 	}
 
-	code, _, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, _, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 	}
@@ -1832,16 +1874,16 @@ func TestUpStoppedVanishedPortRecreates(t *testing.T) {
 	fake := &runtime.Fake{}
 	// A stopped container whose port reads 0, labels matching, and a state
 	// record that still names the port it published while it ran.
-	testSeedBlip(t, fake, "seeded-1", false, 0, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "seeded-1", false, 0, testDatedImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
 		ContainerID: "seeded-1",
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 	})
 	fake.Publish(port)
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 	}
@@ -1892,7 +1934,7 @@ func TestUpPostStartInspectFailureCleansUp(t *testing.T) {
 	fake.Publish(port)
 	fake.Fail("inspect", errors.New("engine said no"))
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	testWantFailure(t, code, stdout, stderr, 4, "runtime_error")
 
 	// The container the flow created and started, from the Fake's own log:
@@ -1943,21 +1985,22 @@ func TestUpUnparseableStateURL(t *testing.T) {
 			s := testStartHealthz(t)
 			port := testPortOf(t, s)
 			fake := &runtime.Fake{}
-			testSeedBlip(t, fake, "seeded-1", tc.running, tc.hostPort, testDefaultImage, testSettingsSHA256())
+			testSeedBlip(t, fake, "seeded-1", tc.running, tc.hostPort, testDatedImage, testSettingsSHA256())
 			testWriteState(t, env.statePath(), state.Instance{
 				URL:         "not-a-url",
 				ContainerID: "seeded-1",
 				Backend:     "fake",
-				Version:     testDefaultImage,
+				Version:     testDatedImage,
 			})
 			fake.Publish(port)
 
-			code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+			code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 			if tc.running {
 				// No port can be read from the state url, so a running
 				// container cannot be verified.
 				testWantFailure(t, code, stdout, stderr, 5, "state_mismatch")
 				testWantNoMutations(t, fake)
+				testWantNoRefresh(t, fake)
 				return
 			}
 
@@ -1994,7 +2037,7 @@ func TestUpCleanupFailureNamesLeftover(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var out, errb bytes.Buffer
-	code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+	code := Up(ctx, UpOptions{Image: testDatedImage, Backend: fake}, &out, &errb)
 	stderr := errb.String()
 	testWantFailure(t, code, out.String(), stderr, 4, "start_failed")
 
@@ -2087,7 +2130,7 @@ func TestUpStartFailureNamesLeftover(t *testing.T) {
 	fake.Fail("start", errors.New("engine said no"))
 	fake.Fail("remove", errors.New("engine said no"))
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	testWantFailure(t, code, stdout, stderr, 4, "start_failed")
 
 	// The created container is still there under the label: the refused
@@ -2184,7 +2227,7 @@ func TestUpCleanupLeftoverIsTruthful(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			var out, errb bytes.Buffer
-			code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+			code := Up(ctx, UpOptions{Image: testDatedImage, Backend: fake}, &out, &errb)
 			stderr := errb.String()
 			testWantFailure(t, code, out.String(), stderr, 4, tc.code)
 
@@ -2236,7 +2279,7 @@ func TestUpInspectFailureNamesLeftover(t *testing.T) {
 	fake.Fail("inspect", errors.New("engine said no"))
 	fake.Fail("remove", errors.New("engine said no"))
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	testWantFailure(t, code, stdout, stderr, 4, "runtime_error")
 
 	// The refused remove left the created container behind under the label.
@@ -2282,7 +2325,7 @@ func TestUpHangingHealthzHonoursCallerDeadline(t *testing.T) {
 	defer cancel()
 	var out, errb bytes.Buffer
 	began := time.Now()
-	code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+	code := Up(ctx, UpOptions{Image: testDatedImage, Backend: fake}, &out, &errb)
 	elapsed := time.Since(began)
 	testWantFailure(t, code, out.String(), errb.String(), 4, "start_failed")
 
@@ -2369,12 +2412,12 @@ func testStopSeconds(t *testing.T, f *runtime.Fake, id string) int {
 // the state record that names it.
 func testDownSeeded(t *testing.T, env testInstanceEnv, f *runtime.Fake, id string, port int) {
 	t.Helper()
-	testSeedBlip(t, f, id, true, port, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, f, id, true, port, testDatedImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
 		ContainerID: id,
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 		StartedAt:   time.Now().UTC(),
 	})
 }
@@ -2422,7 +2465,7 @@ func TestDownSweepsLeftoverContainers(t *testing.T) {
 	env := testNewInstanceEnv(t)
 	fake := &runtime.Fake{}
 	testDownSeeded(t, env, fake, "seeded-1", 41000)
-	testSeedBlip(t, fake, "leftover-2", true, 41001, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "leftover-2", true, 41001, testDatedImage, testSettingsSHA256())
 
 	code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
 	if code != 0 {
@@ -2465,7 +2508,7 @@ func TestDownSweepsLeftoverContainers(t *testing.T) {
 func TestDownSweepsLabelledShortListedID(t *testing.T) {
 	testNewInstanceEnv(t)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, testFullID, true, 41000, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, testFullID, true, 41000, testDatedImage, testSettingsSHA256())
 
 	// The fixture's facts, measured before the flow runs: the stored id is the
 	// 64-char id, running and labelled, and the sweep's list answers its 12-char
@@ -2538,7 +2581,7 @@ func TestDownToleratesNotFound(t *testing.T) {
 					URL:         testUrlFor(41000),
 					ContainerID: "gone-1",
 					Backend:     "fake",
-					Version:     testDefaultImage,
+					Version:     testDatedImage,
 				})
 			},
 		},
@@ -2612,7 +2655,7 @@ func TestDownNothingToDo(t *testing.T) {
 func TestDownMalformedStateStillSweeps(t *testing.T) {
 	env := testNewInstanceEnv(t)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, "leftover-1", true, 41000, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "leftover-1", true, 41000, testDatedImage, testSettingsSHA256())
 	testWriteFile(t, env.statePath(), []byte("{"), 0o600)
 
 	code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
@@ -2654,8 +2697,8 @@ func TestDownBackendFailureIsRuntimeError(t *testing.T) {
 func TestDownSweepBestEffortAcrossContainers(t *testing.T) {
 	testNewInstanceEnv(t)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, "leftover-1", true, 41000, testDefaultImage, testSettingsSHA256())
-	testSeedBlip(t, fake, "leftover-2", true, 41001, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "leftover-1", true, 41000, testDatedImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "leftover-2", true, 41001, testDatedImage, testSettingsSHA256())
 	fake.Fail("stop", errors.New("engine said no"))
 
 	code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
@@ -2689,7 +2732,7 @@ func TestDownRecordedFailureStillCleans(t *testing.T) {
 	env := testNewInstanceEnv(t)
 	fake := &runtime.Fake{}
 	testDownSeeded(t, env, fake, "seeded-1", 41000)
-	testSeedBlip(t, fake, "leftover-2", true, 41001, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "leftover-2", true, 41001, testDatedImage, testSettingsSHA256())
 	fake.Fail("stop", errors.New("engine said no"))
 
 	code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
@@ -2714,7 +2757,7 @@ func TestDownRecordedFailureStillCleans(t *testing.T) {
 func TestDownStateRemoveFailureStillSweeps(t *testing.T) {
 	env := testNewInstanceEnv(t)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, "leftover-1", true, 41000, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "leftover-1", true, 41000, testDatedImage, testSettingsSHA256())
 
 	// instance.json is a directory holding one file: state.Load reads nothing
 	// usable, and os.Remove answers ENOTEMPTY.
@@ -2749,7 +2792,7 @@ func TestDownFirstFailureWinsAndSweepContinues(t *testing.T) {
 	env := testNewInstanceEnv(t)
 	fake := &runtime.Fake{}
 	testDownSeeded(t, env, fake, "seeded-1", 41000)
-	testSeedBlip(t, fake, "leftover-2", true, 41001, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "leftover-2", true, 41001, testDatedImage, testSettingsSHA256())
 	fake.Fail("stop", errors.New("engine said no"))
 
 	code, stdout, stderr := testRunDown(t, DownOptions{Backend: fake})
@@ -2918,12 +2961,12 @@ func TestUpRecreatePullFailureKeepsContainer(t *testing.T) {
 	s := testStartHealthz(t)
 	port := testPortOf(t, s)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
 		ContainerID: "seeded-1",
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 	})
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
 	fake.Fail("pull", errors.New("registry unreachable"))
@@ -2969,7 +3012,7 @@ func TestUpFailedPullDeletesStateOfGoneContainer(t *testing.T) {
 		URL:         testUrlFor(41000),
 		ContainerID: "gone-1",
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 	})
 	fake.Fail("pull", errors.New("registry unreachable"))
 
@@ -2998,12 +3041,12 @@ func TestUpBackendMismatchRefused(t *testing.T) {
 	s := testStartHealthz(t)
 	port := testPortOf(t, s)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
 		ContainerID: "seeded-1",
 		Backend:     "podman",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 	})
 	before, err := os.ReadFile(env.statePath())
 	if err != nil {
@@ -3019,6 +3062,7 @@ func TestUpBackendMismatchRefused(t *testing.T) {
 		t.Fatalf("state_mismatch message %q does not name the `blip instance down` hint", message)
 	}
 	testWantNoMutations(t, fake)
+	testWantNoRefresh(t, fake)
 
 	after, err := os.ReadFile(env.statePath())
 	if err != nil {
@@ -3222,7 +3266,7 @@ func TestUpCleanupWedgedStopEndsAtDeadline(t *testing.T) {
 	var out, errb bytes.Buffer
 	done := make(chan int, 1)
 	start := time.Now()
-	go func() { done <- Up(ctx, UpOptions{Backend: backend}, &out, &errb) }()
+	go func() { done <- Up(ctx, UpOptions{Image: testDatedImage, Backend: backend}, &out, &errb) }()
 
 	var code int
 	select {
@@ -3340,12 +3384,12 @@ func TestUpRecreateStopOrRemoveFailure(t *testing.T) {
 			s := testStartHealthz(t)
 			port := testPortOf(t, s)
 			fake := &runtime.Fake{}
-			testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, strings.Repeat("0", 64))
+			testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, strings.Repeat("0", 64))
 			testWriteState(t, env.statePath(), state.Instance{
 				URL:         testUrlFor(port),
 				ContainerID: "seeded-1",
 				Backend:     "fake",
-				Version:     testDefaultImage,
+				Version:     testDatedImage,
 			})
 			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
 
@@ -3359,8 +3403,8 @@ func TestUpRecreateStopOrRemoveFailure(t *testing.T) {
 			if !seeded.Running {
 				t.Fatal("the seeded container is stopped, want the healthy running fixture")
 			}
-			if got := seeded.Labels[testLabelImage]; got != testDefaultImage {
-				t.Fatalf("seeded image label %q, want %q", got, testDefaultImage)
+			if got := seeded.Labels[testLabelImage]; got != testDatedImage {
+				t.Fatalf("seeded image label %q, want %q", got, testDatedImage)
 			}
 			if got := seeded.Labels[testLabelSettings]; got == testSettingsSHA256() {
 				t.Fatalf("seeded settings label %q is the embedded digest, so nothing would recreate", got)
@@ -3372,7 +3416,7 @@ func TestUpRecreateStopOrRemoveFailure(t *testing.T) {
 
 			fake.Fail(tc.failOp, errors.New("engine said no"))
 
-			code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+			code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 			message := testWantFailure(t, code, stdout, stderr, 4, "runtime_error")
 			if !strings.Contains(message, tc.failOp) {
 				t.Fatalf("runtime_error message %q does not name the %s that failed", message, tc.failOp)
@@ -3385,10 +3429,10 @@ func TestUpRecreateStopOrRemoveFailure(t *testing.T) {
 			// stop, so the step that can fail outside the machine never follows
 			// the destructive one.
 			log := testCallLog(fake.Calls())
-			pull := testIndexOf(log, "pull:"+testDefaultImage)
+			pull := testIndexOf(log, "pull:"+testDatedImage)
 			stop := testIndexOf(log, "stop:seeded-1")
 			if pull < 0 || stop < 0 || pull > stop {
-				t.Fatalf("call log %v, want the pull of %s before the stop of seeded-1", log, testDefaultImage)
+				t.Fatalf("call log %v, want the pull of %s before the stop of seeded-1", log, testDatedImage)
 			}
 			// Nothing was created: the recreate never reached its cold start.
 			if creates := testCountOp(fake.Calls(), "create"); creates != 0 {
@@ -3418,7 +3462,7 @@ func TestUpBackendMismatchBeforeStaleColdStart(t *testing.T) {
 		URL:         testUrlFor(41000),
 		ContainerID: "gone-1",
 		Backend:     "podman",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 	})
 	before, err := os.ReadFile(env.statePath())
 	if err != nil {
@@ -3442,6 +3486,7 @@ func TestUpBackendMismatchBeforeStaleColdStart(t *testing.T) {
 		t.Fatalf("state_mismatch message %q does not name the `blip instance down` hint", message)
 	}
 	testWantNoMutations(t, fake)
+	testWantNoRefresh(t, fake)
 
 	after, err := os.ReadFile(env.statePath())
 	if err != nil {
@@ -3478,7 +3523,7 @@ func TestUpMalformedOrIncompleteRecordKept(t *testing.T) {
 			s := testStartHealthz(t)
 			port := testPortOf(t, s)
 			fake := &runtime.Fake{}
-			testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+			testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, testSettingsSHA256())
 			record := tc.build(port)
 			testWriteFile(t, env.statePath(), record, 0o600)
 
@@ -3503,6 +3548,7 @@ func TestUpMalformedOrIncompleteRecordKept(t *testing.T) {
 			code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
 			testWantFailure(t, code, stdout, stderr, 5, "state_mismatch")
 			testWantNoMutations(t, fake)
+			testWantNoRefresh(t, fake)
 
 			after, err := os.ReadFile(env.statePath())
 			if err != nil {
@@ -3749,12 +3795,12 @@ func TestUpIdempotentDirect204KeepsStateAndSettings(t *testing.T) {
 	testRespondDirect(s, &trace)
 	port := testPortOf(t, s)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
 		ContainerID: "seeded-1",
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 		StartedAt:   time.Now().UTC(),
 	})
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o600)
@@ -3766,7 +3812,7 @@ func TestUpIdempotentDirect204KeepsStateAndSettings(t *testing.T) {
 		t.Fatalf("seeded settings mode %o, want the case's 0600", got)
 	}
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 	}
@@ -3825,12 +3871,12 @@ func TestUpRecordedURLDisagreement(t *testing.T) {
 			port := testPortOf(t, s)
 			recorded := tc.url(port)
 			fake := &runtime.Fake{}
-			testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+			testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, testSettingsSHA256())
 			testWriteState(t, env.statePath(), state.Instance{
 				URL:         recorded,
 				ContainerID: "seeded-1",
 				Backend:     "fake",
-				Version:     testDefaultImage,
+				Version:     testDatedImage,
 			})
 			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
 			testAgeFile(t, env.statePath())
@@ -3866,12 +3912,12 @@ func TestUpStoppedNoncanonicalURLRecreates(t *testing.T) {
 	testRespondDirect(s, &trace)
 	port := testPortOf(t, s)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, "seeded-1", false, 0, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "seeded-1", false, 0, testDatedImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         "https://example.invalid:41000/old?q=1#top",
 		ContainerID: "seeded-1",
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 	})
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
 	fake.Publish(port)
@@ -3890,7 +3936,7 @@ func TestUpStoppedNoncanonicalURLRecreates(t *testing.T) {
 		t.Fatalf("seeded container publishes port %d, want none", container.HostPort)
 	}
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 	}
@@ -3900,7 +3946,7 @@ func TestUpStoppedNoncanonicalURLRecreates(t *testing.T) {
 
 	recreated := testOnlyLabelled(t, fake)
 	testWantOrder(t, testCallLog(fake.Calls()),
-		"pull:"+testDefaultImage,
+		"pull:"+testDatedImage,
 		"stop:seeded-1",
 		"remove:seeded-1",
 		"create:"+testContainerName(),
@@ -3957,12 +4003,12 @@ func TestUpTransientRedirectThenDirect204(t *testing.T) {
 			fake := &runtime.Fake{}
 			var beforeState, beforeSettings testFile
 			if !tc.cold {
-				testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+				testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, testSettingsSHA256())
 				testWriteState(t, env.statePath(), state.Instance{
 					URL:         testUrlFor(port),
 					ContainerID: "seeded-1",
 					Backend:     "fake",
-					Version:     testDefaultImage,
+					Version:     testDatedImage,
 				})
 			}
 			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
@@ -3974,7 +4020,7 @@ func TestUpTransientRedirectThenDirect204(t *testing.T) {
 				beforeSettings = testCaptureFile(t, env.settingsPath())
 			}
 
-			code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+			code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 			if code != 0 {
 				t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 			}
@@ -4036,7 +4082,7 @@ func TestUpPersistentRedirectColdFailsAtCallerDeadline(t *testing.T) {
 	defer cancel()
 	var out, errb bytes.Buffer
 	began := time.Now()
-	code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+	code := Up(ctx, UpOptions{Image: testDatedImage, Backend: fake}, &out, &errb)
 	elapsed := time.Since(began)
 	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		t.Fatalf("caller context ended with %v, want the deadline to have passed", ctx.Err())
@@ -4099,12 +4145,12 @@ func TestUpSettingsEqualBytesMode(t *testing.T) {
 			port := testPortOf(t, s)
 			fake := &runtime.Fake{}
 			if tc.recreate {
-				testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, strings.Repeat("0", 64))
+				testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, strings.Repeat("0", 64))
 				testWriteState(t, env.statePath(), state.Instance{
 					URL:         testUrlFor(port),
 					ContainerID: "seeded-1",
 					Backend:     "fake",
-					Version:     testDefaultImage,
+					Version:     testDatedImage,
 				})
 			}
 			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, tc.seeded)
@@ -4128,7 +4174,7 @@ func TestUpSettingsEqualBytesMode(t *testing.T) {
 			fake.Publish(port)
 			backend := &testObserveBackend{Backend: fake, settingsPath: env.settingsPath()}
 
-			code, stdout, stderr := testRunUp(t, UpOptions{Backend: backend})
+			code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: backend})
 			if code != 0 {
 				t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
 			}
@@ -4143,7 +4189,7 @@ func TestUpSettingsEqualBytesMode(t *testing.T) {
 			}
 			if tc.recreate {
 				testWantOrder(t, testCallLog(fake.Calls()),
-					"pull:"+testDefaultImage,
+					"pull:"+testDatedImage,
 					"stop:seeded-1",
 					"remove:seeded-1",
 					"create:"+testContainerName(),
@@ -4181,12 +4227,12 @@ func TestUpRunningInvalidPublishedPortDisagrees(t *testing.T) {
 			testRespondDirect(s, &trace)
 			recorded := testUrlFor(tc.port)
 			fake := &runtime.Fake{}
-			testSeedBlip(t, fake, "seeded-1", true, tc.port, testDefaultImage, testSettingsSHA256())
+			testSeedBlip(t, fake, "seeded-1", true, tc.port, testDatedImage, testSettingsSHA256())
 			testWriteState(t, env.statePath(), state.Instance{
 				URL:         recorded,
 				ContainerID: "seeded-1",
 				Backend:     "fake",
-				Version:     testDefaultImage,
+				Version:     testDatedImage,
 			})
 			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
 			testAgeFile(t, env.statePath())
@@ -4232,7 +4278,7 @@ func TestUpColdInvalidPublishedPortFailsStart(t *testing.T) {
 	fake := &runtime.Fake{}
 	fake.Publish(70000)
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Image: testDatedImage, Backend: fake})
 	testWantFailure(t, code, stdout, stderr, 4, "start_failed")
 
 	created := testCreatedID(t, fake)
@@ -4251,11 +4297,15 @@ func TestUpColdInvalidPublishedPortFailsStart(t *testing.T) {
 // testPullContextBackend wraps the Fake and records the context its Pull saw.
 // A recreate whose readiness wait ends on the caller's deadline calls Pull
 // with that canceled context; the wrapper returns the context's error instead
-// of letting the Fake pull, so the composition is observable.
+// of letting the Fake pull, so the composition is observable. cancelAfterPull
+// lets a case cancel the caller's context once the pull has succeeded, and
+// Stop honours a canceled context the way an exec-based backend does, so the
+// mutation after a successful pull is observable too.
 type testPullContextBackend struct {
 	runtime.Backend
-	mu       sync.Mutex
-	observed error
+	mu              sync.Mutex
+	observed        error
+	cancelAfterPull context.CancelFunc
 }
 
 func (b *testPullContextBackend) Pull(ctx context.Context, image string, progress io.Writer) error {
@@ -4266,7 +4316,20 @@ func (b *testPullContextBackend) Pull(ctx context.Context, image string, progres
 	if err != nil {
 		return fmt.Errorf("test: pull %s: %w", image, err)
 	}
-	return b.Backend.Pull(ctx, image, progress)
+	if err := b.Backend.Pull(ctx, image, progress); err != nil {
+		return err
+	}
+	if b.cancelAfterPull != nil {
+		b.cancelAfterPull()
+	}
+	return nil
+}
+
+func (b *testPullContextBackend) Stop(ctx context.Context, id string, seconds int) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("test: stop %s: %w", id, err)
+	}
+	return b.Backend.Stop(ctx, id, seconds)
 }
 
 func (b *testPullContextBackend) contextErr() error {
@@ -4299,12 +4362,12 @@ func TestUpRunningPersistentRedirectPullFailsAtCallerDeadline(t *testing.T) {
 	})
 	port := testPortOf(t, s)
 	fake := &runtime.Fake{}
-	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+	testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
 		ContainerID: "seeded-1",
 		Backend:     "fake",
-		Version:     testDefaultImage,
+		Version:     testDatedImage,
 	})
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
 	testAgeFile(t, env.statePath())
@@ -4318,7 +4381,7 @@ func TestUpRunningPersistentRedirectPullFailsAtCallerDeadline(t *testing.T) {
 	defer cancel()
 	var out, errb bytes.Buffer
 	began := time.Now()
-	code := Up(ctx, UpOptions{Backend: backend}, &out, &errb)
+	code := Up(ctx, UpOptions{Image: testDatedImage, Backend: backend}, &out, &errb)
 	elapsed := time.Since(began)
 
 	got := trace.snapshot()
@@ -4356,6 +4419,68 @@ func TestUpRunningPersistentRedirectPullFailsAtCallerDeadline(t *testing.T) {
 	}
 	if labelled := testOnlyLabelled(t, fake); labelled != "seeded-1" {
 		t.Fatalf("labelled container %q, want the untouched seeded-1", labelled)
+	}
+}
+
+// Case (M16 review pin): an explicit dated-ref recreate whose pull succeeds
+// and whose caller context is cancelled immediately afterwards. The recreate
+// must honour the caller's cancellation for the destructive half: the stop
+// fails with context canceled before anything is removed or created, so the
+// previously running container and its state and settings bytes remain, and
+// no mutation is accepted. Exit 4 runtime_error, the stop's own failure.
+func TestUpExplicitRecreateCancellationAfterPullKeepsContainer(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+	// The settings label disagrees, so the run reaches the recreate path
+	// before any readiness poll: the pull is the recreate's own pull.
+	testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, strings.Repeat("0", 64))
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: "seeded-1",
+		Backend:     "fake",
+		Version:     testDatedImage,
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	testAgeFile(t, env.statePath())
+	testAgeFile(t, env.settingsPath())
+	beforeState := testCaptureFile(t, env.statePath())
+	beforeSettings := testCaptureFile(t, env.settingsPath())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	backend := &testPullContextBackend{Backend: fake, cancelAfterPull: cancel}
+	var out, errb bytes.Buffer
+	code := Up(ctx, UpOptions{Image: testDatedImage, Backend: backend}, &out, &errb)
+
+	// The fixture's facts, measured before the contract: the recreate's pull
+	// succeeded and the caller's context ended immediately afterwards.
+	if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != testDatedImage {
+		t.Fatalf("pulled %v, want the recreate's one successful pull of %s before the cancellation", pulled, testDatedImage)
+	}
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("caller context ended with %v, want the cancellation after the successful pull", ctx.Err())
+	}
+
+	testWantNoMutations(t, fake)
+	testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+	testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+	container, err := fake.Inspect(context.Background(), "seeded-1")
+	if err != nil {
+		t.Fatalf("inspect the seeded container after the cancelled recreate: %v", err)
+	}
+	if !container.Running {
+		t.Fatal("the seeded container is stopped after a cancelled recreate, want it untouched")
+	}
+	if labelled := testOnlyLabelled(t, fake); labelled != "seeded-1" {
+		t.Fatalf("labelled container %q, want the untouched seeded-1", labelled)
+	}
+
+	message := testWantFailure(t, code, out.String(), errb.String(), 4, "runtime_error")
+	if !strings.Contains(message, "context canceled") {
+		t.Fatalf("runtime_error message %q does not carry the stop's context cancellation", message)
 	}
 }
 
@@ -4400,5 +4525,1583 @@ func TestUpSettingsUnreadableEqualBytesFails(t *testing.T) {
 	}
 	if after.Mode() != 0o000 {
 		t.Fatalf("settings file mode %v after the refusal, want the untouched 0000", after.Mode())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// M16 (architect job 0360 task 1): the default image is the official
+// `docker.io/searxng/searxng:latest`, refreshed on every eligible up and
+// created by the immutable repository digest the refresh resolved.
+//
+// The cases below drive the *real* nerdctl backend through a fake `nerdctl`
+// on PATH, so the observed facts are the argv nerdctl received and the
+// stdout/state the flow produced — not a test seam's summary. The fake
+// answers the measured nerdctl 2.4.2 shapes (architect job 0360): pull
+// progress text, `ps -q` ids, docker-shape container inspect whose `.Image`
+// is the repository digest, and the native image lookup. Three decoys keep
+// the identity source honest: pull's own "Digest:" line, the image config
+// `.Id` value, and the native `repo@sha256:…` lookup, which the runner's
+// probe measured answering the dated tag's target while the exact
+// `images --no-trunc --format '{{json .}}'` row that names the alias reported
+// another.
+//
+// The alias half models the measured nerdctl 2.4.2 behaviour (runner probe,
+// job 0361): a `create --pull never repo@sha256:…` fails `image not available`
+// even though inspecting that ref succeeds, and only `nerdctl tag <selected
+// ref> repo@sha256:…` registers a local alias a digest create can use. The
+// fake registers exactly what a real tag names and refuses a digest create
+// without that alias, so a flow that skips the tag cannot reach a container.
+// ---------------------------------------------------------------------------
+
+// testAllocFailure is the allocation-shaped create failure nerdctl 2.4.2
+// reports when the port the Go side allocated is taken by the time it binds.
+const testAllocFailure = "time=\"2026-12-05T12:00:00-05:00\" level=fatal msg=\"failed to create container: bind: address already in use\"\n"
+
+// testImageNotAvailable is the measured nerdctl 2.4.2 failure of a create that
+// names a repository digest no local alias registers, even though inspecting
+// that ref succeeds (runner probe, job 0361).
+const testImageNotAvailable = "time=\"2026-12-05T12:00:00-05:00\" level=fatal msg=\"image not available\"\n"
+
+// testTagFailure is the fixture's simulated failure of an alias registration:
+// the content the tag names is not in the local store, so nerdctl cannot make
+// the alias.
+const testTagFailure = "time=\"2026-12-05T12:00:00-05:00\" level=fatal msg=\"failed to tag: content digest sha256:1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff001: not found\"\n"
+
+// testTagInvalid is the fixture's refusal of a tag argv that is not
+// `tag <tag-ref> <repo>@sha256:<digest>` — the one alias form the pin names.
+const testTagInvalid = "time=\"2026-12-05T12:00:00-05:00\" level=fatal msg=\"invalid reference format\"\n"
+
+// testNerdctlPlan is the scripted behaviour of the fake nerdctl one case
+// runs against. Every lookup answer is served through a real invocation, so a
+// flow that quotes pull text or the config `.Id` creates the wrong image and
+// the case says so.
+//
+// The image answers are keyed by the ref the flow names, because nerdctl's
+// local store distinguishes them: the first lookup of the mutable selected tag
+// answers mutableDigest, a later lookup of it answers mutableRetarget (the tag
+// moved in the window), and the native lookup naming an immutable
+// `repo@sha256:…` ref answers the digest that ref names — the measured decoy,
+// which can name a target the exact `images` row does not.
+type testNerdctlPlan struct {
+	listed             string // `ps -a --filter label=… -q` stdout: the listed ids
+	containerID        string // the id a successful create prints
+	containerJSON      string // docker-shape `inspect --format '{{json .}}'` stdout
+	newContainerJSON   string // the post-start answer for the id a successful create printed
+	containerDigest    string // native identity answer for the recorded container
+	newContainerDigest string // native identity answer for the created id
+	mutableDigest      string // answer to the first lookup naming the mutable selected tag
+	mutableRetarget    string // answer to later lookups naming it ("" = mutableDigest)
+	exactRowDigest     string // Digest of the exact repo@sha256 `images` row ("" = the row's own)
+	resolveRaw         string // when useRaw, every image lookup answers this verbatim
+	useRaw             bool
+	resolveExit        int
+	resolveStderr      string
+	tagExit            int    // nonzero = the alias registration fails
+	tagStderr          string // the failure detail the run must carry
+	pullExit           int
+	pullStdout         string
+	pullStderr         string
+	allocFailures      int // how many creates fail allocation-shaped before one succeeds
+}
+
+// testNerdctlPath is the fake nerdctl on PATH plus its call, mutable-lookup,
+// alias and create logs.
+type testNerdctlPath struct {
+	dir      string
+	script   string
+	calls    string
+	mutables string
+	aliases  string
+	creates  string
+	started  string
+	backend  runtime.Backend
+}
+
+// testNerdctlContainerJSON is the docker-shape `nerdctl inspect --format
+// '{{json .}}'` answer measured on nerdctl 2.4.2: Name without a leading
+// slash, `.Image` the repository digest the container actually runs (never
+// the com.blip.image label), the selected ref only in the label, and the
+// published loopback port as a string.
+func testNerdctlContainerJSON(t *testing.T, id, digest, imageRef, settings string, running bool, port int) string {
+	t.Helper()
+	ports := map[string]any{}
+	if running && port != 0 {
+		ports["8080/tcp"] = []map[string]string{{"HostIp": "127.0.0.1", "HostPort": strconv.Itoa(port)}}
+	}
+	payload := map[string]any{
+		"Id":    id,
+		"Name":  testContainerName(),
+		"State": map[string]any{"Running": running},
+		"Image": digest,
+		"Config": map[string]any{"Labels": map[string]string{
+			testLabelOwner:    testUidLabel(),
+			testLabelImage:    imageRef,
+			testLabelSettings: settings,
+		}},
+		"NetworkSettings": map[string]any{"Ports": ports},
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("encode the fake container inspect: %v", err)
+	}
+	return string(data)
+}
+
+// testShellQuote wraps s in single quotes for /bin/sh. Fixture values here
+// never contain a NUL, the one byte a shell string cannot carry.
+func testShellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// testNerdctlPreStartJSON is the created container's docker-shape inspect
+// before Start: the same identity and labels as the post-start answer, but
+// stopped and publishing no port. A flow that trusts a pre-start port is
+// answered with none, so only a container it really started can be readied.
+func testNerdctlPreStartJSON(t *testing.T, postStart string) string {
+	t.Helper()
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(postStart), &payload); err != nil {
+		t.Fatalf("decode the post-start container inspect: %v", err)
+	}
+	payload["State"] = map[string]any{"Running": false}
+	payload["NetworkSettings"] = map[string]any{"Ports": map[string]any{}}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("encode the pre-start container inspect: %v", err)
+	}
+	return string(data)
+}
+
+// testStartNerdctl plants a fake nerdctl on PATH, points PATH at its
+// directory alone, and returns the backend Detect finds.
+func testStartNerdctl(t *testing.T, plan testNerdctlPlan) *testNerdctlPath {
+	t.Helper()
+	dir := t.TempDir()
+	f := &testNerdctlPath{
+		dir:      dir,
+		script:   filepath.Join(dir, "nerdctl"),
+		calls:    filepath.Join(dir, "calls"),
+		mutables: filepath.Join(dir, "mutables"),
+		aliases:  filepath.Join(dir, "aliases"),
+		creates:  filepath.Join(dir, "creates"),
+		started:  filepath.Join(dir, "started"),
+	}
+	f.write(t, plan)
+	t.Setenv("PATH", dir)
+	backend, err := runtime.Detect()
+	if err != nil {
+		t.Fatalf("Detect() with the fake nerdctl on PATH: %v", err)
+	}
+	f.backend = backend
+	return f
+}
+
+// write (re)writes the fake nerdctl script for plan. The call, resolve and
+// create logs survive a rewrite, so a second phase sees the first phase's
+// history.
+func (f *testNerdctlPath) write(t *testing.T, plan testNerdctlPlan) {
+	t.Helper()
+	later := plan.mutableRetarget
+	if later == "" {
+		later = plan.mutableDigest
+	}
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n")
+	fmt.Fprintf(&b, "calls=%s\nmutables=%s\naliases=%s\ncreates=%s\nstarted=%s\n", testShellQuote(f.calls), testShellQuote(f.mutables), testShellQuote(f.aliases), testShellQuote(f.creates), testShellQuote(f.started))
+	b.WriteString("{\n  printf 'BEGIN\\n'\n  for arg in \"$@\"; do\n    printf '%s\\n' \"$arg\"\n  done\n  printf 'END\\n'\n} >> \"$calls\"\n")
+	b.WriteString("case \"$1\" in\n")
+
+	b.WriteString("pull)\n")
+	if plan.pullStdout != "" {
+		fmt.Fprintf(&b, "  printf '%%s' %s\n", testShellQuote(plan.pullStdout))
+	}
+	if plan.pullStderr != "" {
+		fmt.Fprintf(&b, "  printf '%%s' %s >&2\n", testShellQuote(plan.pullStderr))
+	}
+	fmt.Fprintf(&b, "  exit %d\n  ;;\n", plan.pullExit)
+
+	fmt.Fprintf(&b, "ps)\n  printf '%%s' %s\n  exit 0\n  ;;\n", testShellQuote(plan.listed))
+
+	// The exact local rows the pin validates: the measured `images --no-trunc
+	// --format '{{json .}}'` shape, one JSON Name/Digest element per line, with
+	// representative tag rows around the alias rows a tag registered. The
+	// alias row's Digest can disagree with the native answer (exactRowDigest),
+	// which is the measured decoy: native inspect names one target while the
+	// exact row names another.
+	b.WriteString("images)\n")
+	if plan.mutableDigest != "" {
+		fmt.Fprintf(&b, "  printf '%%s\\n' %s\n", testShellQuote(`{"Name":"`+testLatestImage+`","Digest":"`+plan.mutableDigest+`"}`))
+	}
+	fmt.Fprintf(&b, "  printf '%%s\\n' %s\n", testShellQuote(`{"Name":"`+testDatedImage+`","Digest":"`+testDatedDigest+`"}`))
+	fmt.Fprintf(&b, "  printf '%%s\\n' %s\n", testShellQuote(`{"Name":"docker.io/library/alpine:latest","Digest":"`+testForeignRowDigest+`"}`))
+	b.WriteString("  if [ -f \"$aliases\" ]; then\n")
+	b.WriteString("    while IFS= read -r line; do\n")
+	rowDigest := `"$line"`
+	if plan.exactRowDigest != "" {
+		rowDigest = testShellQuote(plan.exactRowDigest)
+	}
+	fmt.Fprintf(&b, "      printf '{\"Name\":\"docker.io/searxng/searxng@%%s\",\"Digest\":\"%%s\"}\\n' \"$line\" %s\n", rowDigest)
+	b.WriteString("    done < \"$aliases\"\n")
+	b.WriteString("  fi\n  exit 0\n  ;;\n")
+
+	b.WriteString("tag)\n")
+	b.WriteString("  if [ \"$#\" -ne 3 ]; then\n")
+	fmt.Fprintf(&b, "    printf '%%s' %s >&2\n    exit 1\n  fi\n", testShellQuote(testTagInvalid))
+	// The one alias form the pin names: a tag source and a repo@digest
+	// target. A digest source with no registered alias is the spelling the
+	// probe measured failing, so it fails here too.
+	b.WriteString("  case \"$2\" in *@sha256*) src_bad=1 ;; *) src_bad=0 ;; esac\n")
+	b.WriteString("  case \"$3\" in *@sha256:*) dst_ok=1 ;; *) dst_ok=0 ;; esac\n")
+	b.WriteString("  if [ \"$src_bad\" = 1 ] || [ \"$dst_ok\" = 0 ]; then\n")
+	fmt.Fprintf(&b, "    printf '%%s' %s >&2\n    exit 1\n  fi\n", testShellQuote(testTagInvalid))
+	fmt.Fprintf(&b, "  if [ %d -ne 0 ]; then\n", plan.tagExit)
+	if plan.tagStderr != "" {
+		fmt.Fprintf(&b, "    printf '%%s' %s >&2\n", testShellQuote(plan.tagStderr))
+	}
+	fmt.Fprintf(&b, "    exit %d\n  fi\n", plan.tagExit)
+	b.WriteString("  printf '%s\\n' \"${3#*@}\" >> \"$aliases\"\n  exit 0\n  ;;\n")
+
+	b.WriteString("create)\n  n=0\n  if [ -f \"$creates\" ]; then read -r n < \"$creates\"; fi\n")
+	b.WriteString("  n=$((n + 1))\n  printf '%s\\n' \"$n\" > \"$creates\"\n")
+	// Model the measured trap: a digest create with --pull never needs the
+	// exact local alias a tag registered, or nerdctl answers image not
+	// available however well the ref inspects.
+	b.WriteString("  img=\n  never=0\n  prev=\n  for arg in \"$@\"; do\n")
+	b.WriteString("    if [ \"$prev\" = \"--pull\" ] && [ \"$arg\" = \"never\" ]; then never=1; fi\n")
+	b.WriteString("    case \"$arg\" in --pull=never) never=1 ;; esac\n")
+	b.WriteString("    img=\"$arg\"\n    prev=\"$arg\"\n  done\n")
+	b.WriteString("  case \"$img\" in\n    *@sha256:*)\n")
+	// The measured trap is the digest create that forbids the implicit pull:
+	// without the local alias a tag registered, nerdctl answers image not
+	// available, however well the ref inspects. A create that does not pin
+	// --pull never is left to the argv assertions.
+	b.WriteString("      if [ \"$never\" = 1 ]; then\n")
+	b.WriteString("        registered=0\n")
+	b.WriteString("        if [ -f \"$aliases\" ]; then\n")
+	b.WriteString("          while IFS= read -r line; do\n")
+	b.WriteString("            if [ \"$line\" = \"${img#*@}\" ]; then registered=1; fi\n")
+	b.WriteString("          done < \"$aliases\"\n        fi\n")
+	b.WriteString("        if [ \"$registered\" != 1 ]; then\n")
+	fmt.Fprintf(&b, "          printf '%%s' %s >&2\n          exit 1\n        fi\n      fi\n      ;;\n  esac\n", testShellQuote(testImageNotAvailable))
+	fmt.Fprintf(&b, "  if [ \"$n\" -le %d ]; then\n    printf '%%s' %s >&2\n    exit 1\n  fi\n", plan.allocFailures, testShellQuote(testAllocFailure))
+	fmt.Fprintf(&b, "  printf '%%s\\n' %s\n  exit 0\n  ;;\n", testShellQuote(plan.containerID))
+
+	// Start records the id so the created container's inspect can answer the
+	// stopped pre-start shape until it has actually been started.
+	b.WriteString("start)\n  printf '%s\\n' \"$2\" >> \"$started\"\n  exit 0\n  ;;\n")
+	b.WriteString("stop|rm)\n  exit 0\n  ;;\n")
+
+	newDigest := plan.newContainerDigest
+	if newDigest == "" {
+		newDigest = plan.containerDigest
+	}
+	b.WriteString("inspect|image)\n  is_image=0\n  native=0\n  fmt_json=0\n  fmt_repo=0\n  fmt_id=0\n  is_alias=0\n  ref=\n")
+	b.WriteString("  for arg in \"$@\"; do\n    case \"$arg\" in\n")
+	b.WriteString("      *@sha256*) is_alias=1; is_image=1; ref=\"$arg\" ;;\n")
+	b.WriteString("      *searxng*|*docker.io*) is_image=1 ;;\n")
+	b.WriteString("      --mode=native) native=1 ;;\n")
+	b.WriteString("      *json*) fmt_json=1 ;;\n")
+	b.WriteString("      *RepoDigests*) fmt_repo=1 ;;\n")
+	b.WriteString("      *.Id*) fmt_id=1 ;;\n")
+	b.WriteString("    esac\n  done\n")
+	b.WriteString("  if [ \"$is_image\" = 1 ]; then\n")
+	fmt.Fprintf(&b, "    if [ \"$fmt_id\" = 1 ]; then\n      printf '%%s\\n' %s\n      exit 0\n    fi\n", testShellQuote(testDatedConfigID))
+	b.WriteString("    if [ \"$is_alias\" = 1 ]; then\n      ans=${ref#*@}\n")
+	b.WriteString("    else\n")
+	b.WriteString("      n=0\n      if [ -f \"$mutables\" ]; then read -r n < \"$mutables\"; fi\n")
+	b.WriteString("      n=$((n + 1))\n      printf '%s\\n' \"$n\" > \"$mutables\"\n")
+	fmt.Fprintf(&b, "      if [ \"$n\" -le 1 ]; then ans=%s; else ans=%s; fi\n", testShellQuote(plan.mutableDigest), testShellQuote(later))
+	b.WriteString("    fi\n")
+	if plan.useRaw {
+		fmt.Fprintf(&b, "    ans=%s\n", testShellQuote(plan.resolveRaw))
+	}
+	fmt.Fprintf(&b, "    last=%d\n", plan.resolveExit)
+	if plan.resolveStderr != "" {
+		fmt.Fprintf(&b, "    printf '%%s' %s >&2\n", testShellQuote(plan.resolveStderr))
+	}
+	b.WriteString("    if [ \"$last\" -ne 0 ]; then exit \"$last\"; fi\n")
+	fmt.Fprintf(&b, "    if [ \"$fmt_repo\" = 1 ]; then\n      printf '[docker.io/searxng/searxng@%%s]\\n' \"$ans\"\n")
+	b.WriteString("    elif [ \"$fmt_json\" = 1 ]; then\n")
+	fmt.Fprintf(&b, "      printf '{\"Id\":\"%%s\",\"Image\":{\"Target\":{\"Digest\":\"%%s\"}},\"RepoDigests\":[\"docker.io/searxng/searxng@%%s\"]}\\n' %s \"$ans\" \"$ans\"\n", testShellQuote(testDatedConfigID))
+	b.WriteString("    else\n      printf '%s\\n' \"$ans\"\n    fi\n    exit 0\n  fi\n")
+	b.WriteString("  is_new=0\n")
+	if plan.containerID != "" {
+		fmt.Fprintf(&b, "  for arg in \"$@\"; do\n    case \"$arg\" in\n      *%s*) is_new=1 ;;\n    esac\n  done\n", plan.containerID)
+	}
+	fmt.Fprintf(&b, "  if [ \"$is_new\" = 1 ]; then nd=%s; else nd=%s; fi\n", testShellQuote(newDigest), testShellQuote(plan.containerDigest))
+	b.WriteString("  if [ \"$native\" = 1 ]; then\n")
+	b.WriteString("    if [ \"$fmt_json\" = 1 ]; then\n")
+	fmt.Fprintf(&b, "      printf '{\"Id\":\"%%s\",\"Image\":{\"Target\":{\"Digest\":\"%%s\"}}}\\n' %s \"$nd\"\n", testShellQuote(plan.containerID))
+	b.WriteString("    else\n      printf '%s\\n' \"$nd\"\n    fi\n    exit 0\n  fi\n")
+	if plan.newContainerJSON != "" {
+		preStart := testNerdctlPreStartJSON(t, plan.newContainerJSON)
+		b.WriteString("  if [ \"$is_new\" = 1 ]; then\n")
+		b.WriteString("    newstarted=0\n")
+		b.WriteString("    if [ -f \"$started\" ]; then\n")
+		b.WriteString("      while IFS= read -r line; do\n")
+		fmt.Fprintf(&b, "        if [ \"$line\" = %s ]; then newstarted=1; fi\n", testShellQuote(plan.containerID))
+		b.WriteString("      done < \"$started\"\n")
+		b.WriteString("    fi\n")
+		fmt.Fprintf(&b, "    if [ \"$newstarted\" = 1 ]; then printf '%%s' %s; else printf '%%s' %s; fi\n", testShellQuote(plan.newContainerJSON), testShellQuote(preStart))
+		b.WriteString("    exit 0\n  fi\n")
+	}
+	fmt.Fprintf(&b, "  printf '%%s' %s\n  exit 0\n  ;;\n", testShellQuote(plan.containerJSON))
+	b.WriteString("esac\nexit 0\n")
+
+	if err := os.WriteFile(f.script, []byte(b.String()), 0o755); err != nil {
+		t.Fatalf("write the fake nerdctl script: %v", err)
+	}
+}
+
+// recorded returns every invocation's argv, in order.
+func (f *testNerdctlPath) recorded(t *testing.T) [][]string {
+	t.Helper()
+	data, err := os.ReadFile(f.calls)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("read the fake nerdctl call log: %v", err)
+	}
+	var calls [][]string
+	var current []string
+	inBlock := false
+	for _, line := range strings.Split(string(data), "\n") {
+		switch line {
+		case "BEGIN":
+			inBlock, current = true, nil
+		case "END":
+			if inBlock {
+				calls = append(calls, current)
+				inBlock = false
+			}
+		default:
+			if inBlock {
+				current = append(current, line)
+			}
+		}
+	}
+	return calls
+}
+
+// testNerdctlImageLookup reports whether argv names an image rather than a
+// container: the reference carries the repository, a digest or a registry.
+func testNerdctlImageLookup(argv []string) bool {
+	for _, arg := range argv {
+		if strings.Contains(arg, "searxng") || strings.Contains(arg, "@sha256") || strings.Contains(arg, "docker.io") {
+			return true
+		}
+	}
+	return false
+}
+
+// testNerdctlAliasLookup reports whether argv names an immutable
+// `repo@sha256:…` ref: the local digest alias a create needs.
+func testNerdctlAliasLookup(argv []string) bool {
+	for _, arg := range argv {
+		if strings.Contains(arg, "@sha256") {
+			return true
+		}
+	}
+	return false
+}
+
+// log renders the calls as "pull:<ref>", "list", "inspect", "resolve",
+// "verify", "tag", "create", "start:<id>", "stop:<id>" or "remove:<id>", so
+// order assertions read like the case line. "resolve" is a lookup of the
+// mutable selected tag, "verify" an alias verification: the exact-row
+// `images --no-trunc --format '{{json .}}'` listing the pin reads (a native
+// `repo@sha256:…` lookup is also "verify", the measured decoy that can name
+// the wrong target).
+func (f *testNerdctlPath) log(t *testing.T) []string {
+	t.Helper()
+	calls := f.recorded(t)
+	out := make([]string, 0, len(calls))
+	for _, argv := range calls {
+		if len(argv) == 0 {
+			continue
+		}
+		switch argv[0] {
+		case "pull":
+			out = append(out, "pull:"+argv[1])
+		case "ps":
+			out = append(out, "list")
+		case "tag":
+			out = append(out, "tag")
+		case "images":
+			out = append(out, "verify")
+		case "create":
+			out = append(out, "create")
+		case "start":
+			out = append(out, "start:"+argv[len(argv)-1])
+		case "stop":
+			out = append(out, "stop:"+argv[len(argv)-1])
+		case "rm":
+			out = append(out, "remove:"+argv[len(argv)-1])
+		default:
+			if testNerdctlImageLookup(argv) {
+				if testNerdctlAliasLookup(argv) {
+					out = append(out, "verify")
+				} else {
+					out = append(out, "resolve")
+				}
+				continue
+			}
+			out = append(out, "inspect")
+		}
+	}
+	return out
+}
+
+// count returns how many entries of log equal want.
+func testNerdctlCount(t *testing.T, log []string, want string) int {
+	t.Helper()
+	n := 0
+	for _, entry := range log {
+		if entry == want {
+			n++
+		}
+	}
+	return n
+}
+
+// creates returns every create invocation's argv, in order.
+func (f *testNerdctlPath) createArgvs(t *testing.T) [][]string {
+	t.Helper()
+	var out [][]string
+	for _, argv := range f.recorded(t) {
+		if len(argv) > 0 && argv[0] == "create" {
+			out = append(out, argv)
+		}
+	}
+	return out
+}
+
+// pullArgvs returns every pull invocation's argv, in order.
+func (f *testNerdctlPath) pullArgvs(t *testing.T) [][]string {
+	t.Helper()
+	var out [][]string
+	for _, argv := range f.recorded(t) {
+		if len(argv) > 0 && argv[0] == "pull" {
+			out = append(out, argv)
+		}
+	}
+	return out
+}
+
+// tagArgvs returns every tag invocation's argv, in order.
+func (f *testNerdctlPath) tagArgvs(t *testing.T) [][]string {
+	t.Helper()
+	var out [][]string
+	for _, argv := range f.recorded(t) {
+		if len(argv) > 0 && argv[0] == "tag" {
+			out = append(out, argv)
+		}
+	}
+	return out
+}
+
+// testWantTagAlias asserts the run registered exactly one local alias, `tag
+// <selected :latest> <repo>@sha256:<digest>` — the exact form the pin needs
+// before a digest create.
+func testWantTagAlias(t *testing.T, f *testNerdctlPath, digest string) {
+	t.Helper()
+	tags := f.tagArgvs(t)
+	if want := "tag " + testLatestImage + " " + testRepoRef(digest); len(tags) != 1 || strings.Join(tags[0], " ") != want {
+		t.Fatalf("tag argv %q, want exactly [%s]", tags, want)
+	}
+}
+
+// testWantNoTag asserts the run registered no local alias: an unchanged
+// reuse needs none.
+func testWantNoTag(t *testing.T, f *testNerdctlPath) {
+	t.Helper()
+	if tags := f.tagArgvs(t); len(tags) != 0 {
+		t.Fatalf("the run registered alias argv %q, want none", tags)
+	}
+}
+
+// testWantExactRowsVerify asserts the run's alias verification is the exact
+// local-row listing `images --no-trunc --format '{{json .}}'`, the measured
+// nerdctl 2.4.2 shape whose one JSON Name/Digest element per line names the
+// alias. It must run exactly once, because a second listing would be a second
+// verification of the same pin.
+func testWantExactRowsVerify(t *testing.T, f *testNerdctlPath) {
+	t.Helper()
+	var listings [][]string
+	for _, argv := range f.recorded(t) {
+		if len(argv) > 0 && argv[0] == "images" {
+			listings = append(listings, argv)
+		}
+	}
+	if len(listings) != 1 {
+		t.Fatalf("images listings %q, want exactly one exact-row verification", listings)
+	}
+	argv := listings[0]
+	noTrunc, jsonFormat := false, false
+	for i, arg := range argv {
+		switch {
+		case arg == "--no-trunc":
+			noTrunc = true
+		case arg == "{{json .}}" && i > 0 && argv[i-1] == "--format":
+			jsonFormat = true
+		case arg == "--format={{json .}}":
+			jsonFormat = true
+		}
+	}
+	if !noTrunc || !jsonFormat {
+		t.Fatalf("images argv %q, want --no-trunc and --format '{{json .}}'", argv)
+	}
+}
+
+// testNerdctlCreateImage is the image argument of a create: its last argv
+// element.
+func testNerdctlCreateImage(t *testing.T, argv []string) string {
+	t.Helper()
+	if len(argv) < 2 {
+		t.Fatalf("create argv %q carries no image", argv)
+	}
+	return argv[len(argv)-1]
+}
+
+// testWantNoImplicitPull asserts a create argv carries the separate
+// --pull never pair the job settles, exactly once.
+func testWantNoImplicitPull(t *testing.T, argv []string) {
+	t.Helper()
+	at := -1
+	for i, arg := range argv {
+		if arg == "--pull" || strings.HasPrefix(arg, "--pull=") {
+			if at >= 0 {
+				t.Fatalf("create argv %q carries more than one --pull flag", argv)
+			}
+			at = i
+		}
+	}
+	if at < 0 {
+		t.Fatalf("create argv %q carries no --pull flag; an immutable create must forbid the implicit pull", argv)
+	}
+	if argv[at] != "--pull" || at+1 >= len(argv) || argv[at+1] != "never" {
+		t.Fatalf("create argv %q: want the separate pair --pull never", argv)
+	}
+}
+
+// testNerdctlCreateLabels decodes the -l k=v pairs of a create argv.
+func testNerdctlCreateLabels(t *testing.T, argv []string) map[string]string {
+	t.Helper()
+	labels := map[string]string{}
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] != "-l" {
+			continue
+		}
+		key, value, ok := strings.Cut(argv[i+1], "=")
+		if !ok {
+			t.Fatalf("create label %q is not k=v", argv[i+1])
+		}
+		labels[key] = value
+	}
+	if len(labels) == 0 {
+		t.Fatalf("create argv %q carries no -l label", argv)
+	}
+	return labels
+}
+
+// testNerdctlCreatePort is the host port of a create's -p
+// 127.0.0.1:<port>:8080 publish.
+func testNerdctlCreatePort(t *testing.T, argv []string) int {
+	t.Helper()
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] != "-p" {
+			continue
+		}
+		parts := strings.Split(argv[i+1], ":")
+		if len(parts) != 3 || parts[0] != "127.0.0.1" || parts[2] != "8080" {
+			t.Fatalf("create publish %q, want 127.0.0.1:<port>:8080", argv[i+1])
+		}
+		port, err := strconv.Atoi(parts[1])
+		if err != nil {
+			t.Fatalf("create publish %q: port is not an integer: %v", argv[i+1], err)
+		}
+		return port
+	}
+	t.Fatalf("create argv %q carries no -p publish", argv)
+	return 0
+}
+
+// testWriteNerdctlState writes the record a previous up through the nerdctl
+// backend would have left.
+func testWriteNerdctlState(t *testing.T, path, id, url, version string) {
+	t.Helper()
+	testWriteState(t, path, state.Instance{
+		URL:         url,
+		ContainerID: id,
+		Backend:     "nerdctl",
+		Version:     version,
+		StartedAt:   time.Now().UTC(),
+	})
+}
+
+// TestUpDefaultColdStartPullsLatestOnceAndCreatesByDigest is the M16 cold
+// start: no state and no labelled container. One pull of the fully qualified
+// default, one local target lookup, then a create from `repo@sha256:…` with
+// `--pull never` — never the mutable tag, pull's own digest text or the image
+// config id. stdout is only the URL line; the labels and state version keep
+// the selected `:latest` ref.
+func TestUpDefaultColdStartPullsLatestOnceAndCreatesByDigest(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	f := testStartNerdctl(t, testNerdctlPlan{
+		containerID:     "ctr-1",
+		containerJSON:   testNerdctlContainerJSON(t, "ctr-1", testLatestDigest, testLatestImage, testSettingsSHA256(), true, port),
+		containerDigest: testLatestDigest,
+		mutableDigest:   testLatestDigest,
+		pullStdout:      "latest: Pulling from searxng/searxng\n",
+		pullStderr:      "latest: digest: " + testPullTextDigest + " size: 1234\n",
+	})
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: f.backend})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want only the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+
+	log := f.log(t)
+	if got := testNerdctlCount(t, log, "pull:"+testLatestImage); got != 1 {
+		t.Fatalf("pull calls %v, want exactly one pull of %s", log, testLatestImage)
+	}
+	if pulls := f.pullArgvs(t); len(pulls) != 1 || strings.Join(pulls[0], " ") != "pull "+testLatestImage {
+		t.Fatalf("pull argv %q, want exactly [pull %s]", pulls, testLatestImage)
+	}
+	if got := testNerdctlCount(t, log, "resolve"); got < 1 {
+		t.Fatalf("local target lookups %v, want at least the one refresh resolution", log)
+	}
+	if got := testNerdctlCount(t, log, "create"); got != 1 {
+		t.Fatalf("create calls %v, want exactly one", log)
+	}
+	creates := f.createArgvs(t)
+	if len(creates) != 1 {
+		t.Fatalf("recorded %d creates, want one: %q", len(creates), creates)
+	}
+	if got, want := testNerdctlCreateImage(t, creates[0]), testRepoRef(testLatestDigest); got != want {
+		t.Fatalf("create image %q, want the resolved immutable ref %q", got, want)
+	}
+	testWantNoImplicitPull(t, creates[0])
+	labels := testNerdctlCreateLabels(t, creates[0])
+	if got := labels[testLabelImage]; got != testLatestImage {
+		t.Fatalf("com.blip.image label %q, want the selected ref %q", got, testLatestImage)
+	}
+	if got := labels[testLabelSettings]; got != testSettingsSHA256() {
+		t.Fatalf("settings label %q, want the embedded digest %q", got, testSettingsSHA256())
+	}
+	if got := labels[testLabelOwner]; got != testUidLabel() {
+		t.Fatalf("owner label %q, want %q", got, testUidLabel())
+	}
+
+	// The alias a digest create needs: the exact local tag of the resolved
+	// digest, registered and verified before the create.
+	testWantTagAlias(t, f, testLatestDigest)
+	testWantOrder(t, log, "pull:"+testLatestImage, "resolve", "tag", "verify", "create")
+
+	// The pull's progress and warning text reach stderr verbatim.
+	for _, want := range []string{"latest: Pulling from searxng/searxng", "latest: digest: " + testPullTextDigest} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr %q lacks the pull output %q", stderr, want)
+		}
+	}
+
+	inst, err := state.Load(env.statePath())
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if inst.Backend != "nerdctl" {
+		t.Fatalf("state backend %q, want nerdctl", inst.Backend)
+	}
+	if inst.Version != testLatestImage {
+		t.Fatalf("state version %q, want the selected ref %q", inst.Version, testLatestImage)
+	}
+	if inst.ContainerID != "ctr-1" {
+		t.Fatalf("state container_id %q, want the created ctr-1", inst.ContainerID)
+	}
+	if inst.URL != testUrlFor(port) {
+		t.Fatalf("state url %q, want the published %q", inst.URL, testUrlFor(port))
+	}
+}
+
+// TestUpDefaultColdStartPortRetryPullsOnce is the cold start whose first
+// create loses its port: one pull and one local target lookup cover both
+// attempts, and each attempt creates from the same immutable ref with a
+// fresh loopback port.
+func TestUpDefaultColdStartPortRetryPullsOnce(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	f := testStartNerdctl(t, testNerdctlPlan{
+		containerID:     "ctr-1",
+		containerJSON:   testNerdctlContainerJSON(t, "ctr-1", testLatestDigest, testLatestImage, testSettingsSHA256(), true, port),
+		containerDigest: testLatestDigest,
+		mutableDigest:   testLatestDigest,
+		pullStdout:      "latest: Pulling from searxng/searxng\n",
+		allocFailures:   1,
+	})
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: f.backend})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+
+	log := f.log(t)
+	if got := testNerdctlCount(t, log, "pull:"+testLatestImage); got != 1 {
+		t.Fatalf("pull calls %v, want one pull across the port retry", log)
+	}
+	if got := testNerdctlCount(t, log, "resolve"); got < 1 {
+		t.Fatalf("local target lookups %v, want at least one across the port retry", log)
+	}
+	creates := f.createArgvs(t)
+	if len(creates) != 2 {
+		t.Fatalf("recorded %d creates, want the failed attempt and the retry: %q", len(creates), creates)
+	}
+	first, second := testNerdctlCreatePort(t, creates[0]), testNerdctlCreatePort(t, creates[1])
+	if first == second {
+		t.Fatalf("the retry reused port %d; the two -p ports must differ", first)
+	}
+	for i, argv := range creates {
+		if got, want := testNerdctlCreateImage(t, argv), testRepoRef(testLatestDigest); got != want {
+			t.Fatalf("create %d image %q, want the resolved immutable ref %q", i+1, got, want)
+		}
+		testWantNoImplicitPull(t, argv)
+	}
+	if inst, err := state.Load(env.statePath()); err != nil || inst.ContainerID != "ctr-1" {
+		t.Fatalf("state record after the retried cold start: %+v, %v", inst, err)
+	}
+}
+
+// TestUpDefaultHealthyReusesAfterOneRefresh is the healthy A → A path for the
+// implicit default and the exact explicit default ref: exactly one pull of
+// :latest, the target resolves to the container's own digest, and the run
+// reuses it — same id and URL, no mutation, state and settings bytes
+// untouched.
+//
+// The third row is the measured duplicate answer of nerdctl 2.4.2's native
+// target lookup: the same canonical digest line twice. Identical repeated
+// lines are one unambiguous target, so the refresh still reuses the container
+// with the same one pull and no mutation or rewrite.
+func TestUpDefaultHealthyReusesAfterOneRefresh(t *testing.T) {
+	cases := []struct {
+		name       string
+		image      string // "" = implicit default
+		resolveRaw string // when set, the native target lookup answers this verbatim
+	}{
+		{name: "implicit default"},
+		{name: "explicit exact default", image: testLatestImage},
+		{
+			name:       "duplicate identical target lines",
+			resolveRaw: testLatestDigest + "\n" + testLatestDigest,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testStartHealthz(t)
+			port := testPortOf(t, s)
+			testWriteNerdctlState(t, env.statePath(), "ctr-1", testUrlFor(port), testLatestImage)
+			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+			testAgeFile(t, env.statePath())
+			testAgeFile(t, env.settingsPath())
+			beforeState := testCaptureFile(t, env.statePath())
+			beforeSettings := testCaptureFile(t, env.settingsPath())
+			plan := testNerdctlPlan{
+				listed:          "ctr-1\n",
+				containerID:     "ctr-1",
+				containerJSON:   testNerdctlContainerJSON(t, "ctr-1", testLatestDigest, testLatestImage, testSettingsSHA256(), true, port),
+				containerDigest: testLatestDigest,
+				mutableDigest:   testLatestDigest,
+				pullStdout:      "latest: Pulling from searxng/searxng\n",
+			}
+			plan.useRaw = tc.resolveRaw != ""
+			plan.resolveRaw = tc.resolveRaw
+			f := testStartNerdctl(t, plan)
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: f.backend, Image: tc.image})
+			if code != 0 {
+				t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+			}
+			if stdout != testUrlFor(port)+"\n" {
+				t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+			}
+			log := f.log(t)
+			if got := testNerdctlCount(t, log, "pull:"+testLatestImage); got != 1 {
+				t.Fatalf("pull calls %v, want exactly one :latest refresh", log)
+			}
+			if got := testNerdctlCount(t, log, "resolve"); got < 1 {
+				t.Fatalf("local target lookups %v, want at least the one refresh resolution", log)
+			}
+			for _, op := range []string{"create", "start", "stop", "remove"} {
+				if got := testNerdctlCount(t, log, op); got != 0 {
+					t.Fatalf("healthy reuse ran %d %s calls: %v", got, op, log)
+				}
+			}
+			// Unchanged reuse needs no local alias: the pin happens only when
+			// a container is created.
+			testWantNoTag(t, f)
+			testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+			testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+		})
+	}
+}
+
+// TestUpDefaultMovedTagRecreatesByResolvedDigest is the A → B refresh: the
+// pull and the local target lookup happen before the stop and remove, and the
+// create still uses B even though the tag is retargeted to C before it runs.
+// The next refresh, with the target back at the created container's B,
+// reuses it with one pull and no mutation.
+func TestUpDefaultMovedTagRecreatesByResolvedDigest(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	testWriteNerdctlState(t, env.statePath(), "ctr-1", testUrlFor(port), testLatestImage)
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	newContainer := testNerdctlContainerJSON(t, "ctr-2", testMovedDigest, testLatestImage, testSettingsSHA256(), true, port)
+	f := testStartNerdctl(t, testNerdctlPlan{
+		listed:             "ctr-1\n",
+		containerID:        "ctr-2",
+		containerJSON:      testNerdctlContainerJSON(t, "ctr-1", testLatestDigest, testLatestImage, testSettingsSHA256(), true, port),
+		newContainerJSON:   newContainer,
+		containerDigest:    testLatestDigest,
+		newContainerDigest: testMovedDigest,
+		mutableDigest:      testMovedDigest,
+		mutableRetarget:    testRetargetDigest,
+		pullStdout:         "latest: Pulling from searxng/searxng\n",
+	})
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: f.backend})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+
+	log := f.log(t)
+	if got := testNerdctlCount(t, log, "pull:"+testLatestImage); got != 1 {
+		t.Fatalf("pull calls %v, want exactly one refresh", log)
+	}
+	testWantOrder(t, log, "pull:"+testLatestImage, "resolve", "tag", "verify", "stop:ctr-1", "remove:ctr-1", "create")
+	testWantTagAlias(t, f, testMovedDigest)
+	creates := f.createArgvs(t)
+	if len(creates) != 1 {
+		t.Fatalf("recorded %d creates, want one: %q", len(creates), creates)
+	}
+	if got, want := testNerdctlCreateImage(t, creates[0]), testRepoRef(testMovedDigest); got != want {
+		t.Fatalf("create image %q, want the first resolved target %q, not the second %q", got, want, testRepoRef(testRetargetDigest))
+	}
+	testWantNoImplicitPull(t, creates[0])
+	if got := testNerdctlCreateLabels(t, creates[0])[testLabelImage]; got != testLatestImage {
+		t.Fatalf("recreated image label %q, want the selected ref %q", got, testLatestImage)
+	}
+	inst, err := state.Load(env.statePath())
+	if err != nil {
+		t.Fatalf("load state after the recreate: %v", err)
+	}
+	if inst.ContainerID != "ctr-2" || inst.Version != testLatestImage {
+		t.Fatalf("state %+v, want container ctr-2 and version %s", inst, testLatestImage)
+	}
+
+	// Phase two: the container now runs B and the tag resolves to B, so the
+	// next refresh reuses it.
+	f.write(t, testNerdctlPlan{
+		listed:          "ctr-2\n",
+		containerID:     "ctr-2",
+		containerJSON:   testNerdctlContainerJSON(t, "ctr-2", testMovedDigest, testLatestImage, testSettingsSHA256(), true, port),
+		containerDigest: testMovedDigest,
+		mutableDigest:   testMovedDigest,
+		pullStdout:      "latest: Pulling from searxng/searxng\n",
+	})
+	beforeState := testCaptureFile(t, env.statePath())
+	beforeSettings := testCaptureFile(t, env.settingsPath())
+	phaseTwo := len(f.log(t))
+	code, stdout, stderr = testRunUp(t, UpOptions{Backend: f.backend})
+	if code != 0 {
+		t.Fatalf("reuse refresh: exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("reuse refresh stdout %q, want %q", stdout, testUrlFor(port)+"\n")
+	}
+	reuse := f.log(t)[phaseTwo:]
+	if got := testNerdctlCount(t, reuse, "pull:"+testLatestImage); got != 1 {
+		t.Fatalf("reuse pull calls %v, want the run's one refresh", reuse)
+	}
+	for _, op := range []string{"create", "start", "stop", "remove"} {
+		if got := testNerdctlCount(t, reuse, op); got != 0 {
+			t.Fatalf("reuse ran %d %s calls: %v", got, op, reuse)
+		}
+	}
+	if got := testNerdctlCount(t, reuse, "tag"); got != 0 {
+		t.Fatalf("the reuse refresh registered %d aliases: %v", got, reuse)
+	}
+	if inst, err := state.Load(env.statePath()); err != nil || inst.ContainerID != "ctr-2" {
+		t.Fatalf("state after reuse: %+v, %v; want the created ctr-2", inst, err)
+	}
+	testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+	testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+}
+
+// TestUpDefaultLegacyDatedMigratesThenReuses is the legacy dated container:
+// a default up refreshes, sees a different digest and migrates even though
+// settings unchanged; the following refresh against the unchanged latest
+// target reuses the replacement.
+func TestUpDefaultLegacyDatedMigratesThenReuses(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	testWriteNerdctlState(t, env.statePath(), "ctr-1", testUrlFor(port), testDatedImage)
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	testAgeFile(t, env.settingsPath())
+	newContainer := testNerdctlContainerJSON(t, "ctr-2", testLatestDigest, testLatestImage, testSettingsSHA256(), true, port)
+	f := testStartNerdctl(t, testNerdctlPlan{
+		listed:             "ctr-1\n",
+		containerID:        "ctr-2",
+		containerJSON:      testNerdctlContainerJSON(t, "ctr-1", testDatedDigest, testDatedImage, testSettingsSHA256(), true, port),
+		newContainerJSON:   newContainer,
+		containerDigest:    testDatedDigest,
+		newContainerDigest: testLatestDigest,
+		mutableDigest:      testLatestDigest,
+		pullStdout:         "latest: Pulling from searxng/searxng\n",
+	})
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: f.backend})
+	if code != 0 {
+		t.Fatalf("migration: exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("migration stdout %q, want %q", stdout, testUrlFor(port)+"\n")
+	}
+	log := f.log(t)
+	if got := testNerdctlCount(t, log, "pull:"+testLatestImage); got != 1 {
+		t.Fatalf("pull calls %v, want exactly one refresh", log)
+	}
+	testWantOrder(t, log, "pull:"+testLatestImage, "resolve", "tag", "verify", "stop:ctr-1", "remove:ctr-1", "create")
+	testWantTagAlias(t, f, testLatestDigest)
+	creates := f.createArgvs(t)
+	if len(creates) != 1 {
+		t.Fatalf("recorded %d creates, want one: %q", len(creates), creates)
+	}
+	if got, want := testNerdctlCreateImage(t, creates[0]), testRepoRef(testLatestDigest); got != want {
+		t.Fatalf("migration create image %q, want %q", got, want)
+	}
+	labels := testNerdctlCreateLabels(t, creates[0])
+	if got := labels[testLabelImage]; got != testLatestImage {
+		t.Fatalf("migrated image label %q, want %q", got, testLatestImage)
+	}
+	inst, err := state.Load(env.statePath())
+	if err != nil {
+		t.Fatalf("load state after migration: %v", err)
+	}
+	if inst.ContainerID != "ctr-2" || inst.Version != testLatestImage {
+		t.Fatalf("state %+v, want container ctr-2 and version %s", inst, testLatestImage)
+	}
+
+	f.write(t, testNerdctlPlan{
+		listed:          "ctr-2\n",
+		containerID:     "ctr-2",
+		containerJSON:   testNerdctlContainerJSON(t, "ctr-2", testLatestDigest, testLatestImage, testSettingsSHA256(), true, port),
+		containerDigest: testLatestDigest,
+		mutableDigest:   testLatestDigest,
+		pullStdout:      "latest: Pulling from searxng/searxng\n",
+	})
+	beforeState := testCaptureFile(t, env.statePath())
+	beforeSettings := testCaptureFile(t, env.settingsPath())
+	phaseTwo := len(f.log(t))
+	code, stdout, stderr = testRunUp(t, UpOptions{Backend: f.backend})
+	if code != 0 {
+		t.Fatalf("reuse: exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("reuse stdout %q, want %q", stdout, testUrlFor(port)+"\n")
+	}
+	reuse := f.log(t)[phaseTwo:]
+	if got := testNerdctlCount(t, reuse, "pull:"+testLatestImage); got != 1 {
+		t.Fatalf("reuse pull calls %v, want the run's one refresh", reuse)
+	}
+	for _, op := range []string{"create", "start", "stop", "remove"} {
+		if got := testNerdctlCount(t, reuse, op); got != 0 {
+			t.Fatalf("reuse ran %d %s calls: %v", got, op, reuse)
+		}
+	}
+	if got := testNerdctlCount(t, reuse, "tag"); got != 0 {
+		t.Fatalf("the reuse refresh registered %d aliases: %v", got, reuse)
+	}
+	if inst, err := state.Load(env.statePath()); err != nil || inst.ContainerID != "ctr-2" {
+		t.Fatalf("state after reuse: %+v, %v; want the migrated ctr-2", inst, err)
+	}
+	testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+	testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+}
+
+// TestUpDefaultRefreshFailureKeepsInstance is the failure table of the
+// default refresh: a failed pull, or a successful pull whose local target is
+// missing, malformed or cannot be resolved, is exit 4 pull_failed with empty
+// stdout. The recorded healthy container, its settings and its state record
+// are untouched — no stop, remove or create runs.
+func TestUpDefaultRefreshFailureKeepsInstance(t *testing.T) {
+	cases := []struct {
+		name   string
+		detail string // the pull's stderr text the error message must carry
+		plan   testNerdctlPlan
+	}{
+		{
+			name:   "pull fails",
+			detail: "manifest unknown",
+			plan: testNerdctlPlan{
+				pullExit:      1,
+				pullStderr:    "Error response from daemon: manifest unknown\n",
+				mutableDigest: testLatestDigest,
+				containerJSON: "",
+			},
+		},
+		{
+			name: "local target missing",
+			plan: testNerdctlPlan{
+				pullStdout:    "latest: Pulling from searxng/searxng\n",
+				useRaw:        true,
+				resolveRaw:    "",
+				mutableDigest: testLatestDigest,
+			},
+		},
+		{
+			name: "local target malformed",
+			plan: testNerdctlPlan{
+				pullStdout:    "latest: Pulling from searxng/searxng\n",
+				useRaw:        true,
+				resolveRaw:    "not-a-digest",
+				mutableDigest: testLatestDigest,
+			},
+		},
+		{
+			// Two different valid digest lines are ambiguous: the refresh
+			// cannot say which target the tag names, so it keeps the instance
+			// and fails pull_failed like any other unresolvable target.
+			name: "local target two different digests",
+			plan: testNerdctlPlan{
+				pullStdout:    "latest: Pulling from searxng/searxng\n",
+				useRaw:        true,
+				resolveRaw:    testLatestDigest + "\n" + testMovedDigest,
+				mutableDigest: testLatestDigest,
+			},
+		},
+		{
+			name: "local target unresolvable",
+			plan: testNerdctlPlan{
+				pullStdout:    "latest: Pulling from searxng/searxng\n",
+				resolveExit:   1,
+				resolveStderr: "time=\"2026-12-05T12:00:00-05:00\" level=fatal msg=\"no such object: docker.io/searxng/searxng:latest\"\n",
+				mutableDigest: testLatestDigest,
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testStartHealthz(t)
+			port := testPortOf(t, s)
+			testWriteNerdctlState(t, env.statePath(), "ctr-1", testUrlFor(port), testLatestImage)
+			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+			testAgeFile(t, env.statePath())
+			testAgeFile(t, env.settingsPath())
+			beforeState := testCaptureFile(t, env.statePath())
+			beforeSettings := testCaptureFile(t, env.settingsPath())
+			plan := tc.plan
+			plan.listed = "ctr-1\n"
+			plan.containerID = "ctr-1"
+			plan.containerDigest = testLatestDigest
+			if plan.containerJSON == "" {
+				plan.containerJSON = testNerdctlContainerJSON(t, "ctr-1", testLatestDigest, testLatestImage, testSettingsSHA256(), true, port)
+			}
+			f := testStartNerdctl(t, plan)
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: f.backend})
+			message := testWantFailure(t, code, stdout, stderr, 4, "pull_failed")
+			if tc.detail != "" && !strings.Contains(message, tc.detail) {
+				t.Fatalf("pull_failed message %q does not carry the pull's stderr %q", message, tc.detail)
+			}
+			log := f.log(t)
+			if got := testNerdctlCount(t, log, "pull:"+testLatestImage); got != 1 {
+				t.Fatalf("pull calls %v, want the one attempted refresh", log)
+			}
+			for _, op := range []string{"create", "start", "stop", "remove", "tag"} {
+				if got := testNerdctlCount(t, log, op); got != 0 {
+					t.Fatalf("the refused refresh ran %d %s calls: %v", got, op, log)
+				}
+			}
+			testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+			testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+		})
+	}
+}
+
+// TestUpDefaultPinFailureKeepsInstance is the failure table of the pin a
+// create needs: the refresh pulled and resolved B, and the local alias
+// `repo@sha256:B` either cannot be registered or is not verified by the exact
+// `images --no-trunc --format '{{json .}}'` row. In the wrong-row case the
+// native `image inspect repo@B` still answers B — the measured decoy that
+// reports the tag's own target — so only the exact-row listing can catch the
+// disagreement. Either way the run is exit 4 pull_failed before anything is
+// destroyed — the recorded healthy container, its settings and its state
+// record are untouched. The alias is registered from the resolved digest,
+// never from the retargeted tag.
+func TestUpDefaultPinFailureKeepsInstance(t *testing.T) {
+	cases := []struct {
+		name   string
+		detail string // text the failure message must carry
+		verify bool   // the run reaches the alias verification
+		plan   testNerdctlPlan
+	}{
+		{
+			name:   "alias registration fails",
+			detail: "content digest " + testMovedDigest + ": not found",
+			plan: testNerdctlPlan{
+				mutableDigest: testMovedDigest,
+				tagExit:       1,
+				tagStderr:     testTagFailure,
+			},
+		},
+		{
+			name:   "exact alias row names another digest",
+			verify: true,
+			plan: testNerdctlPlan{
+				mutableDigest:  testMovedDigest,
+				exactRowDigest: testRetargetDigest,
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testStartHealthz(t)
+			port := testPortOf(t, s)
+			testWriteNerdctlState(t, env.statePath(), "ctr-1", testUrlFor(port), testLatestImage)
+			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+			testAgeFile(t, env.statePath())
+			testAgeFile(t, env.settingsPath())
+			beforeState := testCaptureFile(t, env.statePath())
+			beforeSettings := testCaptureFile(t, env.settingsPath())
+			plan := tc.plan
+			plan.listed = "ctr-1\n"
+			plan.containerID = "ctr-2"
+			plan.containerJSON = testNerdctlContainerJSON(t, "ctr-1", testLatestDigest, testLatestImage, testSettingsSHA256(), true, port)
+			plan.newContainerJSON = testNerdctlContainerJSON(t, "ctr-2", testMovedDigest, testLatestImage, testSettingsSHA256(), true, port)
+			plan.containerDigest = testLatestDigest
+			plan.newContainerDigest = testMovedDigest
+			plan.pullStdout = "latest: Pulling from searxng/searxng\n"
+			f := testStartNerdctl(t, plan)
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: f.backend})
+			message := testWantFailure(t, code, stdout, stderr, 4, "pull_failed")
+			if tc.detail != "" && !strings.Contains(message, tc.detail) {
+				t.Fatalf("pull_failed message %q does not carry the tag's stderr %q", message, tc.detail)
+			}
+			log := f.log(t)
+			if got := testNerdctlCount(t, log, "pull:"+testLatestImage); got != 1 {
+				t.Fatalf("pull calls %v, want the one refresh", log)
+			}
+			// The alias is registered from the digest the refresh resolved (B),
+			// before anything is destroyed; the retargeted tag (C) never names
+			// it.
+			testWantTagAlias(t, f, testMovedDigest)
+			if tc.verify {
+				testWantOrder(t, log, "pull:"+testLatestImage, "resolve", "tag", "verify")
+				if got := testNerdctlCount(t, log, "verify"); got != 1 {
+					t.Fatalf("alias verifications %v, want exactly one", log)
+				}
+				testWantExactRowsVerify(t, f)
+			} else {
+				testWantOrder(t, log, "pull:"+testLatestImage, "resolve", "tag")
+			}
+			for _, op := range []string{"create", "start", "stop", "remove"} {
+				if got := testNerdctlCount(t, log, op); got != 0 {
+					t.Fatalf("the refused pin ran %d %s calls: %v", got, op, log)
+				}
+			}
+			testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+			testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+		})
+	}
+}
+
+// TestUpDefaultSettingsMismatchRecreatesAfterOneRefresh: the settings digest
+// disagrees while the ref and the pulled digest match. One refresh, then the
+// existing recreate path: the settings file is still the old bytes at the
+// pull, stop and remove and carries the embedded bytes at create — provisioned
+// only after the old container is gone.
+func TestUpDefaultSettingsMismatchRecreatesAfterOneRefresh(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	testWriteNerdctlState(t, env.statePath(), "ctr-1", testUrlFor(port), testLatestImage)
+	testWriteFile(t, env.settingsPath(), []byte("use_default_settings: false\n"), 0o644)
+	testAgeFile(t, env.settingsPath())
+	before := testCaptureFile(t, env.settingsPath())
+	// The seeded container's settings label is the wrong digest, so the only
+	// disagreement the run can act on is the settings digest.
+	f := testStartNerdctl(t, testNerdctlPlan{
+		listed:             "ctr-1\n",
+		containerID:        "ctr-2",
+		containerJSON:      testNerdctlContainerJSON(t, "ctr-1", testLatestDigest, testLatestImage, strings.Repeat("0", 64), true, port),
+		newContainerJSON:   testNerdctlContainerJSON(t, "ctr-2", testLatestDigest, testLatestImage, testSettingsSHA256(), true, port),
+		containerDigest:    testLatestDigest,
+		newContainerDigest: testLatestDigest,
+		mutableDigest:      testLatestDigest,
+		pullStdout:         "latest: Pulling from searxng/searxng\n",
+	})
+	images, ok := f.backend.(runtime.ImageBackend)
+	if !ok {
+		t.Fatalf("the PATH backend %T does not expose the image surface", f.backend)
+	}
+	// The settings observer wraps only the narrower Backend, so the default
+	// refresh's image operations are delegated explicitly to the same PATH
+	// backend rather than reached through an embedded-interface fallback.
+	observed := &struct {
+		*testObserveBackend
+		runtime.ImageBackend
+	}{
+		testObserveBackend: &testObserveBackend{Backend: f.backend, settingsPath: env.settingsPath()},
+		ImageBackend:       images,
+	}
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: observed})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+	log := f.log(t)
+	if got := testNerdctlCount(t, log, "pull:"+testLatestImage); got != 1 {
+		t.Fatalf("pull calls %v, want exactly one refresh", log)
+	}
+	testWantOrder(t, log, "pull:"+testLatestImage, "resolve", "tag", "verify", "stop:ctr-1", "remove:ctr-1", "create")
+	for _, op := range []string{"pull", "stop", "remove"} {
+		testWantSameFile(t, "settings file at "+op, observed.settingsAt(t, op), before, 0o644)
+	}
+	testWantTagAlias(t, f, testLatestDigest)
+	atCreate := observed.settingsAt(t, "create")
+	if !bytes.Equal(atCreate.data, testEmbeddedSettings) {
+		t.Fatalf("settings bind source at create %q, want the embedded bytes", atCreate.data)
+	}
+	creates := f.createArgvs(t)
+	if len(creates) != 1 {
+		t.Fatalf("recorded %d creates, want one", len(creates))
+	}
+	if got, want := testNerdctlCreateImage(t, creates[0]), testRepoRef(testLatestDigest); got != want {
+		t.Fatalf("create image %q, want %q", got, want)
+	}
+}
+
+// TestUpDefaultStoppedRecreatesAfterOneRefresh: the labels, ref and digest all
+// agree but the container is stopped. One refresh, then the existing recreate
+// path — the refresh is not repeated for the create.
+func TestUpDefaultStoppedRecreatesAfterOneRefresh(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	testWriteNerdctlState(t, env.statePath(), "ctr-1", testUrlFor(port), testLatestImage)
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	// The recorded container is stopped and publishes no port.
+	f := testStartNerdctl(t, testNerdctlPlan{
+		listed:             "ctr-1\n",
+		containerID:        "ctr-2",
+		containerJSON:      testNerdctlContainerJSON(t, "ctr-1", testLatestDigest, testLatestImage, testSettingsSHA256(), false, 0),
+		newContainerJSON:   testNerdctlContainerJSON(t, "ctr-2", testLatestDigest, testLatestImage, testSettingsSHA256(), true, port),
+		containerDigest:    testLatestDigest,
+		newContainerDigest: testLatestDigest,
+		mutableDigest:      testLatestDigest,
+		pullStdout:         "latest: Pulling from searxng/searxng\n",
+	})
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: f.backend})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want %q", stdout, testUrlFor(port)+"\n")
+	}
+	log := f.log(t)
+	if got := testNerdctlCount(t, log, "pull:"+testLatestImage); got != 1 {
+		t.Fatalf("pull calls %v, want exactly one refresh", log)
+	}
+	testWantOrder(t, log, "pull:"+testLatestImage, "resolve", "tag", "verify", "stop:ctr-1", "remove:ctr-1", "create")
+	testWantTagAlias(t, f, testLatestDigest)
+	creates := f.createArgvs(t)
+	if len(creates) != 1 {
+		t.Fatalf("recorded %d creates, want one", len(creates))
+	}
+	if got, want := testNerdctlCreateImage(t, creates[0]), testRepoRef(testLatestDigest); got != want {
+		t.Fatalf("create image %q, want %q", got, want)
+	}
+}
+
+// TestUpDefaultReadinessFailureRecreatesAfterOneRefresh: a running container
+// whose digest matches but whose /healthz never answers is recreated after the
+// same single refresh. The caller's context stays live well past the 30 s
+// readiness ceiling, so the failure is the ordinary ceiling, not cancellation;
+// the replacement publishes a distinct loopback port that does answer, and the
+// run ends normally with the replacement's URL line and state record. No
+// second pull happens for the create.
+func TestUpDefaultReadinessFailureRecreatesAfterOneRefresh(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	unhealthy := testutil.Start(t)
+	var trace testTrace
+	unhealthy.Respond(func(w http.ResponseWriter, r *http.Request) {
+		trace.record(r)
+		w.WriteHeader(500)
+	})
+	oldPort := testPortOf(t, unhealthy)
+	healthy := testStartHealthz(t)
+	newPort := testPortOf(t, healthy)
+	if oldPort == newPort {
+		t.Fatalf("the unhealthy and healthy servers share port %d; the replacement port must be distinct", newPort)
+	}
+	testWriteNerdctlState(t, env.statePath(), "ctr-1", testUrlFor(oldPort), testLatestImage)
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	f := testStartNerdctl(t, testNerdctlPlan{
+		listed:             "ctr-1\n",
+		containerID:        "ctr-2",
+		containerJSON:      testNerdctlContainerJSON(t, "ctr-1", testLatestDigest, testLatestImage, testSettingsSHA256(), true, oldPort),
+		newContainerJSON:   testNerdctlContainerJSON(t, "ctr-2", testLatestDigest, testLatestImage, testSettingsSHA256(), true, newPort),
+		containerDigest:    testLatestDigest,
+		newContainerDigest: testLatestDigest,
+		mutableDigest:      testLatestDigest,
+		pullStdout:         "latest: Pulling from searxng/searxng\n",
+	})
+
+	const callerBudget = 45 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), callerBudget)
+	defer cancel()
+	var out, errb bytes.Buffer
+	began := time.Now()
+	code := Up(ctx, UpOptions{Backend: f.backend}, &out, &errb)
+	elapsed := time.Since(began)
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, errb.String())
+	}
+	if got, want := out.String(), testUrlFor(newPort)+"\n"; got != want {
+		t.Fatalf("stdout %q, want the replacement's URL line %q", got, want)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("caller context ended with %v after %v, want the %v readiness ceiling to have failed the old container while the caller stayed live", ctx.Err(), elapsed, callerBudget)
+	}
+	if elapsed < healthzCeiling-time.Second {
+		t.Fatalf("up returned after %v, want the %v readiness ceiling to bound the unhealthy container", elapsed, healthzCeiling)
+	}
+	if got := trace.healthzAttempts(); got < 1 {
+		t.Fatalf("the unhealthy server saw %d /healthz requests, want the readiness poll", got)
+	}
+
+	log := f.log(t)
+	if got := testNerdctlCount(t, log, "pull:"+testLatestImage); got != 1 {
+		t.Fatalf("pull calls %v, want exactly one refresh across the recreate", log)
+	}
+	testWantOrder(t, log, "pull:"+testLatestImage, "resolve", "tag", "verify", "stop:ctr-1", "remove:ctr-1", "create", "start:ctr-2")
+	testWantTagAlias(t, f, testLatestDigest)
+	inst, err := state.Load(env.statePath())
+	if err != nil {
+		t.Fatalf("load the state after the recreation: %v", err)
+	}
+	if inst.ContainerID != "ctr-2" || inst.URL != testUrlFor(newPort) || inst.Version != testLatestImage {
+		t.Fatalf("state %+v, want container ctr-2 at the replacement URL %q and version %s", inst, testUrlFor(newPort), testLatestImage)
+	}
+}
+
+// TestUpDefaultColdCreatedDigestMismatchFailsStart: the exact
+// `repo@<digest>` row verifies the alias the create names, but the container
+// the create actually makes runs another target. The created container's
+// identity is read before it is started, so the wrong container is never
+// started: exit 4 start_failed, the created container cleaned up, no URL line
+// and no state record.
+func TestUpDefaultColdCreatedDigestMismatchFailsStart(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	f := testStartNerdctl(t, testNerdctlPlan{
+		containerID:        "ctr-1",
+		newContainerJSON:   testNerdctlContainerJSON(t, "ctr-1", testRetargetDigest, testLatestImage, testSettingsSHA256(), true, port),
+		newContainerDigest: testRetargetDigest,
+		mutableDigest:      testMovedDigest,
+		pullStdout:         "latest: Pulling from searxng/searxng\n",
+	})
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: f.backend})
+	testWantFailure(t, code, stdout, stderr, 4, "start_failed")
+
+	// The refresh registered and verified the exact alias row, and the create
+	// named the digest that row verified while the container it made runs
+	// another target.
+	log := f.log(t)
+	if got := testNerdctlCount(t, log, "pull:"+testLatestImage); got != 1 {
+		t.Fatalf("pull calls %v, want the cold start's one pull", log)
+	}
+	if got := testNerdctlCount(t, log, "resolve"); got < 1 {
+		t.Fatalf("local target lookups %v, want at least the one refresh resolution", log)
+	}
+	testWantTagAlias(t, f, testMovedDigest)
+	testWantExactRowsVerify(t, f)
+	testWantOrder(t, log, "pull:"+testLatestImage, "resolve", "tag", "verify", "create")
+	creates := f.createArgvs(t)
+	if len(creates) != 1 {
+		t.Fatalf("recorded %d creates, want one: %q", len(creates), creates)
+	}
+	if got, want := testNerdctlCreateImage(t, creates[0]), testRepoRef(testMovedDigest); got != want {
+		t.Fatalf("create image %q, want the verified immutable ref %q", got, want)
+	}
+	for _, entry := range log {
+		if strings.HasPrefix(entry, "start:") {
+			t.Fatalf("call log %v starts a container, want none: the created digest never matched the pulled one", log)
+		}
+	}
+	if got := testNerdctlCount(t, log, "remove:ctr-1"); got != 1 {
+		t.Fatalf("call log %v removes ctr-1 %d times, want the created container cleaned up", log, got)
+	}
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s exists after a failed cold start (stat err %v)", env.statePath(), err)
+	}
+}
+
+// TestUpDefaultCallerCancellationDuringReadinessKeepsContainer: a running
+// container whose digest matches is polled at least once for /healthz, then
+// the caller's deadline ends. Caller cancellation is not a failed readiness:
+// the run must not stop, remove or replace the recorded container on a dead
+// context. The cancellation contract's exit is 4 pull_failed, with the
+// running container and its state and settings bytes untouched.
+func TestUpDefaultCallerCancellationDuringReadinessKeepsContainer(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	var trace testTrace
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		trace.record(r)
+		w.WriteHeader(500)
+	})
+	port := testPortOf(t, s)
+	testWriteNerdctlState(t, env.statePath(), "ctr-1", testUrlFor(port), testLatestImage)
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	testAgeFile(t, env.statePath())
+	testAgeFile(t, env.settingsPath())
+	beforeState := testCaptureFile(t, env.statePath())
+	beforeSettings := testCaptureFile(t, env.settingsPath())
+	f := testStartNerdctl(t, testNerdctlPlan{
+		listed:             "ctr-1\n",
+		containerID:        "ctr-2",
+		containerJSON:      testNerdctlContainerJSON(t, "ctr-1", testLatestDigest, testLatestImage, testSettingsSHA256(), true, port),
+		newContainerJSON:   testNerdctlContainerJSON(t, "ctr-2", testLatestDigest, testLatestImage, testSettingsSHA256(), true, port),
+		containerDigest:    testLatestDigest,
+		newContainerDigest: testLatestDigest,
+		mutableDigest:      testLatestDigest,
+		pullStdout:         "latest: Pulling from searxng/searxng\n",
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var out, errb bytes.Buffer
+	code := Up(ctx, UpOptions{Backend: f.backend}, &out, &errb)
+
+	// The fixture's facts, measured before the contract: the healthz poll ran
+	// at least once and then the caller's deadline ended it.
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("caller context ended with %v, want the deadline to have passed", ctx.Err())
+	}
+	if got := trace.healthzAttempts(); got < 1 {
+		t.Fatalf("the healthz server saw %d requests, want at least one before the caller deadline", got)
+	}
+
+	log := f.log(t)
+	for _, op := range []string{"create", "start", "stop", "remove"} {
+		for _, entry := range log {
+			if entry == op || strings.HasPrefix(entry, op+":") {
+				t.Fatalf("call log %v carries a %s call, want no destructive op on a cancelled context", log, op)
+			}
+		}
+	}
+	testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+	testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+
+	testWantFailure(t, code, out.String(), errb.String(), 4, "pull_failed")
+}
+
+// TestUpExplicitRefsPullOnlyTheSelectedRef is the green pin the M16 change
+// must not disturb: a dated tag or an immutable digest selected with --image
+// is pulled once at cold start, created as the selected ref, and never
+// refreshed on a healthy repeat — :latest is never touched.
+func TestUpExplicitRefsPullOnlyTheSelectedRef(t *testing.T) {
+	cases := []struct {
+		name string
+		ref  string
+	}{
+		{name: "dated tag", ref: testDatedImage},
+		{name: "immutable digest", ref: testRepoRef(testLatestDigest)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testStartHealthz(t)
+			port := testPortOf(t, s)
+			fake := &runtime.Fake{}
+			fake.Publish(port)
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake, Image: tc.ref})
+			if code != 0 {
+				t.Fatalf("cold start: exit %d, want 0; stderr %q", code, stderr)
+			}
+			if stdout != testUrlFor(port)+"\n" {
+				t.Fatalf("cold start stdout %q, want %q", stdout, testUrlFor(port)+"\n")
+			}
+			if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != tc.ref {
+				t.Fatalf("pulled %v, want exactly the selected ref %q", pulled, tc.ref)
+			}
+			created := testOnlyLabelled(t, fake)
+			container, err := fake.Inspect(context.Background(), created)
+			if err != nil {
+				t.Fatalf("inspect the created container: %v", err)
+			}
+			if got := container.Labels[testLabelImage]; got != tc.ref {
+				t.Fatalf("image label %q, want the selected ref %q", got, tc.ref)
+			}
+			inst, err := state.Load(env.statePath())
+			if err != nil {
+				t.Fatalf("load state: %v", err)
+			}
+			if inst.Version != tc.ref {
+				t.Fatalf("state version %q, want the selected ref %q", inst.Version, tc.ref)
+			}
+			testAgeFile(t, env.statePath())
+			testAgeFile(t, env.settingsPath())
+			beforeState := testCaptureFile(t, env.statePath())
+			beforeSettings := testCaptureFile(t, env.settingsPath())
+			afterColdStart := len(fake.Calls())
+
+			code, stdout, stderr = testRunUp(t, UpOptions{Backend: fake, Image: tc.ref})
+			if code != 0 {
+				t.Fatalf("healthy repeat: exit %d, want 0; stderr %q", code, stderr)
+			}
+			if stdout != testUrlFor(port)+"\n" {
+				t.Fatalf("healthy repeat stdout %q, want %q", stdout, testUrlFor(port)+"\n")
+			}
+			if pulled := fake.Pulled(); len(pulled) != 1 {
+				t.Fatalf("pulled %v after the healthy repeat, want no second pull and never :latest", pulled)
+			}
+			repeatCalls := fake.Calls()[afterColdStart:]
+			if got := testMutations(repeatCalls); len(got) != 0 {
+				t.Fatalf("the healthy repeat mutated: %v", got)
+			}
+			for _, call := range repeatCalls {
+				if call.Op != "list" && call.Op != "inspect" {
+					t.Fatalf("the healthy repeat ran a %s call, want list and inspect only", call.Op)
+				}
+			}
+			testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+			testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+		})
 	}
 }

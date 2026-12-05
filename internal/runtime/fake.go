@@ -9,6 +9,8 @@ package runtime
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"strings"
@@ -39,7 +41,8 @@ type Fake struct {
 	mu         sync.Mutex
 	containers map[string]Container
 	env        map[string]map[string]string
-	order      []string // ids in seed/create order, so listing is stable
+	images     map[string]string // ref -> local repository target digest
+	order      []string          // ids in seed/create order, so listing is stable
 	pending    map[string]int
 	pulled     []string
 	calls      []Call
@@ -61,6 +64,9 @@ func (f *Fake) Seed(container Container) {
 	f.init()
 	if _, exists := f.containers[container.ID]; !exists {
 		f.order = append(f.order, container.ID)
+	}
+	if container.ImageDigest == "" && container.Image != "" {
+		container.ImageDigest = f.knownDigest(container.Image)
 	}
 	f.containers[container.ID] = copyContainer(container)
 }
@@ -206,18 +212,82 @@ func (f *Fake) resolvePrefix(id string) (string, bool) {
 
 // Pull records the ref, reports success and writes a progress line to the
 // writer, so the instance flow's pull progress (task 3 pins it on stderr) is
-// observable through the Fake. A nil writer is fine.
+// observable through the Fake. A nil writer is fine. The pulled ref gains a
+// stable local target digest, the value ResolveDigest answers afterwards.
 func (f *Fake) Pull(_ context.Context, image string, progress io.Writer) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.record(Call{Op: "pull", Image: image}); err != nil {
 		return err
 	}
+	f.init()
 	f.pulled = append(f.pulled, image)
+	if _, ok := f.images[image]; !ok {
+		f.images[image] = fakeDigestOf(image)
+	}
 	if progress != nil {
 		if _, err := fmt.Fprintf(progress, "Pulling %s\n", image); err != nil {
 			return fmt.Errorf("fake: pull %s: write progress: %w", image, err)
 		}
+	}
+	return nil
+}
+
+// ResolveDigest returns the stored local repository target digest for ref. A
+// ref that already names a digest resolves to exactly that digest (nerdctl's
+// native answer); otherwise only a ref the local store actually holds — one an
+// earlier Pull or Tag recorded — resolves. An unknown ref is NotFound, the
+// same way the real store refuses it, instead of inventing an identity.
+func (f *Fake) ResolveDigest(_ context.Context, ref string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.record(Call{Op: "image", Image: ref}); err != nil {
+		return "", err
+	}
+	f.init()
+	if digest, ok := f.images[ref]; ok {
+		return digest, nil
+	}
+	if _, digest, ok := strings.Cut(ref, "@sha256:"); ok {
+		return "sha256:" + digest, nil
+	}
+	return "", f.notFound("image", ref)
+}
+
+// Tag registers target as a local alias of source, as nerdctl's tag does: the
+// exact target ref is what the alias verification looks up, and it resolves to
+// the source's stored local target digest.
+func (f *Fake) Tag(_ context.Context, source, target string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.record(Call{Op: "tag", Image: source}); err != nil {
+		return err
+	}
+	f.init()
+	sourceDigest, ok := f.images[source]
+	if !ok {
+		return f.notFound("tag", source)
+	}
+	f.images[target] = sourceDigest
+	return nil
+}
+
+// VerifyAlias checks the exact local alias by its full name: only a ref a Tag
+// or Pull actually stored answers at all, and it must resolve to digest. An
+// absent or mismatched alias is an error, never a derived stand-in identity.
+func (f *Fake) VerifyAlias(_ context.Context, alias, digest string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.record(Call{Op: "verify", Image: alias}); err != nil {
+		return err
+	}
+	f.init()
+	stored, ok := f.images[alias]
+	if !ok {
+		return f.notFound("image", alias)
+	}
+	if stored != digest {
+		return fmt.Errorf("fake: image %s resolves to %s, not %s", alias, stored, digest)
 	}
 	return nil
 }
@@ -251,12 +321,13 @@ func (f *Fake) Create(_ context.Context, spec Spec) (string, error) {
 	f.nextID++
 
 	container := Container{
-		ID:       id,
-		Name:     spec.Name,
-		Image:    spec.Image,
-		Labels:   spec.Labels,
-		Running:  false,
-		HostPort: spec.HostPort,
+		ID:          id,
+		Name:        spec.Name,
+		Image:       spec.Image,
+		ImageDigest: f.knownDigest(spec.Image),
+		Labels:      spec.Labels,
+		Running:     false,
+		HostPort:    spec.HostPort,
 	}
 	if spec.HostPort == 0 {
 		if f.published != 0 {
@@ -393,9 +464,30 @@ func (f *Fake) init() {
 	if f.containers == nil {
 		f.containers = make(map[string]Container)
 		f.env = make(map[string]map[string]string)
+		f.images = make(map[string]string)
 		f.pending = make(map[string]int)
 		f.failures = make(map[string]error)
 	}
+}
+
+// knownDigest is ref's local target digest: its own digest when the ref names
+// one, otherwise the identity Pull recorded, or a stable digest derived from
+// the ref. The caller holds f.mu and has called init.
+func (f *Fake) knownDigest(ref string) string {
+	if _, digest, ok := strings.Cut(ref, "@sha256:"); ok {
+		return "sha256:" + digest
+	}
+	if digest, ok := f.images[ref]; ok {
+		return digest
+	}
+	return fakeDigestOf(ref)
+}
+
+// fakeDigestOf is the stable local identity the Fake gives a ref: a canonical
+// sha256 digest of the ref, never pull progress text or a config id.
+func fakeDigestOf(ref string) string {
+	sum := sha256.Sum256([]byte(ref))
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // copyContainer returns container with its label map copied, so neither the

@@ -31,7 +31,13 @@ link the evidence, and note any constraint a fix must preserve. An entry
 neither schedules work nor authorizes a fix. Move it into milestone scope
 when an approved job takes it on.
 
-None.
+- **Managed image digest aliases survive `instance down`.** In runner
+  [0361's disposable namespace](work/0361-latest-searxng-image.runner/log.md),
+  `down` removed the container and state, but a later scoped prune still
+  untagged the exact `searxng/searxng@sha256:…` alias. Decide and document a
+  retention policy before changing cleanup; preserve pull-first safety,
+  immutable create, and images or aliases used by other workloads. Disk
+  impact has not been measured.
 
 ## M1 — Skeleton & configuration
 

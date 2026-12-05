@@ -21,6 +21,7 @@ import (
 	"io"
 	"net"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -73,9 +74,9 @@ type nerdctlInspect struct {
 
 // Inspect returns the container's state, labels, name and published port,
 // decoded from the same docker shape the Engine API answers. Image comes from
-// the com.blip.image label and never from `.Image`: nerdctl reports a sha
-// there, and the instance flow compares the ref it recorded in state.
-// A missing object wraps NotFound.
+// the com.blip.image label; ImageDigest is the wire's `.Image` repository
+// target — the identity the container actually runs, distinct from the
+// selected ref the label records. A missing object wraps NotFound.
 func (b *nerdctlBackend) Inspect(ctx context.Context, id string) (Container, error) {
 	result, err := invokeNerdctl(ctx, "inspect "+id, "inspect", "--format", "{{json .}}", id)
 	if err != nil {
@@ -88,11 +89,12 @@ func (b *nerdctlBackend) Inspect(ctx context.Context, id string) (Container, err
 	}
 
 	container := Container{
-		ID:      wire.ID,
-		Name:    strings.TrimPrefix(wire.Name, "/"),
-		Image:   wire.Config.Labels[labelImage],
-		Labels:  wire.Config.Labels,
-		Running: wire.State.Running,
+		ID:          wire.ID,
+		Name:        strings.TrimPrefix(wire.Name, "/"),
+		Image:       wire.Config.Labels[labelImage],
+		ImageDigest: wire.Image,
+		Labels:      wire.Config.Labels,
+		Running:     wire.State.Running,
 	}
 	if container.ID == "" {
 		container.ID = id
@@ -156,6 +158,105 @@ func (b *nerdctlBackend) Create(ctx context.Context, spec Spec) (string, error) 
 		return "", invokeErr
 	}
 	return firstLine(retry.stdout), nil
+}
+
+// ResolveDigest asks the local store for the repository target digest a ref
+// names, using nerdctl's native image inspect. It never reads pull's progress
+// text and never the image config `.Id`: the measured 2.4.2 answer to
+// `--mode=native --format '{{.Image.Target.Digest}}'` is the repository digest,
+// the identity a later container inspect reports and a digest create uses.
+//
+// Rootless 2.4.2 prints one such line per matching local record, so after a
+// `repo@digest` alias exists the same canonical digest can appear on two
+// lines; hence the answer is reduced to one digest only when every nonblank
+// row agrees exactly after trimming. Distinct values are ambiguous — the ref
+// names no single target — and fail closed here. An empty answer is returned
+// as the empty digest, leaving the canonical-shape validation to the caller.
+func (b *nerdctlBackend) ResolveDigest(ctx context.Context, ref string) (string, error) {
+	result, err := invokeNerdctl(ctx, "image inspect "+ref, "image", "inspect", "--mode=native", "--format", "{{.Image.Target.Digest}}", ref)
+	if err != nil {
+		return "", err
+	}
+	digest := ""
+	var distinct []string
+	for _, line := range strings.Split(result.stdout, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if digest == "" {
+			digest = trimmed
+			distinct = append(distinct, trimmed)
+			continue
+		}
+		if trimmed != digest && !slices.Contains(distinct, trimmed) {
+			distinct = append(distinct, trimmed)
+		}
+	}
+	if len(distinct) > 1 {
+		return "", fmt.Errorf("runtime: nerdctl image inspect %s: the native target lookup answered %d different repository digests (%s); the ref names no single local target", ref, len(distinct), strings.Join(distinct, ", "))
+	}
+	return digest, nil
+}
+
+// nerdctlImageRow is one row of `nerdctl images --no-trunc --format '{{json
+// .}}'`: the measured 2.4.2 shape names the exact local reference in Name —
+// including `repo@sha256:…` for a digest alias — and its repository target in
+// Digest.
+type nerdctlImageRow struct {
+	Name   string `json:"Name"`
+	Digest string `json:"Digest"`
+}
+
+// VerifyAlias checks the exact local alias a digest create names. nerdctl's
+// native `image inspect repo@sha256:…` cannot answer this: the runner measured
+// it reporting the dated tag's target while the alias watched by the tag named
+// another. The `images --no-trunc --format '{{json .}}'` rows are keyed by the
+// exact full name, so the alias is present only when a row's Name equals it
+// exactly, unambiguous (one such row), well-formed, and names the expected
+// digest. Absent, ambiguous, malformed and mismatched rows are all errors.
+func (b *nerdctlBackend) VerifyAlias(ctx context.Context, alias, digest string) error {
+	result, err := invokeNerdctl(ctx, "images "+alias, "images", "--no-trunc", "--format", "{{json .}}")
+	if err != nil {
+		return err
+	}
+	var found []string
+	for i, line := range strings.Split(result.stdout, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		var row nerdctlImageRow
+		if err := json.Unmarshal([]byte(trimmed), &row); err != nil {
+			return fmt.Errorf("runtime: nerdctl images: row %d is not a JSON image row: %w", i+1, err)
+		}
+		if row.Name != alias {
+			continue
+		}
+		if row.Digest == "" {
+			return fmt.Errorf("runtime: nerdctl images: the row naming %s carries no digest", alias)
+		}
+		found = append(found, row.Digest)
+	}
+	switch len(found) {
+	case 0:
+		return fmt.Errorf("runtime: nerdctl images: no row names %s", alias)
+	case 1:
+		if found[0] != digest {
+			return fmt.Errorf("runtime: nerdctl images: the row naming %s resolves to %s, not %s", alias, found[0], digest)
+		}
+		return nil
+	default:
+		return fmt.Errorf("runtime: nerdctl images: %d rows name %s", len(found), alias)
+	}
+}
+
+// Tag registers target as a local alias of source. A digest create with
+// --pull never needs exactly this alias: inspecting repo@sha256:… succeeds
+// without it, but the create answers `image not available`.
+func (b *nerdctlBackend) Tag(ctx context.Context, source, target string) error {
+	_, err := invokeNerdctl(ctx, "tag "+source+" "+target, "tag", source, target)
+	return err
 }
 
 // Start starts the container. A missing container wraps NotFound, as docker's
@@ -248,10 +349,10 @@ func nerdctlError(op string, err error, stderr string) error {
 
 // createArgs renders the docker-CLI argv for one create: the pinned order of
 // --name, -p, one -e per env pair, one -l per label, the read-only bind, then
-// the image. There is deliberately no --rm and no restart flag: blip's
-// containers are single-run, so `down` removes them and a dead one is
-// recreated rather than restarted. Maps are rendered key-sorted so one spec
-// always produces one argv.
+// --pull never for a resolved immutable image, then the image. There is
+// deliberately no --rm and no restart flag: blip's containers are single-run,
+// so `down` removes them and a dead one is recreated rather than restarted.
+// Maps are rendered key-sorted so one spec always produces one argv.
 func createArgs(spec Spec, port int) []string {
 	containerPort := strings.TrimSuffix(searxngPort, "/tcp")
 	args := []string{
@@ -267,6 +368,13 @@ func createArgs(spec Spec, port int) []string {
 	}
 	if spec.BindSource != "" && spec.BindTarget != "" {
 		args = append(args, "-v", spec.BindSource+":"+spec.BindTarget+":ro")
+	}
+	// A resolved image is immutable and its selected ref label differs from
+	// it: the flow already pulled and registered the exact local alias, so
+	// create must not re-resolve the mutable tag. An explicitly selected
+	// immutable ref keeps its old argv; the label equals the image then.
+	if strings.Contains(spec.Image, "@sha256:") && spec.Labels[labelImage] != spec.Image {
+		args = append(args, "--pull", "never")
 	}
 	return append(args, spec.Image)
 }

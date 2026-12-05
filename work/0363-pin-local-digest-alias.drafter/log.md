@@ -1,0 +1,40 @@
+---
+status: done
+---
+## State
+Base: fabf28141512d8e817c0f85bfd12d1bbd8f5edfe
+Done: Corrected the 0362 M16 PATH fixture to model nerdctl 2.4.2's local digest alias: the fake now registers only what `tag <tag-ref> repo@sha256:<digest>` names, refuses a `create --pull never repo@sha256:…` without that alias (`image not available`), and answers image lookups by ref (mutable tag first B, later C; immutable ref its own digest). Pinned exact tag argv + native alias verification before every default create/recreate, no tag on reuse, and two new pin-failure rows (exit 4 `pull_failed`, old instance/files untouched). Focused freeze: the 9 pre-existing default instance reds stay red for the same missing-refresh reason plus the new `TestUpDefaultPinFailureKeepsInstance` red; explicit-refs and all other tests green. Gate build/vet/gofmt clean. No production/plan edits, no commit.
+Blocked: -
+
+## Work
+- read: `work/0363-pin-local-digest-alias.drafter/job.md`, `work/0362-freeze-latest-searxng-image.drafter/{job,log}.md`, `work/0360-latest-searxng-image.architect/job.md` (task 1 in full), `work/0361-latest-searxng-image.runner/{job,log}.md` (measured digest/alias/retag decisions), `AGENTS.md` (project traps), `internal/instance/instance_test.go` (M16 fixture and cases, helpers), `internal/instance/instance.go` (Up/decide/recreate/pull/coldStart base shapes), `internal/runtime/{runtime,nerdctl}.go` (Detect, inspect argv, pull/create argv, allocation retry).
+- changed: `internal/instance/instance_test.go` only — fixture `testNerdctlPlan` now answers image lookups by ref (`mutableDigest`, `mutableRetarget`, `aliasDigest`) instead of by global lookup count, adds `tagExit`/`tagStderr`; the fake gains an explicit `tag` arm (registers `${target#*@}` in an alias file, refuses non-`tag-ref → repo@digest` argv), a `create` arm that models the measured `--pull never` digest failure until the alias is registered, and per-ref lookup answers with a `verify` log entry for immutable refs; renamed `resolves`→`mutables`, added `aliases`. Added `testWantTagAlias`, `testWantNoTag`, `tagArgvs`, `testNerdctlAliasLookup` and the consts `testImageNotAvailable`, `testTagFailure`, `testTagInvalid`. Every default create/recreate case now asserts the exact `tag <testLatestImage> <repoRef(digest)>` argv and the order pull → resolve(mutable) → tag → verify(alias) → [stop/remove] → create; healthy reuse and both phase-two reuses assert no tag; refresh-failure rows forbid tag. New `TestUpDefaultPinFailureKeepsInstance` (alias registration fails / alias verification finds a wrong digest).
+- ran: fixture lint through the real pipeline. The base tree has no default-refresh machinery, so a correct tag/verify/create sequence cannot be produced by `Up` yet; the generated script itself was exercised directly through a scratch test added only by `go test -overlay` (`/tmp/0363-pin-local-digest-alias.drafter/{lint_test.go,overlay.json}`, never in the tree). Measured from the real generated fixture: pull exit 0; mutable lookup 1 → `sha256:1b2c…001` (B); mutable lookup 2 → `sha256:2c3d…112` (C); alias lookup of `repo@sha256:B` → B; `create --pull never repo@sha256:B` before any tag → exit 1 `level=fatal msg="image not available"`; `tag docker.io/searxng/searxng:latest docker.io/searxng/searxng@sha256:1b2c…001` → exit 0, alias file `sha256:1b2c…001`; alias verify → B; the same digest create after the tag → exit 0 stdout `ctr-2`; tag-shape create → exit 0; digest-source and tag-target tag argv → exit 1 `invalid reference format`; `tagExit:1` + `testTagFailure` → exit 1 carrying `failed to tag: content digest sha256:1b2c…001: not found`, the following digest create exit 1 `image not available`; `aliasDigest` wrong row → alias verify returns `sha256:2c3d…112`; reuse plan writes no alias file. So every fact the cases assume (B, C, alias B, tag needing to exist, verification answer, tag-failure detail) is produced by the fixture, not assumed. One real defect the lint caught and fixed: the first alias check used `grep`, which is not on the fixture's PATH (PATH is the fake nerdctl dir alone); it is now a shell-builtin `while read` over the alias file.
+- ran: `go test ./internal/instance -run 'TestUpDefault|TestUpExplicitRefsPullOnlyTheSelectedRef|TestUpRecreatePullFailureKeepsContainer' -count=1 -v` → 10 red top-level (9 pre-existing default + new pin failure), explicit refs and the explicit-override pull failure green.
+- ran: `go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1` → build/vet clean, no formatter hits; reds are exactly the 0362 set (9 instance default + `TestNerdctlCreateImmutableRefPinsNoPull` + `TestHelpInstanceDescribesLatestDefaultAndRefresh`) plus the new pin-failure test; cli/config/egress/read/search/state green.
+
+## Fixture contract (exact shapes)
+- pull argv unchanged: `pull docker.io/searxng/searxng:latest`, once per eligible run.
+- mutable resolution: native image lookup of `docker.io/searxng/searxng:latest` → first B, a later lookup C (ref-keyed, so an implementation that re-reads the mutable tag after the retarget sees C).
+- tag argv pinned exactly: `tag docker.io/searxng/searxng:latest docker.io/searxng/searxng@sha256:<resolved B>`.
+- alias verification: native image lookup of `docker.io/searxng/searxng@sha256:<resolved B>`; the fixture answers the ref's own digest unless `aliasDigest` models the external-retag window.
+- create: last argv element `docker.io/searxng/searxng@sha256:<resolved>`, separate `--pull never` pair; the fake answers `image not available` if that digest alias was not registered (measured 2.4.2 behaviour). Labels/state stay the selected `:latest` ref.
+- order asserted per create/recreate: `pull:latest`, `resolve`, `tag`, `verify`, then `stop`/`remove`, then `create`; the port retry reuses one tag and one verification for both creates.
+- no tag for unchanged reuse and for the explicit dated/digest refs (explicit refs stay on `runtime.Fake`).
+
+## Measured baselines (focused run)
+- `TestUpDefaultColdStartPullsLatestOnceAndCreatesByDigest` — RED: `pull calls [list pull:…2026.11.23-a7163d091 create start:ctr-1 inspect]`, want one `:latest` pull (missing default refresh/resolution/tag; base creates the dated tag).
+- `TestUpDefaultColdStartPortRetryPullsOnce` — RED: same dated pull, two creates, no resolution.
+- `TestUpDefaultHealthyReusesAfterOneRefresh/implicit` — RED: `[list inspect pull:<dated> stop:ctr-1 remove:ctr-1 create start:ctr-1 inspect]`.
+- `TestUpDefaultHealthyReusesAfterOneRefresh/explicit` — RED: `[list inspect]` (no refresh at all).
+- `TestUpDefaultMovedTagRecreatesByResolvedDigest` — RED: `[list inspect pull:<dated> stop:ctr-1 remove:ctr-1 create start:ctr-2 inspect]`, no resolution/tag.
+- `TestUpDefaultLegacyDatedMigratesThenReuses` — RED: `[list inspect]` (dated default equals the label, so no refresh).
+- `TestUpDefaultRefreshFailureKeepsInstance` — RED: pull row pulled the dated ref; missing/malformed/unresolvable rows exit 0 and recreate (no local lookup, no exit 4). No row reaches the alias, hence `tag` forbidden there.
+- `TestUpDefaultPinFailureKeepsInstance` (NEW) — RED both rows: exit 0 (want 4 `pull_failed`), stdout a URL, and the base recreates the healthy ctr-1 (tag is never attempted): intended red for the missing pin machinery. Asserts exact tag B, tag→(verify) ordering, and untouched state/settings bytes.
+- `TestUpDefaultSettingsMismatchRecreatesAfterOneRefresh` — RED: dated pull, recreate without tag/verify.
+- `TestUpDefaultStoppedRecreatesAfterOneRefresh` — RED: same.
+- `TestUpDefaultReadinessFailureRecreatesAfterOneRefresh` — RED: same, plus the ctr-2 cleanup.
+- `TestUpExplicitRefsPullOnlyTheSelectedRef` (dated tag, immutable digest) — GREEN, unchanged.
+- `TestUpRecreatePullFailureKeepsContainer` (explicit override pull-first) — GREEN, unchanged.
+- `TestNerdctlCreateImmutableRefPinsNoPull` (runtime) — RED, unchanged from 0362 (create argv still lacks `--pull`).
+- `TestHelpInstanceDescribesLatestDefaultAndRefresh` (cli) — RED, unchanged from 0362.
