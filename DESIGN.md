@@ -511,9 +511,11 @@ the shared `no_url` hint on stderr.
 `ok` is `reachable ∧ problems empty ∧ (with --probe) every probed engine
 ok`. Exit: `0` healthy; `4` if an attempted reachability check failed — it
 wins over problems, and the payload carries both; `5` for problems or a
-failed engine otherwise; `2` for argument errors. `--probe` over the
-pruned enabled set costs 4–9 s measured (11 enabled engines; ≤ 25 s
-budget; 2026-11-27, DECISIONS).
+failed engine otherwise; `2` for argument errors. M15's live acceptance
+budget is ≤ 25 s for a named probe of the five core managed engines below.
+A default probe still checks all seven enabled engines and can exit `5`
+if DuckDuckGo or Brave fails. For comparison, M8's previous 11-engine set
+took 4–9 s in its live measurements (2026-11-27, DECISIONS).
 
 **Problems carry call-level findings, from a closed registry** (pinned
 2026-11-25, DECISIONS): `state.invalid` — the state file exists but
@@ -597,13 +599,12 @@ every query, engines returning 0 results silently) are reported by
 `doctor --probe`, and the fix is to prune engines in `settings.yml`
 (`use_default_settings: {engines: {remove|keep_only}}`) on an instance you
 run yourself. The managed instance ships a fixed embedded engine set and is
-not user-configurable — the embedded settings prune to a measured working
-set, pinned by the file's own `keep_only` (2026-11-27, DECISIONS): 11
-enabled engines, every one probed green live on this machine — google cse
-(the only measured-green general engine), google cse images, github,
-stackoverflow, superuser, askubuntu, mdn, mankier, brave.images, pexels,
-wikicommons.images — plus `brave` kept disabled because it defines the
-network brave.images needs. No health.json, no
+not user-configurable. M15 keeps seven enabled engines: five core engines
+(`google cse`, `google cse images`, `github`, `stackoverflow`, `mdn`) and
+`duckduckgo` and `brave` for web search. The only DuckDuckGo variant is
+stock `duckduckgo` (`!ddg`), using `https://html.duckduckgo.com/html/`.
+DuckDuckGo and Brave stay enabled regardless of probe or search results.
+`google cse images` is the only image engine. No health.json, no
 `--engine-health`, no hysteresis.
 
 ## 9. `blip instance up|down`
@@ -745,27 +746,26 @@ Image: `docker.io/searxng/searxng:<dated tag>`, pinned, multi-arch
 
 SearXNG's stock `settings.yml` is ~3500 lines / 353 engines. blip embeds a
 small file that merges over the defaults via `use_default_settings`, its
-engine list pruned to the measured working set by `keep_only` (§8):
+engine list pruned by `keep_only` and web engine enablement set by the
+top-level overrides (§8):
 
 ```yaml
 use_default_settings:
   engines:
-    # pruned to the measured working set (§8): every enabled engine
-    # probed green live; `brave` stays in the list disabled - it
-    # defines the network brave.images needs
     keep_only:
       - google cse
       - google cse images
       - github
       - stackoverflow
-      - superuser
-      - askubuntu
       - mdn
-      - mankier
+      - duckduckgo
       - brave
-      - brave.images
-      - pexels
-      - wikicommons.images
+
+engines:
+  - name: duckduckgo
+    disabled: false
+  - name: brave
+    disabled: false
 
 general:
   instance_name: "blip"
