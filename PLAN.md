@@ -1,8 +1,9 @@
 # blip — milestone map
 
-One row per milestone. A milestone closes when its full suite and acceptance
-pass and the closing commit is made; the contract lives in `DESIGN.md`.
-Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
+One row per milestone. A milestone closes when the [project gate](AGENTS.md)
+and its milestone-specific acceptance checks pass and the closing commit is made.
+Completed milestone sections record what was agreed and tested at the time;
+see [DESIGN.md](DESIGN.md) for the current contract.
 
 | id | milestone | scope | status |
 |---|---|---|---|
@@ -305,11 +306,11 @@ large fixture finishes in under 3 s with the specified output.
 
 ## M12 — CLI contract cleanup
 
-Two CLI mismatches remain after M10–M11. The `read` section calls
-`--max-chars` a cap on the whole output; DESIGN §7 shares the budget
-across content and view metadata and explicitly excludes omission
-markers. [Tester 0325, finding 2](work/0325-smoke-raw-line-fences.tester/log.md#findings)
-measured 32 content runes at cap 5. The fallback parsers still accept
+Two CLI mismatches remained after M10–M11. The `read` section called
+`--max-chars` a cap on the whole output, but DESIGN §7 defined a budget
+shared by content and view metadata, excluding omission markers.
+[Tester 0325, finding 2](work/0325-smoke-raw-line-fences.tester/log.md#findings)
+measured 32 content runes at cap 5. The fallback parsers still accepted
 `--version` after `instance` and unknown command words despite DESIGN §3;
 on `a32c47e` those spellings printed version and exited 0, while
 `instance up --version` correctly exited 2 `invalid_flag`.
