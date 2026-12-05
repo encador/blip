@@ -9,6 +9,12 @@ A task may extend it (a live smoke, a grep, an egress assertion); it
 never replaces it. The tree is expected clean: `go vet` output, any
 `gofmt -l` hit, or a failing package is a failed run.
 
+Run `govulncheck ./...` from the repository root for security reviews
+and when changing dependencies or the Go toolchain. Report findings
+and any scan failure. This is an additional check, not a replacement
+for the acceptance gate. Install it if needed with
+`go install golang.org/x/vuln/cmd/govulncheck@latest`.
+
 Tests are behavioural contracts: table-driven, at package boundaries
 (public API or CLI), never internal structure. New cases join the
 existing test files' idioms rather than inventing new harnesses.
