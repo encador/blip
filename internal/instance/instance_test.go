@@ -78,32 +78,29 @@ const (
 )
 
 // testEmbeddedSettings is the bytes `internal/instance/settings.yml` holds —
-// the pruned working set frozen from live measurement (architect job 0173
-// task 7, D12/D13): a `keep_only` list of the engines that answered green on
-// this machine, with `brave` kept in the list disabled because it defines the
-// network `brave.images` needs. Copied verbatim from the frozen bytes, one
-// trailing newline, no leading blank line. The settings file on disk, the
+// DESIGN §10's seven-engine managed set frozen for M15: a `keep_only` list of
+// google cse, google cse images, github, stackoverflow, mdn, duckduckgo and
+// brave, with the two top-level per-engine `disabled: false` overrides that
+// enable duckduckgo and brave. Copied verbatim from DESIGN §10, one trailing
+// newline, no leading blank line. The settings file on disk, the
 // settings-sha256 label and the "hand edits are overwritten" cases all
 // compare against it.
 var testEmbeddedSettings = []byte(`use_default_settings:
   engines:
-    # pruned to the measured working set (DESIGN §8, DECISIONS
-    # 2026-11-27): every enabled engine probed green live; ` + "`brave`" + `
-    # stays in the list disabled - it defines the network brave.images
-    # needs (upstream KeyError without it)
     keep_only:
       - google cse
       - google cse images
       - github
       - stackoverflow
-      - superuser
-      - askubuntu
       - mdn
-      - mankier
+      - duckduckgo
       - brave
-      - brave.images
-      - pexels
-      - wikicommons.images
+
+engines:
+  - name: duckduckgo
+    disabled: false
+  - name: brave
+    disabled: false
 
 general:
   instance_name: "blip"
@@ -1335,9 +1332,11 @@ func testMutateSettings(t *testing.T, src []byte, old, new string) []byte {
 	return bytes.Replace(src, []byte(old), []byte(new), 1)
 }
 
-// Case (architect job 0173 task 7, D12/D13): the embedded settings bytes carry
-// the frozen keep_only working set — all 12 engines measured green live — and
-// `use_default_settings` is no longer the bare `true` that loads every engine.
+// Case (M15, DESIGN §10): the embedded settings bytes carry the frozen
+// seven-engine managed set — google cse, google cse images, github,
+// stackoverflow, mdn, duckduckgo, brave — with the two top-level per-engine
+// `disabled: false` overrides, and `use_default_settings` is no longer the
+// bare `true` that loads every engine.
 func TestEmbeddedSettingsKeepOnly(t *testing.T) {
 	const bareDefault = "use_default_settings: true"
 	if bytes.Contains(settingsBytes, []byte(bareDefault)) {
@@ -1352,14 +1351,9 @@ func TestEmbeddedSettingsKeepOnly(t *testing.T) {
 		"google cse images",
 		"github",
 		"stackoverflow",
-		"superuser",
-		"askubuntu",
 		"mdn",
-		"mankier",
+		"duckduckgo",
 		"brave",
-		"brave.images",
-		"pexels",
-		"wikicommons.images",
 	}
 	got, err := testKeepOnlyEntries(settingsBytes)
 	if err != nil {
