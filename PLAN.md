@@ -22,6 +22,7 @@ see [DESIGN.md](DESIGN.md) for the current contract.
 | M13 | Managed instance correctness | require the recorded running endpoint to match the published loopback URL, require direct readiness, and repair settings mode before create (DESIGN §9–10; job 0334) | done |
 | M14 | Doctor probe identity | use full `/config` engine names for selection, requests, and failure matching; keep the display cap (DESIGN §8; job 0345) | done |
 | M15 | Managed engine set | seven enabled engines for web, developer lookups and images; keep DuckDuckGo and Brave web enabled regardless of probe or search results (DESIGN §8, §10; job 0354) | done |
+| M16 | Refresh the default managed image | pull SearXNG `:latest` on each eligible `instance up` and reuse healthy containers only if the pulled digest matches; preserve explicit overrides (DESIGN §9; job 0360) | open |
 
 ## Open Issues
 
@@ -369,3 +370,15 @@ DuckDuckGo and Brave enabled regardless of probe or search results.
 Cases and acceptance: [job 0354](work/0354-managed-engine-set.architect/job.md).
 Project gate plus disposable managed recreation, live engine and CLI
 checks, and cleanup on the pinned image.
+
+## M16 — Refresh the default managed image
+
+Replace the dated pin with the official `:latest`; pull it after ownership
+and state checks even when reusing a healthy instance. Compare and create
+by immutable digest, preserving the selected ref in state. Pull failures
+leave the existing instance untouched. Explicit overrides keep their
+previous behavior.
+
+Cases and acceptance: [job 0360](work/0360-latest-searxng-image.architect/job.md).
+Project gate, deterministic moved-tag coverage, and a disposable
+Docker Hub refresh, migration, readiness, reuse and cleanup smoke.

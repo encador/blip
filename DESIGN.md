@@ -123,7 +123,7 @@ history, nothing to purge.
 
 | thing | value |
 |---|---|
-| state file | `$XDG_STATE_HOME/blip/instance.json` — `{url, container_id, backend, version, started_at}`; `version` is the image ref the container was created from (pinned 2026-11-26) |
+| state file | `$XDG_STATE_HOME/blip/instance.json` — `{url, container_id, backend, version, started_at}`; `version` is the selected image ref, also carried by `com.blip.image` |
 | locks | `$XDG_RUNTIME_DIR/blip/instance.lock` (fallback `$TMPDIR/blip-$UID/`) |
 | settings file | `$XDG_STATE_HOME/blip/settings.yml` — embedded bytes, written by blip, never parsed |
 | container | name `blip-searxng-<uid>`; labels `com.blip.searxng=<uid>`, `com.blip.settings-sha256`, `com.blip.image` |
@@ -623,7 +623,8 @@ kept nerdctl, the only runtime that passed live checks. Podman's socket
 was off by default, and its settings bind mount was unreadable under
 SELinux (see DECISIONS, 2026-11-27).
 
-`up` is idempotent, synchronous and single-run:
+`up` is synchronous and single-run. It reuses a healthy instance when the
+selected image and settings have not changed.
 
 1. `flock` `instance.lock`.
 2. Detect the runtime (below), read `instance.json`, resolve the container:
@@ -643,23 +644,33 @@ SELinux (see DECISIONS, 2026-11-27).
      container may report no port; skip the URL comparison and recreate
      under the same backend, owner and label rules;
    - state present, container gone, no labelled container → cold start;
+   - after the state and ownership checks, pull and resolve the default
+     image before deciding whether to reuse the recorded container, even
+     when it is healthy; compare the pulled repository digest with the
+     container's actual image identity, not its tag or image config ID;
    - labels `com.blip.settings-sha256` or `com.blip.image` differ from the
-     current build → pull the image (verifying it exists) **before** the
-     stop/remove, then cold start (a new binary recreates
-     automatically; there is no `--recreate`; 2026-11-28, DECISIONS —
-     the destructive step never precedes the step that can fail outside
-     the machine). A failed `up` that has already removed the recorded
-     container deletes `instance.json`: no state record outlives its
-     container;
-   - labels match and the canonical endpoint returns a direct `/healthz`
-     2xx → exit `0` and print that canonical URL;
-   - labels match but not running/healthy → pull first, stop, remove, then
-     continue cold start without pulling again.
+     embedded settings or selected ref, the refreshed default digest
+     differs, or the container is not running or fails readiness → pull
+     first if not already pulled, stop, remove, then continue cold start
+     without pulling again. There is no `--recreate`. A failed `up` that
+     has already removed the recorded container deletes `instance.json`;
+   - labels and, for the default, digest match and the canonical endpoint
+     returns a direct `/healthz` 2xx → exit `0` and print that canonical URL
+     without rewriting state or settings. A different explicit ref is
+     not pulled on healthy reuse.
 3. Cold start: choose an ephemeral loopback port; provision the embedded
-   settings file at 0644 before create (§10); pull the image (progress to
-   stderr; pull failure is exit 4); create with a fresh `SEARXNG_SECRET`,
-   start, and wait for a direct `/healthz` 2xx on the published loopback
-   endpoint. Only then write `instance.json` and print the canonical URL.
+   settings file at 0644 before create (§10); if not already pulled,
+   pull the image (progress to stderr), and for the default resolve the
+   pulled digest. Create from that immutable image for the default,
+   without re-resolving the tag or pulling again; otherwise create from
+   the selected ref. Create with a fresh `SEARXNG_SECRET`, start, and wait
+   for a direct `/healthz` 2xx on the published loopback endpoint. Only
+   then write `instance.json` and print the canonical URL.
+
+Pull or default digest resolution failure is exit `4` `pull_failed`:
+no URL, no fallback to a cached image, and no mutation of an existing
+container, its settings or its state record. The previous dated default
+is replaced on a successful default `up` without a manual `down`.
 
 Containers are **single-run**: no restart policy, no `--rm`/AutoRemove
 (nerdctl rootless rejects `-d --rm` anyway). A stopped container is finished;
@@ -699,11 +710,10 @@ no stale-lock case exists, and a parked `up`/`down` exits promptly when the
 caller's context is cancelled (SIGINT/SIGTERM included; 2026-11-28,
 DECISIONS) — so a second `up` serialises and then
 re-runs the decision table; `--image` takes any non-empty ref and
-an empty one is `invalid_flag` 2; the default image is pinned
-`docker.io/searxng/searxng:2026.11.23-a7163d091` (dated tags carry
-commit suffixes, measured on the registry; the pin moves by job, not
-at runtime); the `com.blip.image` label and the state record's
-`version` carry the image ref as passed to create; the stop timeout is
+an empty one is `invalid_flag` 2. The default is the official
+`docker.io/searxng/searxng:latest`; selecting that exact ref explicitly
+also refreshes it. The `com.blip.image` label and state `version` retain
+that selected ref, not the resolved digest. The stop timeout is
 5 s everywhere (recreate and `down`); the readiness poll goes through
 the egress client with the rule `{127.0.0.1}` (§11.3 — it is a blip
 call) and issues `GET /healthz` at the canonical loopback endpoint.
@@ -738,9 +748,6 @@ socket on the machine is invisible to blip.
   bind-mounted config *directory*, which under rootless becomes owned by a
   subuid the user cannot write. The bind source must be 0644 before create
   (the container's `searxng` user, uid 977, must read it; it carries no secret).
-
-Image: `docker.io/searxng/searxng:<dated tag>`, pinned, multi-arch
-(~96 MB compressed).
 
 ## 10. Settings provisioning
 
