@@ -23,6 +23,7 @@ see [DESIGN.md](DESIGN.md) for the current contract.
 | M14 | Doctor probe identity | use full `/config` engine names for selection, requests, and failure matching; keep the display cap (DESIGN §8; job 0345) | done |
 | M15 | Managed engine set | seven enabled engines for web, developer lookups and images; keep DuckDuckGo and Brave web enabled regardless of probe or search results (DESIGN §8, §10; job 0354) | done |
 | M16 | Refresh the default managed image | pull SearXNG `:latest` on each eligible `instance up` and reuse healthy containers only if the pulled digest matches; preserve explicit overrides (DESIGN §9; job 0360) | done |
+| M17 | Simplify managed image pulls | keep SearXNG `:latest`, pull only before create or replacement, and leave image identity and caching to nerdctl (DESIGN §9; job 0377) | open |
 
 ## Open Issues
 
@@ -31,13 +32,13 @@ link the evidence, and note any constraint a fix must preserve. An entry
 neither schedules work nor authorizes a fix. Move it into milestone scope
 when an approved job takes it on.
 
-- **Managed image digest aliases survive `instance down`.** In runner
+- **M16 image digest aliases survive `instance down`.** In runner
   [0361's disposable namespace](work/0361-latest-searxng-image.runner/log.md),
   `down` removed the container and state, but a later scoped prune still
-  untagged the exact `searxng/searxng@sha256:…` alias. Decide and document a
-  retention policy before changing cleanup; preserve pull-first safety,
-  immutable create, and images or aliases used by other workloads. Disk
-  impact has not been measured.
+  untagged the exact `searxng/searxng@sha256:…` alias. M17 removes automatic
+  alias creation, not existing cache aliases. Any separate cleanup policy
+  must preserve images and aliases used by other workloads. Disk impact has
+  not been measured.
 
 ## M1 — Skeleton & configuration
 
@@ -388,3 +389,15 @@ previous behavior.
 Cases and acceptance: [job 0360](work/0360-latest-searxng-image.architect/job.md).
 Project gate, deterministic moved-tag coverage, and a disposable
 Docker Hub refresh, migration, readiness, reuse and cleanup smoke.
+
+## M17 — Simplify managed image pulls
+
+Reverse M16's digest management, keep the official `:latest` default, and
+let nerdctl manage image identity and caching. Pull only before create or
+replacement. Reuse healthy instances with matching ref and settings; use
+`down` then `up` for a deliberate refresh. Preserve M16's state format and
+the pull-before-stop guarantee.
+
+Cases and acceptance: [job 0377](work/0377-simplify-managed-image.architect/job.md).
+Project gate and disposable M16 reuse without image operations followed by
+a real pull, readiness, engine configuration and cleanup.

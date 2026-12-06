@@ -624,7 +624,8 @@ was off by default, and its settings bind mount was unreadable under
 SELinux (see DECISIONS, 2026-11-27).
 
 `up` is synchronous and single-run. It reuses a healthy instance when the
-selected image and settings have not changed.
+selected image ref and settings labels match. A mutable tag moving upstream
+is not a reason to replace a healthy instance.
 
 1. `flock` `instance.lock`.
 2. Detect the runtime (below), read `instance.json`, resolve the container:
@@ -644,33 +645,30 @@ selected image and settings have not changed.
      container may report no port; skip the URL comparison and recreate
      under the same backend, owner and label rules;
    - state present, container gone, no labelled container → cold start;
-   - after the state and ownership checks, pull and resolve the default
-     image before deciding whether to reuse the recorded container, even
-     when it is healthy; compare the pulled repository digest with the
-     container's actual image identity, not its tag or image config ID;
    - labels `com.blip.settings-sha256` or `com.blip.image` differ from the
-     embedded settings or selected ref, the refreshed default digest
-     differs, or the container is not running or fails readiness → pull
-     first if not already pulled, stop, remove, then continue cold start
-     without pulling again. There is no `--recreate`. A failed `up` that
-     has already removed the recorded container deletes `instance.json`;
-   - labels and, for the default, digest match and the canonical endpoint
-     returns a direct `/healthz` 2xx → exit `0` and print that canonical URL
-     without rewriting state or settings. A different explicit ref is
-     not pulled on healthy reuse.
+     embedded settings or selected ref, or the container is not running
+     or fails readiness → pull the selected ref first, stop, remove, then
+     continue cold start without issuing another pull. There is no
+     `--recreate`. A failed `up` that has already removed the recorded
+     container deletes `instance.json`;
+   - labels match and the canonical endpoint returns a direct `/healthz`
+     2xx → exit `0` and print that canonical URL without pulling or
+     rewriting state or settings. This includes an M16 container created
+     by digest whose selected ref label matches.
 3. Cold start: choose an ephemeral loopback port; provision the embedded
    settings file at 0644 before create (§10); if not already pulled,
-   pull the image (progress to stderr), and for the default resolve the
-   pulled digest. Create from that immutable image for the default,
-   without re-resolving the tag or pulling again; otherwise create from
-   the selected ref. Create with a fresh `SEARXNG_SECRET`, start, and wait
+   pull the selected ref even if it is cached (progress to stderr).
+   Create from that ref with a fresh `SEARXNG_SECRET`, start, and wait
    for a direct `/healthz` 2xx on the published loopback endpoint. Only
-   then write `instance.json` and print the canonical URL.
+   then write `instance.json` and print the canonical URL. nerdctl owns
+   image identity and caching: Blip does not resolve digests or create
+   image aliases.
 
-Pull or default digest resolution failure is exit `4` `pull_failed`:
-no URL, no fallback to a cached image, and no mutation of an existing
-container, its settings or its state record. The previous dated default
-is replaced on a successful default `up` without a manual `down`.
+Pull failure is exit `4` `pull_failed`: no URL, no fallback to a cached
+image, and no mutation of an existing container, its settings or its
+state record. The previous dated default differs from `:latest` and is
+replaced on a successful default `up`. To deliberately refresh a healthy
+instance, run `blip instance down` followed by `blip instance up`.
 
 Containers are **single-run**: no restart policy, no `--rm`/AutoRemove
 (nerdctl rootless rejects `-d --rm` anyway). A stopped container is finished;
@@ -711,9 +709,9 @@ caller's context is cancelled (SIGINT/SIGTERM included; 2026-11-28,
 DECISIONS) — so a second `up` serialises and then
 re-runs the decision table; `--image` takes any non-empty ref and
 an empty one is `invalid_flag` 2. The default is the official
-`docker.io/searxng/searxng:latest`; selecting that exact ref explicitly
-also refreshes it. The `com.blip.image` label and state `version` retain
-that selected ref, not the resolved digest. The stop timeout is
+`docker.io/searxng/searxng:latest`. Default and explicit refs follow the
+same pull-on-create rules. The `com.blip.image` label and state `version`
+retain the selected ref. The stop timeout is
 5 s everywhere (recreate and `down`); the readiness poll goes through
 the egress client with the rule `{127.0.0.1}` (§11.3 — it is a blip
 call) and issues `GET /healthz` at the canonical loopback endpoint.

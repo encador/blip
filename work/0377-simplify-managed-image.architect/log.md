@@ -10,4 +10,5 @@ Remaining: Task 1, then M17 closing acceptance.
 Blocked: -
 ## Work
 - Approved job 0377.
+- Froze the M17 contract.
 ## Decisions
