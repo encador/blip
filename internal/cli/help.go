@@ -197,9 +197,11 @@ once, and nothing is printed on stdout.
 
 Flags:
       --image string    image ref for up (down rejects); overrides the default
-                        docker.io/searxng/searxng:latest, pulled on every eligible up
-                        and reused when the container already matches the pulled digest,
-                        when it is healthy and its settings are unchanged
+                        docker.io/searxng/searxng:latest, the official SearXNG
+                        image. up pulls the selected ref only before a create or
+                        replacement and reuses a healthy instance whose ref and
+                        settings are unchanged. To upgrade deliberately, run
+                        blip instance down then blip instance up.
 
 The global --url flag is validated here and not used: the destination comes
 from the instance state.

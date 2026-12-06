@@ -1529,20 +1529,25 @@ from the instance state.
 Exit codes:
 `
 
-// M16 (architect job 0360 task 1) — the instance section, and every spelling
-// that composes it, states the new default and what `up` does with it:
-// `docker.io/searxng/searxng:latest` is the default; the default ref is
-// pulled on every eligible up; it is reused when the container already
-// matches the pulled digest; `--image` overrides the default and `down`
-// rejects it.
+// M17 (architect job 0377 task 1) — the instance section, and every spelling
+// that composes it, states the simplified image contract: the official
+// `docker.io/searxng/searxng:latest` is the default; the selected ref is
+// pulled only before a create or replacement; a healthy instance whose ref and
+// settings are unchanged is reused; and the deliberate upgrade is
+// `blip instance down` then the default `blip instance up`. `--image` still
+// overrides the default and `down` rejects it.
 //
 // The facts live in the section's flags block, the one stretch
 // TestHelpUntouchedRegionsStayByteForByte drops for the instance section, so
 // the rest of the section stays byte-identical and this case is the whole
-// help change. Red against this base: the --image line still says "default
-// the pinned build" and names neither :latest, the refresh nor the reuse
-// rule.
-func TestHelpInstanceDescribesLatestDefaultAndRefresh(t *testing.T) {
+// help change. A fact may wrap across lines and the sentence case is prose, so
+// the comparison squashes whitespace and lowercases instead of pinning either.
+// The upgrade fact is one contiguous sentence: the two commands appearing
+// separately elsewhere in the document is not the deliberate sequence.
+//
+// Red against this base: the --image line still promises a pull "on every
+// eligible up" and reuse only when the container matches the pulled digest.
+func TestHelpInstanceDescribesLatestDefaultAndPullOnCreate(t *testing.T) {
 	isolate(t)
 	cases := []struct {
 		name string
@@ -1554,19 +1559,25 @@ func TestHelpInstanceDescribesLatestDefaultAndRefresh(t *testing.T) {
 		{name: "instance down", args: []string{"instance", "down", "--help"}},
 	}
 	facts := []string{
-		"--image",
-		"overrides the default",
-		"docker.io/searxng/searxng:latest",
-		"pulled on every eligible up",
-		"reused when the container already matches the pulled digest",
+		"--image string",
+		"overrides the default docker.io/searxng/searxng:latest",
+		"pulls the selected ref only before a create or replacement",
+		"reuses a healthy instance whose ref and settings are unchanged",
 		"down rejects",
+		"to upgrade deliberately, run blip instance down then blip instance up",
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			text := runHelp(t, tc.args...)
+			squashed := strings.ToLower(strings.Join(strings.Fields(text), " "))
 			for _, fact := range facts {
-				if !strings.Contains(text, fact) {
+				if !strings.Contains(squashed, fact) {
 					t.Fatalf("%v help does not carry %q:\n%s", tc.args, fact, text)
+				}
+			}
+			for _, stale := range []string{"every eligible up", "pulled digest"} {
+				if strings.Contains(squashed, stale) {
+					t.Fatalf("%v help still carries the superseded M16 wording %q:\n%s", tc.args, stale, text)
 				}
 			}
 		})

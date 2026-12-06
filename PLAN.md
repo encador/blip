@@ -36,9 +36,22 @@ when an approved job takes it on.
   [0361's disposable namespace](work/0361-latest-searxng-image.runner/log.md),
   `down` removed the container and state, but a later scoped prune still
   untagged the exact `searxng/searxng@sha256:…` alias. M17 removes automatic
-  alias creation, not existing cache aliases. Any separate cleanup policy
-  must preserve images and aliases used by other workloads. Disk impact has
-  not been measured.
+  alias creation, not existing cache aliases. [Runner 0378](work/0378-simplify-managed-image.runner/log.md)
+  confirmed the same for an alias inherited from an M16 container. Any
+  cleanup policy must preserve images and aliases used by other workloads.
+  Disk impact has not been measured.
+- **Clarify the scope of `instance down` help.** The
+  [M17 tester](work/0384-explore-pull-on-create.tester/log.md) confirmed
+  that `instance.json` and the labelled container were removed, while
+  `settings.yml` and nerdctl volume directories remained. Specify what
+  "state" and "leftovers" mean without broadening deletion; volume origin
+  and disk impact were not measured.
+- **Document network isolation for rootless nerdctl smoke tests.** In
+  [runner 0378](work/0378-simplify-managed-image.runner/log.md), a fresh
+  containerd namespace alone first hit a subnet overlap, then a shared
+  `nerdctl0` bridge collision after changing the subnet. An isolated CNI
+  config with a fresh bridge, unused subnet and separate IPAM directory
+  worked. Keep existing user networks untouched.
 
 ## M1 — Skeleton & configuration
 

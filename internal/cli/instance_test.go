@@ -40,7 +40,7 @@ const (
 	cliLabelImage    = "com.blip.image"
 	cliLabelSettings = "com.blip.settings-sha256"
 
-	cliDatedImage = "docker.io/searxng/searxng:2026.11.23-a7163d091"
+	cliDefaultImage = "docker.io/searxng/searxng:latest"
 )
 
 // testCLIUID is the owner label value and the container-name suffix.
@@ -122,7 +122,7 @@ func testCLISeedBlip(t *testing.T, f *runtime.Fake, id string, port int) {
 	f.Seed(runtime.Container{
 		ID:       id,
 		Name:     testCLIContainerName(),
-		Image:    cliDatedImage,
+		Image:    cliDefaultImage,
 		Labels:   testCLIBlipLabels(t),
 		Running:  true,
 		HostPort: port,
@@ -134,7 +134,7 @@ func testCLIBlipLabels(t *testing.T) map[string]string {
 	t.Helper()
 	return map[string]string{
 		cliLabelOwner:    testCLIUID(),
-		cliLabelImage:    cliDatedImage,
+		cliLabelImage:    cliDefaultImage,
 		cliLabelSettings: testCLISettingsDigest(t),
 	}
 }
@@ -146,7 +146,7 @@ func testCLIWriteState(t *testing.T, id string, port int) {
 		URL:         testCLIURL(port),
 		ContainerID: id,
 		Backend:     "fake",
-		Version:     cliDatedImage,
+		Version:     cliDefaultImage,
 		StartedAt:   time.Now().UTC(),
 	}); err != nil {
 		t.Fatalf("write state: %v", err)
@@ -159,11 +159,6 @@ func testCLIHealthyBackend(t *testing.T, id string, port int) *runtime.Fake {
 	t.Helper()
 	fake := &runtime.Fake{}
 	testCLISeedBlip(t, fake, id, port)
-	// The seeded image is dated, so a default-image up recreates the
-	// container; the replacement create takes a daemon-picked port. Publish
-	// the port the caller's healthz server listens on, so the migrated
-	// container's readiness probe reaches it.
-	fake.Publish(port)
 	testCLIWriteState(t, id, port)
 	return fake
 }
@@ -540,7 +535,7 @@ func TestInstanceURLFlag(t *testing.T) {
 		testCLIWithBackend(t, fake)
 
 		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "--url", "http://ok.example", "instance", "up", "--image", cliDatedImage)
+		code := runCLI(t, &out, &errb, "--url", "http://ok.example", "instance", "up")
 		if code != 0 {
 			t.Fatalf("exit %d, want 0; stderr %q", code, errb.String())
 		}
@@ -556,7 +551,7 @@ func TestInstanceURLFlag(t *testing.T) {
 		testCLIWithBackend(t, fake)
 
 		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "instance", "up", "--url", "http://ok.example", "--image", cliDatedImage)
+		code := runCLI(t, &out, &errb, "instance", "up", "--url", "http://ok.example")
 		if code != 0 {
 			t.Fatalf("exit %d, want 0; stderr %q", code, errb.String())
 		}
@@ -663,7 +658,7 @@ func TestInstanceErrorRegistry(t *testing.T) {
 		testCLIWithBackend(t, fake)
 
 		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "instance", "up", "--image", cliDatedImage)
+		code := runCLI(t, &out, &errb, "instance", "up")
 		testCLIWantError(t, code, out.String(), errb.String(), 4, "pull_failed")
 	})
 
@@ -674,7 +669,7 @@ func TestInstanceErrorRegistry(t *testing.T) {
 		testCLIWithBackend(t, fake)
 
 		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "instance", "up", "--image", cliDatedImage)
+		code := runCLI(t, &out, &errb, "instance", "up")
 		testCLIWantError(t, code, out.String(), errb.String(), 4, "start_failed")
 	})
 
@@ -749,7 +744,7 @@ func TestInstanceUpCLISuccess(t *testing.T) {
 	testCLIWithBackend(t, fake)
 
 	var out, errb bytes.Buffer
-	code := runCLI(t, &out, &errb, "instance", "up", "--image", cliDatedImage)
+	code := runCLI(t, &out, &errb, "instance", "up")
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, errb.String())
 	}
@@ -758,7 +753,7 @@ func TestInstanceUpCLISuccess(t *testing.T) {
 	}
 
 	stderr := errb.String()
-	if !strings.Contains(stderr, "Pulling "+cliDatedImage+"\n") {
+	if !strings.Contains(stderr, "Pulling "+cliDefaultImage+"\n") {
 		t.Fatalf("stderr %q lacks the fake pull progress line", stderr)
 	}
 	if !strings.Contains(stderr, "blip: creating container "+testCLIContainerName()+"\n") {
@@ -819,7 +814,7 @@ func TestInstanceFailedUpLeavesSearchUnconfigured(t *testing.T) {
 		URL:         "http://127.0.0.1:1",
 		ContainerID: "gone-1",
 		Backend:     "fake",
-		Version:     cliDatedImage,
+		Version:     cliDefaultImage,
 		StartedAt:   time.Now().UTC(),
 	}); err != nil {
 		t.Fatalf("write the stale state record: %v", err)
