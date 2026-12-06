@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -7664,4 +7665,607 @@ func TestExtractMarkdownHeadinglessIndentedBody(t *testing.T) {
 		t.Fatalf("content %q, want the body verbatim %q: the first line's four-space indent is kept", doc.Content, headlessIndentedBody)
 	}
 	checkBodyVerbatim(t, doc, headlessIndentedBody)
+}
+
+// --- task 1 (job 0310): linear prefix-cap pins ---
+
+// linearCapParagraph is the repeated paragraph of the first public
+// extraction case: 32 000 copies of it, capped at 16 chars, keep exactly
+// the first paragraph and count the rest.
+const linearCapParagraph = "abc def ghi\n\n"
+
+func TestExtractLinearCapKeepsWholeParagraph(t *testing.T) {
+	// Case 1: the prefix fit is linear and changes no behaviour. Measured
+	// through the real pipeline: the 11-rune first paragraph and the blank
+	// line fit the 16-char cap, the other 31 999 paragraphs drop whole and
+	// are counted (351 989 chars), the outline is empty and the payload is
+	// truncated.
+	body := strings.Repeat(linearCapParagraph, 32000)
+	doc, err := read.Extract("http://example.org/linear-cap-paragraphs", pageResult(body, "text/markdown; charset=utf-8"), 16)
+	if err != nil {
+		t.Fatalf("a repeated-paragraph body must extract: %v", err)
+	}
+	const want = "abc def ghi\n\n… 31999 paragraphs omitted (351989 chars)\n"
+	if doc.Content != want {
+		t.Fatalf("content %q, want exactly %q", doc.Content, want)
+	}
+	if doc.Chars != 55 {
+		t.Fatalf("chars %d, want the measured 55", doc.Chars)
+	}
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: the body has no heading", doc.Outline)
+	}
+	if !doc.Truncated {
+		t.Fatal("the body exceeds the cap; truncated must be true")
+	}
+}
+
+// linearCapSectionsBody is the second public extraction case: 12 000
+// sections "## Topic i" with one 12-word paragraph each, in document
+// order from Topic 0.
+func linearCapSectionsBody() string {
+	var b strings.Builder
+	for i := 0; i < 12000; i++ {
+		fmt.Fprintf(&b, "## Topic %d\n\n", i)
+		for j := 0; j < 12; j++ {
+			b.WriteString("content ")
+		}
+		b.WriteString("\n\n")
+	}
+	return b.String()
+}
+
+func TestExtractLinearCapKeepsWholeSections(t *testing.T) {
+	// Case 2: at the 1 500 000-char cap the outline keeps all 12 000
+	// entries and the content keeps Topic 0 through Topic 10712, dropping
+	// the trailing 1 287 sections whole (144 144 chars). Measured through
+	// the real pipeline: chars 1 210 211 and truncated true.
+	body := linearCapSectionsBody()
+	doc, err := read.Extract("http://example.org/linear-cap-sections", pageResult(body, "text/markdown; charset=utf-8"), 1500000)
+	if err != nil {
+		t.Fatalf("a 12 000-section body must extract: %v", err)
+	}
+	if len(doc.Outline) != 12000 {
+		t.Fatalf("outline has %d entries, want all 12 000", len(doc.Outline))
+	}
+	// The outline keeps every title, in document order, not just its count
+	// and endpoints.
+	wantTitles := make([]string, 12000)
+	for i := range wantTitles {
+		wantTitles[i] = fmt.Sprintf("Topic %d", i)
+	}
+	gotTitles := make([]string, len(doc.Outline))
+	for i, s := range doc.Outline {
+		gotTitles[i] = s.Title
+	}
+	if !slices.Equal(gotTitles, wantTitles) {
+		for i := range wantTitles {
+			if gotTitles[i] != wantTitles[i] {
+				t.Fatalf("outline[%d] title %q, want %q: every outline title stays, in document order", i, gotTitles[i], wantTitles[i])
+			}
+		}
+	}
+	// The content keeps the whole ordered heading sequence Topic 0 through
+	// Topic 10712, each section whole, and nothing after it.
+	var gotHeadings []string
+	for _, line := range strings.Split(doc.Content, "\n") {
+		if strings.HasPrefix(line, "## Topic ") {
+			gotHeadings = append(gotHeadings, line)
+		}
+	}
+	wantHeadings := make([]string, 0, 10713)
+	for i := 0; i <= 10712; i++ {
+		wantHeadings = append(wantHeadings, fmt.Sprintf("## Topic %d", i))
+	}
+	if !slices.Equal(gotHeadings, wantHeadings) {
+		for i := range wantHeadings {
+			if i >= len(gotHeadings) {
+				t.Fatalf("content has %d section headings, want %d: Topic %d onward is missing", len(gotHeadings), len(wantHeadings), i)
+			}
+			if gotHeadings[i] != wantHeadings[i] {
+				t.Fatalf("content heading %d is %q, want %q: the kept heading sequence is document-ordered", i, gotHeadings[i], wantHeadings[i])
+			}
+		}
+		t.Fatalf("content has %d section headings, want %d: Topic 10713 or later was kept", len(gotHeadings), len(wantHeadings))
+	}
+	const tail = "… 1287 sections omitted (144144 chars)\n"
+	if !strings.HasSuffix(doc.Content, tail) {
+		t.Fatalf("content %s, want the exact tail %q", shortContent(doc.Content), tail)
+	}
+	if doc.Chars != 1210211 {
+		t.Fatalf("chars %d, want the measured 1 210 211", doc.Chars)
+	}
+	if !doc.Truncated {
+		t.Fatal("sections were dropped; truncated must be true")
+	}
+}
+
+// --- task 1 (job 0313): linear prefix-cap boundary pins ---
+
+const (
+	linearCapBoundaryPreamble     = "Opening notes for the record before any section starts."
+	linearCapBoundaryAlphaHeading = "## Alpha Details"
+	linearCapBoundaryAlphaFirst   = "Alpha first paragraph carries the opening detail and ends here."
+	linearCapBoundaryAlphaSecond  = "Alpha second paragraph adds a distinct width with café notes and closes here."
+	linearCapBoundaryAlphaThird   = "Alpha third paragraph is deliberately a different width again and stops."
+	linearCapBoundaryOmegaHeading = "## Omega Wrap"
+	linearCapBoundaryOmegaPara    = "Omega closing paragraph records the final note."
+)
+
+// linearCapBoundaryBody is the one UTF-8 markdown fixture for the four
+// boundary caps: a 55-rune preamble, "Alpha Details" (234-rune chunk:
+// heading 16, paragraphs 63, 77 and 72 - the 77-rune paragraph carries
+// café) and "Omega Wrap" (62-rune chunk: heading 13, paragraph 47).
+// Measured through the real pipeline, its whole content is 356 runes
+// including the final LF, and its two outline entries weigh 30 and 23
+// runes (53 in all).
+const linearCapBoundaryBody = linearCapBoundaryPreamble + "\n\n" +
+	linearCapBoundaryAlphaHeading + "\n\n" +
+	linearCapBoundaryAlphaFirst + "\n\n" +
+	linearCapBoundaryAlphaSecond + "\n\n" +
+	linearCapBoundaryAlphaThird + "\n\n" +
+	linearCapBoundaryOmegaHeading + "\n\n" +
+	linearCapBoundaryOmegaPara + "\n"
+
+// linearCapBoundaryOpening is the preamble, the first heading and the
+// first paragraph joined: 138 runes, measured, without a final LF.
+const linearCapBoundaryOpening = linearCapBoundaryPreamble + "\n\n" +
+	linearCapBoundaryAlphaHeading + "\n\n" +
+	linearCapBoundaryAlphaFirst
+
+func TestExtractLinearCapBoundary(t *testing.T) {
+	// Four caps measured from the default pipeline with both outline
+	// entries kept: the outline charges its 53 runes first, leaving the
+	// body the balance. 409 = 53 + the 356-rune whole content (final LF
+	// included); 408 is one under. 191 = 53 + the 138-rune
+	// preamble-plus-heading-plus-first-paragraph inner width (final LF
+	// excluded); 190 is one under that inner width.
+	cases := []struct {
+		name          string
+		maxChars      int
+		wantContent   string
+		wantChars     int
+		wantTruncated bool
+		wantOutline   int
+	}{
+		{
+			name:          "exact whole-content width keeps everything",
+			maxChars:      409,
+			wantContent:   linearCapBoundaryBody,
+			wantChars:     356,
+			wantTruncated: false,
+			wantOutline:   2,
+		},
+		{
+			name:     "one under drops the trailing section whole",
+			maxChars: 408,
+			wantContent: linearCapBoundaryOpening + "\n\n" +
+				linearCapBoundaryAlphaSecond + "\n\n" +
+				linearCapBoundaryAlphaThird + "\n\n… 1 sections omitted (62 chars)\n",
+			wantChars:     325,
+			wantTruncated: true,
+			wantOutline:   2,
+		},
+		{
+			name:          "exact inner width keeps the first paragraph only",
+			maxChars:      191,
+			wantContent:   linearCapBoundaryOpening + "\n\n… 1 sections, 2 paragraphs omitted (211 chars)\n",
+			wantChars:     187,
+			wantTruncated: true,
+			wantOutline:   2,
+		},
+		{
+			name:     "one under cuts the first paragraph and counts its tail",
+			maxChars: 190,
+			wantContent: linearCapBoundaryPreamble + "\n\n" +
+				linearCapBoundaryAlphaHeading + "\n\n" +
+				"Alpha first paragraph carries the opening detail and ends here\n\n" +
+				"… 1 sections, 2 paragraphs omitted (211 chars)\n… 1 chars omitted\n",
+			wantChars:     204,
+			wantTruncated: true,
+			wantOutline:   2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := read.Extract("http://example.org/linear-cap-boundary", pageResult(linearCapBoundaryBody, "text/markdown; charset=utf-8"), tc.maxChars)
+			if err != nil {
+				t.Fatalf("the markdown boundary fixture must extract: %v", err)
+			}
+			if doc.Content != tc.wantContent {
+				t.Fatalf("content %q, want exactly %q", doc.Content, tc.wantContent)
+			}
+			if doc.Chars != tc.wantChars {
+				t.Fatalf("chars %d, want the measured %d", doc.Chars, tc.wantChars)
+			}
+			if doc.Truncated != tc.wantTruncated {
+				t.Fatalf("truncated %v, want %v", doc.Truncated, tc.wantTruncated)
+			}
+			if doc.NeedsJS {
+				t.Fatal("needs_js must be false: the fixture carries no script")
+			}
+			if len(doc.Outline) != tc.wantOutline {
+				t.Fatalf("outline has %d entries, want the %d kept entries", len(doc.Outline), tc.wantOutline)
+			}
+		})
+	}
+}
+
+// --- job 0316: one raw-line fence rule, public pins. Every fixture was
+// measured through read.Extract/read.ExtractView on base 7ad9369 before
+// pinning: the markdown and text/plain outline pins fail on the invented
+// "not-a-section" entry and the missing "closing" one, and the cap pin fails
+// because an indented opener is read as a fence and drops the prose with it. ---
+
+// rawLineFenceMarkdownBody is case 1's fixture. The closer carries a tab
+// before its CR in the CRLF form; the body itself is never required to
+// normalize its line endings.
+func rawLineFenceMarkdownBody(crlf bool) string {
+	lines := []string{
+		"## Opening",
+		"",
+		"~~~ demo `sample`",
+		"## Not a section",
+		"",
+		"slot[key](fencedtoken)",
+		"~~~~",
+		"",
+		"## Closing",
+		"",
+		"Last thing.",
+	}
+	nl := "\n"
+	if crlf {
+		nl = "\r\n"
+		lines[6] = "~~~~\t"
+	}
+	return strings.Join(lines, nl) + nl
+}
+
+func TestExtractRawLineFenceMarkdownViews(t *testing.T) {
+	// Case 1: a tilde opener whose info string carries backticks is a fence,
+	// so the "## Not a section" line is block content, not an outline entry,
+	// and the closer's trailing tab (before its CR in the CRLF form) is
+	// whitespace. Both views report opening and closing only; the default
+	// view still carries the hidden heading in the block. Measured on base:
+	// outline [opening, not-a-section] for both line endings, with closing
+	// missing.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "LF", body: rawLineFenceMarkdownBody(false)},
+		{name: "CRLF", body: rawLineFenceMarkdownBody(true)},
+	} {
+		t.Run(tc.name+" default", func(t *testing.T) {
+			doc, err := read.Extract("http://example.org/page", pageResult(tc.body, "text/markdown; charset=utf-8"), 0)
+			if err != nil {
+				t.Fatalf("a text/markdown fence fixture must extract: %v", err)
+			}
+			ids := make([]string, len(doc.Outline))
+			for i, s := range doc.Outline {
+				ids[i] = s.ID
+			}
+			if !slices.Equal(ids, []string{"opening", "closing"}) {
+				t.Fatalf("outline ids %v, want opening and closing only: the fenced heading is content and the real closing heading survives", ids)
+			}
+			open := strings.Index(doc.Content, "~~~ demo `sample`")
+			hidden := strings.Index(doc.Content, "## Not a section")
+			close := strings.Index(doc.Content, "~~~~")
+			if open < 0 || hidden <= open || close <= hidden {
+				t.Fatalf("content %s, want the hidden heading retained inside the fenced block between its delimiter lines", shortContent(doc.Content))
+			}
+		})
+
+		t.Run(tc.name+" outline", func(t *testing.T) {
+			doc, err := read.ExtractView("http://example.org/page", pageResult(tc.body, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewOutline}, 0)
+			if err != nil {
+				t.Fatalf("the outline view must succeed on a text/markdown fence fixture: %v", err)
+			}
+			ids := make([]string, len(doc.Outline))
+			for i, s := range doc.Outline {
+				ids[i] = s.ID
+			}
+			if !slices.Equal(ids, []string{"opening", "closing"}) {
+				t.Fatalf("outline ids %v, want opening and closing only: the fenced heading is content and the real closing heading survives", ids)
+			}
+		})
+	}
+}
+
+func TestExtractRawLineFencePlainSniff(t *testing.T) {
+	// Case 2: the same LF fixture cut off immediately after its closer. The
+	// Markdown sniff admits this text/plain body (one heading plus one fence),
+	// and after the fence is shared the splitter invents no second heading:
+	// opening is the only entry. Measured on base: outline [opening,
+	// not-a-section].
+	const body = "## Opening\n\n~~~ demo `sample`\n## Not a section\n\nslot[key](fencedtoken)\n~~~~\n"
+
+	t.Run("default", func(t *testing.T) {
+		doc, err := read.Extract("http://example.org/page", pageResult(body, "text/plain; charset=utf-8"), 0)
+		if err != nil {
+			t.Fatalf("a text/plain body with one heading and one fence must extract: %v", err)
+		}
+		if len(doc.Outline) != 1 || doc.Outline[0].ID != "opening" {
+			t.Fatalf("outline %v, want only opening: the fenced heading is content", doc.Outline)
+		}
+	})
+
+	t.Run("outline", func(t *testing.T) {
+		doc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/plain; charset=utf-8"), read.View{Kind: read.ViewOutline}, 0)
+		if err != nil {
+			t.Fatalf("the outline view must succeed on a text/plain fence fixture: %v", err)
+		}
+		if len(doc.Outline) != 1 || doc.Outline[0].ID != "opening" {
+			t.Fatalf("outline %v, want only opening: the fenced heading is content", doc.Outline)
+		}
+	})
+}
+
+func TestExtractRawLineFenceIndentedMarkerCap(t *testing.T) {
+	// Case 4: at cap 50 a four-space (or tab) indented backtick run is
+	// indented code, not a fence. The default view keeps that literal line
+	// and the opening paragraph, drops the tail whole with the one-paragraph
+	// marker, has an empty outline and is truncated. Measured on base: the
+	// indented line opens a fence, the whole body drops, and content is only
+	// "… 1 paragraphs omitted (334 chars)\n".
+	for _, tc := range []struct {
+		name string
+		line string
+	}{
+		{name: "four spaces", line: "    ```"},
+		{name: "leading tab", line: "\t```"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := tc.line + "\n\nKeep this opening paragraph.\n\n" + strings.Repeat("Tail text ", 30) + "\n"
+			doc, err := read.Extract("http://example.org/page", pageResult(body, "text/markdown; charset=utf-8"), 50)
+			if err != nil {
+				t.Fatalf("a headingless text/markdown body must extract: %v", err)
+			}
+			if len(doc.Outline) != 0 {
+				t.Fatalf("outline %v, want empty: the body has no heading", doc.Outline)
+			}
+			if !doc.Truncated {
+				t.Fatal("the body exceeds the 50-char cap; truncated must be true")
+			}
+			prefix := tc.line + "\n\nKeep this opening paragraph.\n\n… 1 paragraphs omitted ("
+			if !strings.HasPrefix(doc.Content, prefix) {
+				t.Fatalf("content %s, want the indented line kept literal, then the opening paragraph and the one-paragraph marker", shortContent(doc.Content))
+			}
+			if strings.Contains(doc.Content, "Tail text") {
+				t.Fatalf("content %s carries the tail: it must drop whole", shortContent(doc.Content))
+			}
+			m := markerMatch(t, reItemsMarker, doc.Content, "one-paragraph marker for the dropped tail")
+			if m[1] != "1" || m[2] != "paragraphs" {
+				t.Fatalf("marker counts %s %s, want the one dropped tail paragraph", m[1], m[2])
+			}
+		})
+	}
+}
+
+// --- job 0319: review-edge pins for the one raw-line fence rule. Every
+// literal was measured through read.Extract/read.ExtractView on the candidate
+// and on original base 7ad9369 before pinning. Cases 1 and 3 are red on the
+// candidate and green on base; case 2 is red on the candidate (base is red
+// too: neither keeps the disqualifying CR pair on the passage's last line);
+// cases 4 and 5 are the green representatives on the candidate. ---
+
+func TestExtractRawLineFenceCRLFPlainSniff(t *testing.T) {
+	// Case 1: a CRLF text/plain body with a bare "#" heading sniffs as
+	// markdown on base, which ignores the line-ending CR for classification:
+	// the empty-title heading takes the section fallback id and "## B" its
+	// own. The candidate passes the CR-bearing line to the ATX test, the body
+	// stays verbatim and the outline is empty (measured).
+	const body = "#\r\n## B\r\nbody\r\n"
+
+	doc, err := read.Extract("http://example.org/page", pageResult(body, "text/plain; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a CRLF text/plain body must extract: %v", err)
+	}
+	ids := make([]string, len(doc.Outline))
+	for i, s := range doc.Outline {
+		ids[i] = s.ID
+	}
+	if !slices.Equal(ids, []string{"section", "b"}) {
+		t.Fatalf("outline ids %v, want section and b: the CR is a line ending, not part of the heading line", ids)
+	}
+}
+
+func TestExtractRawLineFenceCRLFCloserFor(t *testing.T) {
+	// Case 2: the closer line carries two CRs before its LF. One CR is the
+	// line ending; the remaining CR is non-whitespace, so the line does not
+	// close the fence and the retained passage's last line still carries
+	// both CRs before the LF. The candidate emits bare backticks before the
+	// LF (measured), trimming the disqualifying suffix. The assembled
+	// heading's own terminator is deliberately not pinned.
+	const body = "## A\r\n\r\n```go\r\nslot[key](fencedtoken)\r\n```\r\r\n"
+
+	doc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "fencedtoken"}, 0)
+	if err != nil {
+		t.Fatalf("the --for view must find the fenced token: %v", err)
+	}
+	if len(doc.Sections) != 1 || doc.Sections[0].ID != "a" {
+		t.Fatalf("sections %v, want one matching passage under a", doc.Sections)
+	}
+	if !strings.Contains(doc.Content, "slot[key](fencedtoken)") {
+		t.Fatalf("content %s, want the matching passage's token", shortContent(doc.Content))
+	}
+	if !strings.HasSuffix(doc.Content, "```\r\r\n") {
+		t.Fatalf("content %s, want the last line to remain ``` followed by both CRs and the LF: one remaining CR is non-whitespace", shortContent(doc.Content))
+	}
+}
+
+func TestExtractRawLineFenceIndentedProseCap(t *testing.T) {
+	// Case 3a: four leading spaces are indented code, not a fence. At cap 30
+	// the default view keeps the opening paragraph whole and drops the tail
+	// with the one-paragraph marker, exactly as base does (measured). The
+	// candidate keeps the indent on the opening line, cuts it at the cap and
+	// adds a tail-cut marker (measured).
+	body := "    Keep this opening paragraph.\n\n" + strings.Repeat("Tail text ", 30) + "\n"
+
+	doc, err := read.Extract("http://example.org/page", pageResult(body, "text/markdown; charset=utf-8"), 30)
+	if err != nil {
+		t.Fatalf("a text/markdown body with an indented non-fence must extract: %v", err)
+	}
+	if doc.Content != "Keep this opening paragraph.\n\n… 1 paragraphs omitted (299 chars)\n" {
+		t.Fatalf("content %s, want the opening paragraph kept whole and the lone one-paragraph marker", shortContent(doc.Content))
+	}
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: the body has no heading", doc.Outline)
+	}
+	if !doc.Truncated {
+		t.Fatal("the body exceeds the 30-char cap; truncated must be true")
+	}
+}
+
+func TestExtractRawLineFenceIndentedProseFor(t *testing.T) {
+	// Case 3b: the same four-space first line through --for. Base keeps the
+	// paragraph content without the first-line indent (measured); the
+	// candidate adds the indent (measured).
+	const body = "    Keep this opening paragraph.\n\nTail text\n"
+
+	doc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "opening"}, 0)
+	if err != nil {
+		t.Fatalf("the --for view must find the opening paragraph: %v", err)
+	}
+	if doc.Content != "Keep this opening paragraph.\n\nTail text\n" {
+		t.Fatalf("content %s, want the paragraph text without the first-line indent", shortContent(doc.Content))
+	}
+}
+
+func TestExtractRawLineFenceIndentedCloserInside(t *testing.T) {
+	// Case 4: a four-space "    ```" inside a real fence is indented code and
+	// content, never a closer. The hidden "## B", the internal blank line and
+	// the token stay inside a's one passage; the default view reports one
+	// outline entry. Measured green on the candidate; base's --for sees the
+	// indented run as a fence and answers no_match.
+	const body = "## A\n\n```go\n    ```\n## B\n\nslot[key](fencedtoken)\n"
+
+	doc, err := read.Extract("http://example.org/page", pageResult(body, "text/markdown; charset=utf-8"), 0)
+	if err != nil {
+		t.Fatalf("a text/markdown body with an indented run inside a fence must extract: %v", err)
+	}
+	if len(doc.Outline) != 1 || doc.Outline[0].ID != "a" {
+		t.Fatalf("outline %v, want only a: the hidden heading is fence content", doc.Outline)
+	}
+
+	forDoc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "fencedtoken"}, 0)
+	if err != nil {
+		t.Fatalf("the --for view must find the fenced token: %v", err)
+	}
+	if len(forDoc.Sections) != 1 || forDoc.Sections[0].ID != "a" {
+		t.Fatalf("sections %v, want one ranked passage under a", forDoc.Sections)
+	}
+	if forDoc.Content != body {
+		t.Fatalf("content %s, want the whole passage including the indented run, hidden heading, internal blank and token", shortContent(forDoc.Content))
+	}
+}
+
+func TestExtractRawLineFenceIndentedFenceCap(t *testing.T) {
+	// Case 5: a two-space-indented fence is a valid fence, atomic even over
+	// the budget. At cap 50 the default view keeps the opening paragraph and
+	// drops the fence whole with the one-paragraph marker; the measured 92
+	// chars are the block as stored, both two-space indents included, so no
+	// part of the fence is shown. Empty outline, truncated.
+	body := "Keep this.\n\n  ```go\n" + strings.Repeat("alpha ", 12) + "\n\nbeta\n  ```\n"
+
+	doc, err := read.Extract("http://example.org/page", pageResult(body, "text/markdown; charset=utf-8"), 50)
+	if err != nil {
+		t.Fatalf("a text/markdown body with an indented valid fence must extract: %v", err)
+	}
+	if doc.Content != "Keep this.\n\n… 1 paragraphs omitted (92 chars)\n" {
+		t.Fatalf("content %s, want Keep this. and the lone one-paragraph marker for the whole dropped fence", shortContent(doc.Content))
+	}
+	if strings.Contains(doc.Content, "```") || strings.Contains(doc.Content, "alpha") {
+		t.Fatalf("content %s carries part of the fence: it must drop whole", shortContent(doc.Content))
+	}
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: the body has no heading", doc.Outline)
+	}
+	if !doc.Truncated {
+		t.Fatal("the fence exceeds the 50-char cap; truncated must be true")
+	}
+}
+
+func BenchmarkExtractLinearCapParagraph(b *testing.B) {
+	body := strings.Repeat(linearCapParagraph, 32000)
+	fr := pageResult(body, "text/markdown; charset=utf-8")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := read.Extract("http://example.org/linear-cap-paragraphs", fr, 16); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkExtractLinearCapSections(b *testing.B) {
+	body := linearCapSectionsBody()
+	fr := pageResult(body, "text/markdown; charset=utf-8")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := read.Extract("http://example.org/linear-cap-sections", fr, 1500000); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// --- job 0322: fence trim compositions at the public boundary. Both
+// fixtures were measured through read.Extract/read.ExtractView on this
+// candidate before pinning: case A keeps the first prose line's four-space
+// indent, and case B strips the four literal spaces before its triple
+// backticks. Base trims case A's ordinary first prose line; the delivery
+// fix keeps case B's indentation. Both pins are red on the candidate. ---
+
+func TestExtractForFenceMarkerProseTrim(t *testing.T) {
+	// Case A: a four-space-indented ordinary prose line, then the same
+	// four spaces before a refusable ``` marker line, then the tail. The
+	// marker line is indented code, not a fence, so it stays literal in the
+	// block; the ordinary first prose line is still trimmed. Measured on
+	// this candidate (red): content
+	// "    Keep this opening paragraph.\n    ```\n\nTail text\n", one
+	// ranked passage and an empty outline. Base drops only the prose line's
+	// leading four spaces, leaving the marker line and the tail as stored.
+	const body = "    Keep this opening paragraph.\n    ```\n\nTail text\n"
+
+	doc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "opening"}, 0)
+	if err != nil {
+		t.Fatalf("the --for view must find the opening paragraph: %v", err)
+	}
+	if len(doc.Sections) != 1 {
+		t.Fatalf("sections %v, want exactly the one ranked passage", doc.Sections)
+	}
+	const want = "Keep this opening paragraph.\n    ```\n\nTail text\n"
+	if doc.Content != want {
+		t.Fatalf("content %s, want exactly %q: the ordinary first prose line is trimmed while the four literal spaces ahead of the marker line and the tail stay as stored", shortContent(doc.Content), want)
+	}
+}
+
+func TestExtractCapIndentedInlineSpanKeepsIndent(t *testing.T) {
+	// Case B: one line of four spaces, a triple-backtick run, "long inline
+	// text " eight times, a closing triple-backtick run, then LF (147
+	// runes measured). The four-space indent makes the line indented code,
+	// not a fence, and a cap of 15 cuts it within at the rune level.
+	// Measured on this candidate (red): content "```long inline\n\n… 128
+	// chars omitted\n", empty outline and truncated true. Delivery keeps
+	// the four literal spaces, so the kept prefix is the fixture's own
+	// first 15 runes.
+	body := "    ```" + strings.Repeat("long inline text ", 8) + "```\n"
+
+	doc, err := read.Extract("http://example.org/page", pageResult(body, "text/markdown; charset=utf-8"), 15)
+	if err != nil {
+		t.Fatalf("a text/markdown body with an indented inline span must extract: %v", err)
+	}
+	if len(doc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: the body has no heading", doc.Outline)
+	}
+	if !doc.Truncated {
+		t.Fatal("the line exceeds the 15-char cap; truncated must be true")
+	}
+	first, _, _ := strings.Cut(doc.Content, "\n")
+	if want := string([]rune(body)[:15]); first != want {
+		t.Fatalf("content first line %q, want the rune-cut prefix %q: the four literal spaces and the triple backticks are kept, never stripped into a synthesized fence", first, want)
+	}
+	markerMatch(t, reTailCutMarker, doc.Content, "within-item tail-cut marker")
 }

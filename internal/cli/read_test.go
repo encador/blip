@@ -1976,15 +1976,15 @@ func TestReadSectionNoSectionEchoBoundedMultiURL(t *testing.T) {
 // The read section's facts, frozen by job 0295 (task 2 of
 // work/0287-agent-help.architect/job.md): the usage forms (positional,
 // repeatable URLs; `-` reads the list from stdin), the output shape (one JSON
-// array, one object per URL in order), the flags (the whole-payload
-// --max-chars budget, the mutually exclusive views, --allow-private), the
+// array, one object per URL in order), the flags (the per-URL --max-chars
+// character budget, the mutually exclusive views, --allow-private), the
 // multi-URL semantics (per-entry error.code, exit 0 on partial, 7 when nothing
 // produced content, a single URL keeping its own 3/4/5), the bounding line, the
-// redirect rule, and the exit codes. One row per fact; see helpFactCase.
-// Measured at this base: the flags row reddens on the whole-payload budget;
-// every other row reddens on content the section does not carry at all (no
-// stdin form, no output shape, no multi-URL prose, no bounding line, no
-// redirect rule, no exit table).
+// redirect rule, and the exit codes. Job 0328 (architect 0326 task 1) re-pins
+// the budget as shared by content and the view's arrays, with omission notices
+// outside it. One row per fact; see helpFactCase.
+// Measured at this base: the flags and budget rows redden on the old
+// whole-payload claim; every other row is green.
 func TestReadHelpContent(t *testing.T) {
 	isolate(t)
 	args := []string{"read", "--help"}
@@ -2011,8 +2011,25 @@ func TestReadHelpContent(t *testing.T) {
 			args: args,
 			want: []string{"--max-chars", "20000", "--outline", "--section", "--for", "--links", "mutually exclusive", "--allow-private"},
 			wantAny: [][]string{
-				{"whole payload", "whole-payload", "whole output", "entire payload", "across all URLs"},
+				// Re-pinned by job 0328 (architect 0326 task 1): the cap is a
+				// character budget per URL, no longer a whole-payload budget.
+				{"character budget per URL", "per-URL character budget", "character budget per url"},
 				{"0 means the default", "0 → the default", "0 selects the default", "0 keeps the default", "0 restores the default"},
+			},
+		},
+		{
+			// Pinned by job 0328 from architect 0326 task 1: the budget is
+			// shared by content and the view's arrays, and omission notices sit
+			// outside it — they may put the output over the budget. The old
+			// "whole output of every view" claim is gone; the read help golden
+			// pins the exact replacement bytes.
+			name: "budget scope and omission exception",
+			args: args,
+			want: []string{"--max-chars", "outline entries", "section metadata", "links"},
+			regexps: []string{
+				`(?i)shared[\s\S]{0,60}content[\s\S]{0,80}(arrays|outline|links)`,
+				`(?i)omission notices?[\s\S]{0,160}(do not count|not counted|don't count|exempt|outside)`,
+				`(?i)omission notices?[\s\S]{0,240}(over (it|the budget)|exceed)`,
 			},
 		},
 		{
@@ -2093,4 +2110,111 @@ func TestReadHelpExitFiveNamesItsDesignCauses(t *testing.T) {
 	if !strings.Contains(entry, "pdf") {
 		t.Fatalf("read's exit-5 entry does not lead the unsupported media types with PDFs; measured entry: %q", entry)
 	}
+}
+
+// --- job 0316: one raw-line fence rule at the CLI --for boundary ---
+
+// rawLineFenceCLIMarkdownBody is case 1's fixture, with the closer carrying
+// a tab before its CR in the CRLF form. Measured on base 7ad9369: both line
+// endings exit 3 no_match for "fencedtoken".
+func rawLineFenceCLIMarkdownBody(crlf bool) string {
+	lines := []string{
+		"## Opening",
+		"",
+		"~~~ demo `sample`",
+		"## Not a section",
+		"",
+		"slot[key](fencedtoken)",
+		"~~~~",
+		"",
+		"## Closing",
+		"",
+		"Last thing.",
+	}
+	nl := "\n"
+	if crlf {
+		nl = "\r\n"
+		lines[6] = "~~~~\t"
+	}
+	return strings.Join(lines, nl) + nl
+}
+
+// readForFencedFixture runs --for fencedtoken over a loopback fixture and
+// returns its one successful passage payload and content.
+func readForFencedFixture(t *testing.T, contentType, body string) (map[string]any, string) {
+	t.Helper()
+	page := readPageType(t, contentType, body)
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--for", "fencedtoken", page)
+	if code != 0 {
+		t.Fatalf("read --for fencedtoken: exit code %d, want 0; stderr %q", code, errb.String())
+	}
+	arr := decodeReadArray(t, out.String())
+	if len(arr) != 1 {
+		t.Fatalf("a single URL yields a one-element array, got %d entries", len(arr))
+	}
+	doc := arr[0]
+	sections, _ := doc["sections"].([]any)
+	if len(sections) != 1 {
+		t.Fatalf("sections %v, want the one matching fenced passage", sections)
+	}
+	content, _ := doc["content"].(string)
+	return doc, content
+}
+
+func TestReadForRawLineFenceQueries(t *testing.T) {
+	t.Run("case 1 LF", func(t *testing.T) {
+		_, content := readForFencedFixture(t, "text/markdown; charset=utf-8", rawLineFenceCLIMarkdownBody(false))
+		for _, want := range []string{"~~~ demo `sample`", "## Not a section", "slot[key](fencedtoken)", "~~~~"} {
+			if !strings.Contains(content, want) {
+				t.Fatalf("content %q, want the whole fenced block with %q", content, want)
+			}
+		}
+	})
+
+	t.Run("case 1 CRLF", func(t *testing.T) {
+		_, content := readForFencedFixture(t, "text/markdown; charset=utf-8", rawLineFenceCLIMarkdownBody(true))
+		for _, want := range []string{"~~~ demo `sample`", "## Not a section", "slot[key](fencedtoken)", "~~~~"} {
+			if !strings.Contains(content, want) {
+				t.Fatalf("content %q, want the whole fenced block with %q", content, want)
+			}
+		}
+	})
+
+	t.Run("case 2 text/plain", func(t *testing.T) {
+		const body = "## Opening\n\n~~~ demo `sample`\n## Not a section\n\nslot[key](fencedtoken)\n~~~~\n"
+		_, content := readForFencedFixture(t, "text/plain; charset=utf-8", body)
+		for _, want := range []string{"~~~ demo `sample`", "## Not a section", "slot[key](fencedtoken)", "~~~~"} {
+			if !strings.Contains(content, want) {
+				t.Fatalf("content %q, want the whole fenced block with %q", content, want)
+			}
+		}
+	})
+
+	t.Run("case 3 headingless fence", func(t *testing.T) {
+		body := "````go\n" + strings.Repeat("prefix ", 180) + "\n```` not a closer\n\nslot[key](fencedtoken)\n`````\n"
+		_, content := readForFencedFixture(t, "text/markdown; charset=utf-8", body)
+		if !strings.HasPrefix(content, "````go\n") || !strings.HasSuffix(content, "`````\n") {
+			t.Fatalf("content %q, want the complete block from its four-backtick opener to its five-backtick closer", content)
+		}
+		if !strings.Contains(content, strings.Repeat("prefix ", 180)) {
+			t.Fatalf("content %q, want the full 1260-char line kept whole", content)
+		}
+		if !strings.Contains(content, "```` not a closer\n\nslot[key](fencedtoken)\n") {
+			t.Fatalf("content %q, want the shorter run with trailing text kept inside the block and the internal blank line intact", content)
+		}
+	})
+
+	t.Run("case 3 unfenced paragraph stays no_match", func(t *testing.T) {
+		page := readPageType(t, "text/markdown; charset=utf-8", "slot[key](fencedtoken)\n")
+		var out, errb bytes.Buffer
+		code := runCLI(t, &out, &errb, "read", "--allow-private", "--for", "fencedtoken", page)
+		if code != 3 {
+			t.Fatalf("read --for over an unfenced link destination: exit code %d, want 3; stderr %q", code, errb.String())
+		}
+		errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "no_match" {
+			t.Fatalf("error code %q, want no_match: an inline link destination is not ranking text", errCode)
+		}
+	})
 }

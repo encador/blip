@@ -95,17 +95,16 @@ func slugify(title string) string {
 // chunk per heading. A section's title is its own markdown heading line,
 // so the outline can never drift from the body it describes.
 //
-// Fence tracking has CommonMark's shape, local to the splitter: rank.go
-// and the cap cascade carry their own classifiers over trimmed lines and
-// keep them. A fence opens only on a raw line with at most three leading
-// spaces and no leading tab, then a run of three or more backticks or
-// tildes whose remainder - the info string - carries no backtick: that is
-// rank.go's fenceStart rule, and it is what keeps a line-start ```code```
-// span a code span instead of a fence. It closes only on a raw line with
-// at most three leading spaces, the same character repeated at least as
-// long as the opening run, and nothing but spaces or tabs after it
-// (extract.go's fenceClose shape). While a fence is open no line is a
-// heading, however much it looks like one.
+// Fence tracking reads the original line through extract.go's shared
+// fenceOpen and fenceClose: a fence opens only with at most three leading
+// ASCII spaces (a leading tab is no indent), a run of three or more
+// backticks or tildes, and no backtick after a backtick run - which keeps
+// a line-start ```code``` span a code span instead of a fence. It closes
+// only on the same indentation rule, the same character repeated at least
+// as long as the opening run, and nothing but spaces or tabs after it (one
+// line-ending CR aside). While a fence is open no line is a heading,
+// however much it looks like one, and an unclosed fence runs to the end of
+// the input.
 func splitSections(markdown string) (string, []mdSection) {
 	type heading struct {
 		start int
@@ -124,11 +123,11 @@ func splitSections(markdown string) (string, []mdSection) {
 		line := markdown[i:lineEnd]
 		switch {
 		case fenceRun > 0:
-			if splitFenceEnds(line, fenceMark, fenceRun) {
+			if fenceClose(line, fenceMark, fenceRun) {
 				fenceRun = 0
 			}
 		default:
-			if mark, run, ok := splitFenceStart(line); ok {
+			if mark, run, ok := fenceOpen(line); ok {
 				fenceMark, fenceRun = mark, run
 			} else if headingCandidate(line) {
 				if level, title, ok := atxHeading(strings.TrimSpace(line)); ok {
@@ -176,59 +175,6 @@ func headingCandidate(line string) bool {
 		return false
 	}
 	return indent == len(line) || line[indent] != '\t'
-}
-
-// splitFenceStart returns a raw line's opening fence: its character and run
-// length. The line carries at most three leading spaces (a leading tab
-// disqualifies - four columns), then a run of three or more backticks or
-// tildes, then an info string free of backticks. The backtick test is
-// rank.go's fenceStart precedent and CommonMark's own rule, and it is why
-// a line-start ```code``` span, a fence-like run closed on the same line,
-// is never a fence.
-func splitFenceStart(line string) (mark byte, run int, ok bool) {
-	indent := 0
-	for indent < len(line) && line[indent] == ' ' {
-		indent++
-	}
-	if indent > 3 {
-		return 0, 0, false
-	}
-	rest := line[indent:]
-	for _, m := range []byte{'`', '~'} {
-		n := 0
-		for n < len(rest) && rest[n] == m {
-			n++
-		}
-		if n >= 3 && !strings.ContainsRune(rest[n:], '`') {
-			return m, n, true
-		}
-	}
-	return 0, 0, false
-}
-
-// splitFenceEnds reports whether a raw line closes the fence opened by mark
-// repeated run times: at most three leading spaces (a leading tab
-// disqualifies), the same character at least as long as the opening run,
-// and only spaces or tabs after it. A shorter run is content inside the
-// block, and trailing text keeps the fence open. A trailing CR counts as
-// whitespace, not content: a CRLF body reaches the splitter with its \r
-// intact (decodePassthrough keeps it; the HTML path renders LF), so the
-// closer's CR is the line-ending convention and must not hold the block
-// open past the headings that follow it.
-func splitFenceEnds(line string, mark byte, run int) bool {
-	indent := 0
-	for indent < len(line) && line[indent] == ' ' {
-		indent++
-	}
-	if indent > 3 {
-		return false
-	}
-	rest := line[indent:]
-	n := 0
-	for n < len(rest) && rest[n] == mark {
-		n++
-	}
-	return n >= run && strings.Trim(rest[n:], " \t\r") == ""
 }
 
 // trimBlankLines drops leading and trailing whitespace-only lines from one
@@ -588,12 +534,12 @@ func looksLikeAutolink(s string) bool {
 // exactly at the cap by the fit measure (its terminator's newline is the
 // accepted overshoot) drops and cuts nothing, so it is not truncated.
 func assemble(preamble string, sections []mdSection, maxChars int) (string, bool) {
-	full := joinParts(preamble, chunks(sections), "")
-	if runeCount(full) <= maxChars {
+	parts := chunks(sections)
+	if joinedTotal(preamble, parts) <= maxChars {
 		// The whole body fits the cap: nothing was dropped or cut.
-		return full, false
+		return joinParts(preamble, parts, ""), false
 	}
-	r := capCascade(preamble, chunks(sections), maxChars, true)
+	r := capCascade(preamble, parts, maxChars, true)
 	return r.content("sections"), r.truncated()
 }
 
@@ -665,10 +611,26 @@ func (r capResult) content(noun string) string {
 // --for passes the top-ranked passage's own nature.
 func capCascade(prefix string, items []string, maxChars int, firstHeaded bool) capResult {
 	r := capResult{prefix: prefix}
-	whole := func(n int) int { return runeCount(joinParts(prefix, items[:n], "")) }
+	prefixWidth := partWidth(prefix)
+	prefixWhole := 0
+	if prefixWidth > 0 {
+		prefixWhole = prefixWidth + 1
+	}
 
+	// Scan the items once, carrying the running joinParts width. The fit
+	// test is monotone, so the first candidate over the cap ends the scan.
+	width := prefixWidth
 	kept := 0
-	for kept < len(items) && whole(kept+1) <= maxChars {
+	for kept < len(items) {
+		candidate := addJoinWidth(width, partWidth(items[kept]))
+		total := candidate
+		if total > 0 {
+			total++
+		}
+		if total > maxChars {
+			break
+		}
+		width = candidate
 		kept++
 	}
 	switch {
@@ -678,13 +640,15 @@ func capCascade(prefix string, items []string, maxChars int, firstHeaded bool) c
 	case kept > 0:
 		// The kept prefix fits; the tail drops whole.
 		r.parts = items[:kept]
-	case len(items) > 0 && whole(0) <= maxChars:
+	case len(items) > 0 && prefixWhole <= maxChars:
 		// The prefix fits but not even the first item does: cut that item
 		// within. When its heading line alone exceeds the cap it drops
-		// whole, its whole chunk counted.
-		cut, paras, paraChars, tailChars, ok := capCutOne(items[0], firstHeaded, func(text string) bool {
-			return joinedWidth(prefix, []string{text}) <= maxChars
-		})
+		// whole, its whole chunk counted. A candidate is measured as the
+		// prefix plus its own width, never rebuilt to be counted.
+		fit := func(w int) bool {
+			return addJoinWidth(prefixWidth, w) <= maxChars
+		}
+		cut, paras, paraChars, tailChars, ok := capCutOne(items[0], firstHeaded, fit)
 		if ok {
 			r.parts = []string{cut}
 			r.paras, r.paraChars, r.tailChars = paras, paraChars, tailChars
@@ -694,9 +658,10 @@ func capCascade(prefix string, items []string, maxChars int, firstHeaded bool) c
 		// item - a headingless body, or the preamble left alone - and is
 		// cut within. The preamble privileges no line, so its cut cannot
 		// fail: the rune level always fits, and ok is discarded as true.
-		cut, paras, paraChars, tailChars, _ := capCutOne(prefix, false, func(text string) bool {
-			return joinedWidth("", []string{text}) <= maxChars
-		})
+		fit := func(w int) bool {
+			return w <= maxChars
+		}
+		cut, paras, paraChars, tailChars, _ := capCutOne(prefix, false, fit)
 		r.prefix = cut
 		r.paras, r.paraChars, r.tailChars = paras, paraChars, tailChars
 	}
@@ -722,8 +687,11 @@ func capCascade(prefix string, items []string, maxChars int, firstHeaded bool) c
 // heading is data, cut like any other line, so nothing can vanish. Every
 // item rides the one cascade: paragraphs, then whole lines, then runes,
 // the rune level only when not even one whole line fits. fits reports
-// whether a candidate item text fits the cap.
-func capCutOne(text string, headed bool, fits func(string) bool) (kept string, paras, paraChars, tailChars int, ok bool) {
+// whether a candidate text of the given rune width fits the cap; a zero
+// width means no emitted text. Paragraph candidates are measured from a
+// running width, while the line and rune fallbacks keep their original
+// string-shaped checks over that fit.
+func capCutOne(text string, headed bool, fits func(width int) bool) (kept string, paras, paraChars, tailChars int, ok bool) {
 	heading, body := "", text
 	if headed {
 		if line, rest, isHeading := splitHeadingLine(text); isHeading {
@@ -738,26 +706,34 @@ func capCutOne(text string, headed bool, fits func(string) bool) (kept string, p
 		parts = append(parts, blocks...)
 		return strings.Join(parts, "\n\n")
 	}
+	fitsText := func(text string) bool { return fits(partWidth(text)) }
 
 	blocks := capBlocks(body)
 	if len(blocks) == 0 {
 		// A heading-only item has no block to cut: it is either its
 		// heading line alone or it drops whole.
-		if !fits(join(nil)) {
+		if !fitsText(join(nil)) {
 			return "", 0, 0, 0, false
 		}
 		return join(nil), 0, 0, 0, true
 	}
+
 	// Whole trailing paragraphs drop first, the first paragraph always
-	// remaining as the block to cut inside.
+	// remaining as the block to cut inside. Measure the full join once,
+	// then carry its width down as trailing blocks drop, so no candidate
+	// prefix is rebuilt.
 	n := len(blocks)
-	for n > 1 && !fits(join(blocks[:n])) {
+	width := joinedWidth(heading, blocks)
+	for n > 1 && !fits(width) {
 		n--
+		w := runeCount(blocks[n])
+		paraChars += w
+		width -= w + 2
 	}
-	if fits(join(blocks[:n])) {
-		return join(blocks[:n]), len(blocks) - n, runeChars(blocks[n:]), 0, true
+	if fits(width) {
+		return join(blocks[:n]), len(blocks) - n, paraChars, 0, true
 	}
-	if !fits(join(nil)) {
+	if !fitsText(join(nil)) {
 		// The heading line alone exceeds the cap: the item drops whole.
 		return "", 0, 0, 0, false
 	}
@@ -772,8 +748,8 @@ func capCutOne(text string, headed bool, fits func(string) bool) (kept string, p
 
 	// The heading line fits alone: cut inside the first paragraph at its
 	// last line boundary that fits, then at runes. The line count is a
-	// monotone fit search, so binary-search it rather than re-joining and
-	// re-counting the whole paragraph once per line removed.
+	// monotone fit search, so binary-search it; each string candidate is
+	// measured through fitsText, and only the chosen prefix is joined.
 	first := blocks[0]
 	dropped := len(blocks) - 1
 	paraChars = runeChars(blocks[1:])
@@ -781,7 +757,7 @@ func capCutOne(text string, headed bool, fits func(string) bool) (kept string, p
 	lo, hi := 0, len(lines)
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
-		if fits(join([]string{strings.Join(lines[:mid], "\n")})) {
+		if fitsText(join([]string{strings.Join(lines[:mid], "\n")})) {
 			lo = mid
 		} else {
 			hi = mid - 1
@@ -797,7 +773,7 @@ func capCutOne(text string, headed bool, fits func(string) bool) (kept string, p
 		lo, hi := 0, len(runes)
 		for lo < hi {
 			mid := (lo + hi + 1) / 2
-			if fits(join([]string{string(runes[:mid])})) {
+			if fitsText(join([]string{string(runes[:mid])})) {
 				lo = mid
 			} else {
 				hi = mid - 1
@@ -810,46 +786,56 @@ func capCutOne(text string, headed bool, fits func(string) bool) (kept string, p
 }
 
 // capBlocks splits markdown body text at blank lines (whitespace-only line
-// runs), returning the trimmed blocks in order. It tracks fences the
-// CommonMark way, so a fenced code block is one atomic block and a blank
-// line inside it is content, never a paragraph boundary: a fence opens with
-// a run of three or more backticks or tildes, and only a line of the same
-// character with a run at least as long, alone on its line, closes it.
-// That is stricter than splitParagraphs' toggle, which a four-backtick
-// fence (html2md's answer to an embedded triple-backtick fence) would
-// close at an inner ``` line and then split at the following blank line.
-// splitParagraphs keeps its own use for --for packing; the cap cascade
-// uses this splitter only.
+// runs), returning the blocks in order. It tracks fences through extract.go's
+// shared raw-line fenceOpen and fenceClose, so a fenced code block is one
+// atomic block and a blank line inside it is content, never a paragraph
+// boundary. Reading the original line matters twice here: a four-space or
+// tab-indented marker line is indented code, not a fence, and a fenced block's
+// text keeps its delimiter indentation and would-be closer CRs, so hasFence
+// cannot be fooled by a trimmed copy. A fence-shaped marker fenceOpen refused
+// marks the block raw, so its literal indentation survives; the block's leading
+// edge is still trimmed unless its first content line is itself delimiter-shaped
+// (blockText's shape rule), so ordinary prose ahead of a retained marker loses
+// its indent as before.
 func capBlocks(body string) []string {
 	var out []string
 	var cur []string
-	fence := "" // the opening run while inside a fence
+	var fenceMark byte
+	fenceRun := 0
+	raw := false
 	flush := func() {
 		if len(cur) == 0 {
 			return
 		}
-		if text := strings.TrimSpace(strings.Join(cur, "\n")); text != "" {
+		if text := blockText(cur, raw); text != "" {
 			out = append(out, text)
 		}
 		cur = cur[:0]
+		raw = false
 	}
 	for _, line := range strings.Split(body, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if fence != "" {
+		if fenceRun > 0 {
 			cur = append(cur, line)
-			if capFenceEnd(trimmed, fence) {
-				fence = ""
+			if fenceClose(line, fenceMark, fenceRun) {
+				fenceRun = 0
 			}
 			continue
 		}
-		if run, ok := capFenceStart(trimmed); ok {
-			fence = run
+		if mark, run, ok := fenceOpen(line); ok {
+			fenceMark, fenceRun, raw = mark, run, true
 			cur = append(cur, line)
 			continue
 		}
+		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			flush()
 			continue
+		}
+		if _, _, ok := fenceOpen(trimmed); ok {
+			// Trimming this line would hand consumers a fence the raw line
+			// never opened: keep the block raw so its literal indentation
+			// survives and the one classifier still reads the same answer.
+			raw = true
 		}
 		cur = append(cur, line)
 	}
@@ -859,45 +845,15 @@ func capBlocks(body string) []string {
 
 // hasFence reports whether block carries a fence opening line: a block that
 // contains a fenced code block is atomic, never cut inside at a line or
-// rune boundary.
+// rune boundary. The classification reads each stored line raw, so an
+// indented marker the cap keeps literal is not mistaken for a fence.
 func hasFence(block string) bool {
 	for _, line := range strings.Split(block, "\n") {
-		if _, ok := capFenceStart(strings.TrimSpace(line)); ok {
+		if _, _, ok := fenceOpen(line); ok {
 			return true
 		}
 	}
 	return false
-}
-
-// capFenceStart returns the opening run of a fence line: a run of three or
-// more backticks or tildes at the line's start (leading whitespace aside).
-// No backtick may follow the run: a line-start code span (a ``` span behind
-// a longer delimiter run closed on the same line) is not a fence. CommonMark
-// forbids a backtick in a backtick fence's info string; rank.go's fenceStart
-// applies the same test to both marks, so the cascade agrees with it.
-func capFenceStart(trimmed string) (string, bool) {
-	for _, mark := range []byte{'`', '~'} {
-		n := 0
-		for n < len(trimmed) && trimmed[n] == mark {
-			n++
-		}
-		if n >= 3 && !strings.ContainsRune(trimmed[n:], '`') {
-			return trimmed[:n], true
-		}
-	}
-	return "", false
-}
-
-// capFenceEnd reports whether line closes the fence opened by run: the line
-// is the same character repeated at least as many times, alone on its line.
-// A shorter run is an inner line of the block, and trailing text keeps the
-// fence open.
-func capFenceEnd(trimmed, run string) bool {
-	n := 0
-	for n < len(trimmed) && trimmed[n] == run[0] {
-		n++
-	}
-	return n >= len(run) && n == len(trimmed)
 }
 
 // splitHeadingLine splits an item into its heading line and body when it
@@ -911,25 +867,47 @@ func splitHeadingLine(text string) (heading, body string, ok bool) {
 	return line, rest, true
 }
 
+// partWidth is one part's rune width as joinParts measures it: a
+// whitespace-only part contributes nothing, so a zero width means no
+// emitted text.
+func partWidth(part string) int {
+	if strings.TrimSpace(part) == "" {
+		return 0
+	}
+	return runeCount(part)
+}
+
+// addJoinWidth appends one part of width w to a joinParts payload whose
+// current width is width (zero when empty). A zero-width part is ignored
+// and takes no separator.
+func addJoinWidth(width, w int) int {
+	if w == 0 {
+		return width
+	}
+	if width > 0 {
+		width += 2
+	}
+	return width + w
+}
+
 // joinedWidth is the rune width of joinParts without the newline it ends
 // the content with: the cap measures the content itself, and that last
 // newline is the body's own terminator.
 func joinedWidth(prefix string, parts []string) int {
-	n := 0
-	add := func(s string) {
-		if strings.TrimSpace(s) == "" {
-			return
-		}
-		if n > 0 {
-			n += 2
-		}
-		n += runeCount(s)
-	}
-	add(prefix)
+	width := addJoinWidth(0, partWidth(prefix))
 	for _, p := range parts {
-		add(p)
+		width = addJoinWidth(width, partWidth(p))
 	}
-	return n
+	return width
+}
+
+// joinedTotal is runeCount(joinParts(preamble, parts, "")): the joined
+// width plus the terminating newline a nonempty payload carries.
+func joinedTotal(preamble string, parts []string) int {
+	if width := joinedWidth(preamble, parts); width > 0 {
+		return width + 1
+	}
+	return 0
 }
 
 // runeChars sums the rune counts of parts.

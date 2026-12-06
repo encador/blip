@@ -17,7 +17,7 @@ one search destination; unreachable is a terminal error, never a reroute), no
 detached supervisor or daemon, no cache of any kind, no plain-text view
 flag for `read` (non-HTML media types pass through verbatim by content
 type, §7; HTML pages are markdown only), no robots.txt consultation, no
-external (`!!`) bangs, no interactive prompts. Section 11 lists what is
+external (`!!`) bangs, no interactive prompts. Section 13 lists what is
 deferred rather than rejected.
 
 ---
@@ -28,7 +28,7 @@ deferred rather than rejected.
 - `search`, `read` and `doctor` are pure Go with no platform-specific
   behaviour and are expected to work on macOS/Windows without being gated.
 - `instance up|down` is **Linux-only in v1**; container-runtime detection on
-  Windows is untested and deferred (§11).
+  Windows is untested and deferred (§13).
 
 ## 2. Process layout
 
@@ -89,11 +89,10 @@ flags appear in the header alone, sections list only their own flags.
 An unknown command word is `unknown_command` with the message naming
 the word and suggesting `blip --help`.
 
-**Output encoding is JSON always.** stdout carries the payload as one
-single-line JSON value per call (`search`, and later `read` and
-`doctor`), whatever the stdout type — blip's consumers are agents and
-they always exec it through a pipe; there is no TTY branch and no
-isatty check. Exceptions, always text, never JSON:
+**Output encoding is JSON always.** When `search`, `read` or `doctor`
+returns a payload, stdout carries it as a single-line JSON value,
+regardless of whether stdout is a terminal or a pipe. Exceptions,
+always text, never JSON:
 
 - `instance up` prints **only the URL line** to stdout (progress and
   warnings are text on stderr), so `SEARXNG_URL=$(blip instance up)`
@@ -124,7 +123,7 @@ history, nothing to purge.
 
 | thing | value |
 |---|---|
-| state file | `$XDG_STATE_HOME/blip/instance.json` — `{url, container_id, backend, version, started_at}`; `version` is the image ref the container was created from (pinned 2026-11-26) |
+| state file | `$XDG_STATE_HOME/blip/instance.json` — `{url, container_id, backend, version, started_at}`; `version` is the selected image ref, also carried by `com.blip.image` |
 | locks | `$XDG_RUNTIME_DIR/blip/instance.lock` (fallback `$TMPDIR/blip-$UID/`) |
 | settings file | `$XDG_STATE_HOME/blip/settings.yml` — embedded bytes, written by blip, never parsed |
 | container | name `blip-searxng-<uid>`; labels `com.blip.searxng=<uid>`, `com.blip.settings-sha256`, `com.blip.image` |
@@ -155,11 +154,11 @@ job (§8).
 | 2 | bad arguments: bad flag or value, query ≥ 500 chars, blocked target, combined `read` view flags, `!!` external bang |
 | 3 | no results / no extractable content (distinct from failure) |
 | 4 | target unavailable: instance unreachable, no URL configured, container failed to start, fetch failed |
-| 5 | upstream or policy error: 403 html-only instance, paywall/too large, blocked cross-site redirect, unsupported media type, settings write, state inconsistency |
+| 5 | upstream or policy error: search returned HTTP 403, response too large, blocked redirect, unsupported media type, settings write failure, state inconsistency |
 | 7 | multi-URL `read` in which no URL produced content (per-URL codes are in the JSON) |
 
-Per command: `search` 0/2/3/4/5 · `read` 0/2/3/4/5/7 · `doctor` 0/4/5 ·
-`instance up` 0/4/5 · `instance down` 0/4. (6 is retired; nothing in blip
+Per command: `search` 0/2/3/4/5 · `read` 0/2/3/4/5/7 · `doctor` 0/2/4/5 ·
+`instance up` 0/2/4/5 · `instance down` 0/2/4. (6 is retired; nothing in blip
 rate-limits itself.)
 
 ## 6. `blip search`
@@ -183,14 +182,14 @@ engine/category names and abbreviations both work. `--help` lists the common
 ones. There are no `--engines`, `--categories`, `--language`, `--safesearch`,
 `--page` or `--format` flags.
 
-**`!!` external bangs are refused.** They do not return results: SearXNG
-answers with a 302 whose `Location` points at a third-party engine. Following
-it would make blip itself talk to that site, so the client never follows
-redirects: a 3xx whose `Location` is an absolute foreign URL is exit `2`
-(`external_bang`) naming the target; a same-origin or relative 3xx is not a
-bang — the instance itself is redirecting, and it is exit `4`
-(`unexpected_redirect`) naming the target and saying it was not followed
-(2026-11-28, DECISIONS).
+**`!!` external bangs are refused.** SearXNG answers with a 302 pointing
+at a third-party engine rather than returning results. Search never follows
+redirects. When the client receives a 3xx response, it returns exit `2`
+(`external_bang`) if `Location` is an absolute HTTP(S) URL with a hostname
+different from the instance's. The hostname comparison is case-insensitive;
+a change of scheme or port alone does not count. Other 3xx responses are
+exit `4` (`unexpected_redirect`). Both errors say the redirect was not
+followed and name the target if available (2026-11-28, DECISIONS).
 
 **Typo detection without `/config`:** if the echoed `query` still contains a
 token with a `!` or `:` prefix, that bang was not consumed and was searched as
@@ -259,7 +258,7 @@ blip read <url…>                # 1..N URLs, or - (one URL per line)
 
 | flag | meaning |
 |---|---|
-| `--max-chars` | output cap, default **20000** (0 is the default too); the cap bounds the **whole returned payload** on every view — shared across `content` and the arrays (2026-11-28, DECISIONS) — whole items drop first, a single remaining item that alone exceeds the remainder is cut at its finest internal boundary (paragraphs, then lines, then runes), the marker counting what was omitted |
+| `--max-chars` | character budget per URL, default **20000** (0 selects the default); shared by `content` and the view arrays. Omission markers are not charged to the budget, and it does not bound the size of the serialized JSON response. See allocation and truncation rules below. |
 | `--outline` | only the heading outline: `[{id, level, title, chars}]` |
 | `--section <id\|heading>` | one section by id or heading text; repeatable |
 | `--for <query>` | rank sections against the query (BM25 over heading+paragraph chunks); top 3 passages |
@@ -272,32 +271,34 @@ exclusive.** Any two in one call is exit `2`; an explicitly false view flag
 composes with any
 of them. An agent that wants two views makes two calls.
 
-JSON form — an array always, one object per URL, whatever the count:
+When `read` emits a stdout payload, it is a JSON array with one object per
+URL, in input order, even for one URL:
 
 ```json
-{"url": "…", "final_url": "…", "title": "…", "published": null, "modified": null,
- "lang": "en", "content_type": "text/html", "extraction": "http",
- "chars": 18422, "truncated": false, "needs_js": false,
- "content": "## Service\n…",
- "outline": [{"id": "service", "level": 2, "title": "Service", "chars": 2100}],
- "sections": [], "links": []}
+[
+  {"url": "…", "final_url": "…", "title": "…", "published": null, "modified": null,
+   "lang": "en", "content_type": "text/html", "extraction": "http",
+   "chars": 12, "truncated": false, "needs_js": false,
+   "content": "## Service\n…",
+   "outline": [{"id": "service", "level": 2, "title": "Service", "chars": 12}],
+   "sections": [], "links": []}
+]
 ```
 
 - **Markdown is the only body format.** No `--as text`: of the 11–35 % saved
   by stripping, 75–95 % is link targets (which `--links` already exposes);
   the syntax itself is 2–3 %, and dropping it costs heading ids, code-fence
   languages and list structure.
-- **No token accounting.** `chars` measures `content` alone (2026-11-28,
-  DECISIONS); a token field would be
-  a guess or a per-model tokeniser. `--max-chars` is the budget knob — one
-  number for the whole payload (the cap block below).
+- **No token accounting.** `chars` counts runes in `content` alone
+  (2026-11-28, DECISIONS). It does not measure how much of the shared
+  `--max-chars` budget was used.
 - **The payload's `url` is the caller's named URL with userinfo stripped**
   (as `final_url` always was; 2026-11-28, DECISIONS): a credential in a URL
   never reaches stdout, stderr or the `Referer`.
 - **Extraction produces a document model, not a blob**: an ordered list of
   sections (id, level, heading title, char count) plus front matter, links and
-  metadata. The view flags are views onto that model; `--max-chars` bounds
-  whatever is returned (the cap block below).
+  metadata. The flags select views of that model; the same budget applies
+  to every view.
 - **Section ids** are slugs of the heading with a numeric suffix on
   duplicates (`service`, `service-2`), stable within a run so a follow-up
   `--section` call addresses the same content.
@@ -351,14 +352,19 @@ transform is generic, no class names, no site list (the GitHub
 `div.markdown-heading` shape, measured 27 source headings → 0 surviving,
 restored to 15 by the unwrap). Tables render as GFM markdown tables with
 minimal cell padding, from the stock `plugin/table` of the html-to-markdown
-module (§12's listed packages unchanged). The splitter's fence tracking
-is CommonMark-shaped (2026-11-28, DECISIONS, superseding the 2026-11-25
-boundary entry's "cosmetic" claim): a fence opens only on a line-start
-run of 3+ backticks or tildes with ≤3 leading spaces and nothing but
-whitespace after the run, and closes only on a run of the same character
-at least as long — a line-start ``` code span is never a fence; a heading
-line carries ≤3 leading spaces, deeper indentation is code; chunk
-trimming never strips a code line's indentation.
+module (§12's listed packages unchanged). Markdown sniffing, section
+splitting, passage packing and scoring, and the cap cascade use the same
+raw-line fence rule (2026-12-04, DECISIONS). An opener has zero to three
+ASCII spaces (no leading tab), then a run of at least three backticks or
+at least three tildes. Only the backtick form forbids backticks in its
+info string, so a line-start backtick code span is not a fence. A closer
+has the same indentation rule, the same character repeated at least as
+many times as in the opener, and only spaces or tabs after the run. A
+line-ending CR is ignored for classification, not stripped to make the
+line parse. An ATX heading is only recognized outside a fence and with
+at most three leading spaces and no leading tab. Trimming preserves a
+retained indented marker line's indentation so it does not become a
+fence; this is not parsing indented code blocks.
 
 **Known limitations, recorded not chased** (2026-11-28, DECISIONS):
 setext (`===`/`---`) headings are not recognised — the markdown branch is
@@ -371,17 +377,17 @@ empty — unaddressable by `--section`, by design); a section ends at the
 next heading of any level (no subtree selection).
 
 **View payloads and cap composition** (the shared budget, 2026-11-28,
-DECISIONS, revising the 2026-11-25/27 cap-composition pins): the cap
-bounds the whole returned payload, and the allocation is
-navigation-first: the outline draws first — entries weighed by their own
-serialized chars (id, title, level, chars), whole trailing entries drop —
-then the view's `sections` metadata entries (own chars, whole trailing
-entries drop), then the main field — content, links or passages — takes
+DECISIONS, revising the 2026-11-25/27 cap-composition pins): each URL gets
+its own budget. The outline draws first, then the view's `sections`
+metadata. For both arrays, an entry costs the rune count of its `id` and
+`title` plus the decimal digits of its `level` and `chars`; whole trailing
+entries drop. The main field — content, links or passages — takes
 the remainder through the 2026-11-27 cascade unchanged within it: whole
 items drop from the tail first, and when a single remaining item alone
 exceeds the remainder it is cut at its finest internal boundary —
-paragraphs (blank lines, fences atomic), then lines, then runes — the
-marker counting what was omitted; a section is never reduced below its
+paragraphs (blank lines outside fences), then lines, then runes. A
+recognized fence is atomic throughout and drops whole if it cannot fit.
+The marker counts what was omitted; a section is never reduced below its
 heading line, and the headingless default view is preamble-only and
 rides the same cascade. Every field reports its own omissions through
 the marker forms (`… M outline entries omitted (C chars)` and the
@@ -392,8 +398,7 @@ pin, a bounded overshoot). One 20000 default serves every view. Per
 view:
 
 - `--outline`: `outline` populated, `content` empty (or the marker),
-  `sections` and `links` empty; the outline draws the whole cap, entries
-  weighed by their own serialized chars, whole trailing entries dropped.
+  `sections` and `links` empty; the outline can use the full budget.
 - `--section`: `sections` carries the matched entries in document order
   (argument order is irrelevant), `content` their markdown joined in the
   same order. An id match is exact and wins over a title collision; a
@@ -407,7 +412,10 @@ view:
   zero-score chunks are never filler (DECISIONS 2026-11-25: the model
   has no score field, so filler would look ranked). BM25 with k1=1.2,
   b=0.75, idf=ln(1+(N-df+0.5)/(df+0.5)), the length unit the rune
-  count of the chunk text. `sections` carries one entry per passage —
+  count of the chunk text. Packing keeps recognized fences atomic, even
+  when one exceeds the packing target. Scoring tokenizes fenced code as
+  code; ordinary inline link destinations outside fences are excluded.
+  `sections` carries one entry per passage —
   the parent section's
   `id`/`level`/`title` and the passage's own `chars` (duplicate parent ids
   allowed) — and `content` is the passages in rank order, each under its
@@ -454,12 +462,14 @@ same-origin stays as ever. Instance-facing requests — search, doctor, the
 instance readiness poll — keep `User-Agent: blip/<version>` and nothing
 else: blip identifies itself to blip's own destination (§11).
 
-**Multiple URLs.** Every URL is processed even if some fail. A failed entry
-is `{url, error: {code, message}}`. Exit `0` if at least one URL produced
-content, `7` if none did (N>1); a single URL keeps `3`/`4`/`5`. `-` reads one
-URL per line, cannot be combined with positional URLs, caps stdin at
-1 MiB (over → `invalid_flag`, 2026-11-28, DECISIONS), and empty stdin is
-exit `2`.
+**Single and multiple URL failures.** After argument validation, a failure
+for a single URL leaves stdout empty and writes the error object to stderr,
+with exit `2`, `3`, `4` or `5` as listed below. With multiple URLs, every URL
+is processed even if some fail, and failed entries take the form
+`{url, error: {code, message}}` in the stdout array. Exit `0` if at least one
+URL produced content, or `7` if none did. `-` reads one URL per line and
+cannot be combined with positional URLs. Stdin is capped at 1 MiB
+(over → `invalid_flag`, 2026-11-28, DECISIONS); empty stdin is exit `2`.
 
 **Failure taxonomy** (in `error.code`, so an agent can retry elsewhere
 instead of guessing):
@@ -484,30 +494,31 @@ instead of guessing):
 blip doctor [--probe] [--engines a,b] [--all-engines]
 ```
 
-**Default (offline, fast):** the resolved URL **and its source**
-(`flag|env|state`), the `instance.json` contents (the state record's five
-keys: url, container_id, backend, version, started_at — pinned 2026-11-25;
-there is no port in the record) and `/healthz` reachability. No engine
-traffic. An unreachable instance exits `4` — doctor is a diagnosis command,
-not a passive report; a state inconsistency exits `5`.
+**Default (no engine probes):** report the resolved URL **and its source**
+(`flag|env|state`) and the `instance.json` contents (five keys: `url`,
+`container_id`, `backend`, `version`, `started_at`; no port field). If the
+resolved URL is usable, request `/healthz` to check reachability. There is
+no engine traffic.
 
 **The findings are the payload** (pinned 2026-11-25, DECISIONS): doctor
-writes its single-line JSON to stdout on every diagnosis it can make,
-including the failing ones — unreachable, problems, failed engines — and
-never renders those as the stderr error object; the exit code carries the
-severity, and stderr carries nothing in v1 doctor. The one exception is the
-shared instance-command flow: nothing configured and no state file at all →
-exit `4` with the `no_url` hint on stderr, no payload.
+writes its single-line JSON diagnosis to stdout, including unreachable
+instances, state problems and failed engines. It reports their severity
+through the exit code, not through a stderr error. Argument errors still
+use the stderr error object with no payload. If no URL resolves and there
+is no state finding, doctor likewise emits no payload and exits `4` with
+the shared `no_url` hint on stderr.
 
 `ok` is `reachable ∧ problems empty ∧ (with --probe) every probed engine
-ok`. Exit: `0` healthy; `4` unreachable — it wins over problems, and the
-payload carries both; `5` problems found or a probed engine failed; `2`
-argument errors, which win over resolution as ever. `--probe` over the
-pruned enabled set costs 4–9 s measured (11 enabled engines; ≤ 25 s
-budget; 2026-11-27, DECISIONS).
+ok`. Exit: `0` healthy; `4` if an attempted reachability check failed — it
+wins over problems, and the payload carries both; `5` for problems or a
+failed engine otherwise; `2` for argument errors. M15's live acceptance
+budget is ≤ 25 s for a named probe of the five core managed engines below.
+A default probe still checks all seven enabled engines and can exit `5`
+if DuckDuckGo or Brave fails. For comparison, M8's previous 11-engine set
+took 4–9 s in its live measurements (2026-11-27, DECISIONS).
 
 **Problems carry call-level findings, from a closed registry** (pinned
-2026-11-25, DECISIONS): `state.invalid` — offline, the state file exists but
+2026-11-25, DECISIONS): `state.invalid` — the state file exists but
 is unusable (unreadable, malformed, no url, or a url that is not a usable
 http(s) URL — v1's whole definition; container-vs-state checks are M6's);
 the state url's usability is a finding, never a dial gate: the dial
@@ -540,10 +551,15 @@ honoured). Every instance-facing response body caps at 8 MiB — a body
 over the cap is the existing unusable-body finding for its step
 (`config.unreadable` for `/config`, `search.unavailable` for the
 preflight, the engine's `error` for a probe; 2026-11-28, DECISIONS).
-`engines[].name` and `engines[].error` echo capped at 500 runes. There is
-no total deadline across engines: the sequence runs on per-engine budgets,
-and `--all-engines` against a stock instance runs as long as its engine
-list takes — §8's wall-time line describes the managed set only.
+In the JSON payload, `engines[].name` and `engines[].error` echo at most
+their first 500 runes, without a truncation marker. That cap is for display
+only: the full decoded name from `/config` is used for selection, the
+`engines` query value, and exact matching in `unresponsive_engines`.
+Distinct engines can have the same displayed name; the display value is
+not necessarily a valid `--engines` value. There is no total deadline
+across engines: the sequence runs on per-engine budgets, and
+`--all-engines` against a stock instance runs as long as its engine list
+takes — §8's wall-time line describes the managed set only.
 
 **The per-engine probe** is one
 `GET /search?q=blip-doctor&format=json&engines=<name>` — SearXNG's `engines`
@@ -564,7 +580,8 @@ name unknown to `/config` → exit `2` `invalid_flag` naming it, checked
 after `/config` and before any probe request. `--engines`/`--all-engines`
 without `--probe` → exit `2`; both together allowed, the named set wins;
 `--engines` values are trimmed and a blank-after-trim value is
-`invalid_flag`.
+`invalid_flag`. The trimmed value must match the full decoded name,
+not a displayed prefix.
 
 Output JSON:
 `{ok, url, source, reachable, instance, version, limiter, public_instance,
@@ -582,13 +599,12 @@ every query, engines returning 0 results silently) are reported by
 `doctor --probe`, and the fix is to prune engines in `settings.yml`
 (`use_default_settings: {engines: {remove|keep_only}}`) on an instance you
 run yourself. The managed instance ships a fixed embedded engine set and is
-not user-configurable — the embedded settings prune to a measured working
-set, pinned by the file's own `keep_only` (2026-11-27, DECISIONS): 11
-enabled engines, every one probed green live on this machine — google cse
-(the only measured-green general engine), google cse images, github,
-stackoverflow, superuser, askubuntu, mdn, mankier, brave.images, pexels,
-wikicommons.images — plus `brave` kept disabled because it defines the
-network brave.images needs. No health.json, no
+not user-configurable. M15 keeps seven enabled engines: five core engines
+(`google cse`, `google cse images`, `github`, `stackoverflow`, `mdn`) and
+`duckduckgo` and `brave` for web search. The only DuckDuckGo variant is
+stock `duckduckgo` (`!ddg`), using `https://html.duckduckgo.com/html/`.
+DuckDuckGo and Brave stay enabled regardless of probe or search results.
+`google cse images` is the only image engine. No health.json, no
 `--engine-health`, no hysteresis.
 
 ## 9. `blip instance up|down`
@@ -601,13 +617,15 @@ blip instance down
 nerdctl is the **only managed runtime** (2026-11-27, DECISIONS):
 detection is always `nerdctl` in PATH, there is no `--runtime` flag
 on either command — a passed `--runtime` is an unknown flag under
-§3's ordinary rules — and any other setup points `--url` at an
-instance its user runs themselves. (docker and podman backends
-shipped in M6 and were removed unmeasured-green only on nerdctl;
-podman additionally failed live: socket off by default, then the
-settings bind unreadable under SELinux — see DECISIONS.)
+§3's ordinary rules. To use another setup, point `--url` at an instance you
+run yourself. M6 shipped Docker and Podman backends; M7 removed them and
+kept nerdctl, the only runtime that passed live checks. Podman's socket
+was off by default, and its settings bind mount was unreadable under
+SELinux (see DECISIONS, 2026-11-27).
 
-`up` is idempotent, synchronous and single-run:
+`up` is synchronous and single-run. It reuses a healthy instance when the
+selected image ref and settings labels match. A mutable tag moving upstream
+is not a reason to replace a healthy instance.
 
 1. `flock` `instance.lock`.
 2. Detect the runtime (below), read `instance.json`, resolve the container:
@@ -617,27 +635,40 @@ settings bind unreadable under SELinux — see DECISIONS.)
      sweeps the label, then `up`);
    - state and container disagree (the recorded backend is not the
      runtime in effect — 2026-11-28, DECISIONS; recorded backend cannot inspect the
-     recorded id; id resolves to a container without our label; recorded port
-     differs from the published port — the comparison applies to a
-     **running** recorded container (a stopped one reports no port; it is
-     the recreate case, never exit 5); a labelled container that is not the
-     recorded id) → exit `5`;
+     recorded id; id resolves to a container without our label; a labelled
+     container is not the recorded id) → exit `5`;
+   - for a **running** recorded container, the recorded URL must exactly
+     equal `http://127.0.0.1:<published-port>` with a valid port (1–65535)
+     and no other components. A disagreement → exit `5` `state_mismatch`
+     identifying the URL disagreement, with empty stdout and no probe,
+     pull, settings change, state repair, or container mutation. A stopped
+     container may report no port; skip the URL comparison and recreate
+     under the same backend, owner and label rules;
    - state present, container gone, no labelled container → cold start;
    - labels `com.blip.settings-sha256` or `com.blip.image` differ from the
-     current build → pull the image (verifying it exists) **before** the
-     stop/remove, then cold start (a new binary recreates
-     automatically; there is no `--recreate`; 2026-11-28, DECISIONS —
-     the destructive step never precedes the step that can fail outside
-     the machine). A failed `up` that has already removed the recorded
-     container deletes `instance.json`: no state record outlives its
-     container;
-   - labels match and `/healthz` answers → exit `0`;
-   - labels match but not running/healthy → stop, remove, cold start.
-3. Cold start: choose an ephemeral loopback port; write the embedded
-   settings file only if its bytes differ from disk (never under a running
-   container); pull the image (progress to stderr; pull failure is exit 4);
-   create with a fresh `SEARXNG_SECRET`, start, wait for `/healthz`
-   (200 ms poll, 30 s ceiling), write `instance.json`, print the URL.
+     embedded settings or selected ref, or the container is not running
+     or fails readiness → pull the selected ref first, stop, remove, then
+     continue cold start without issuing another pull. There is no
+     `--recreate`. A failed `up` that has already removed the recorded
+     container deletes `instance.json`;
+   - labels match and the canonical endpoint returns a direct `/healthz`
+     2xx → exit `0` and print that canonical URL without pulling or
+     rewriting state or settings. This includes an M16 container created
+     by digest whose selected ref label matches.
+3. Cold start: choose an ephemeral loopback port; provision the embedded
+   settings file at 0644 before create (§10); if not already pulled,
+   pull the selected ref even if it is cached (progress to stderr).
+   Create from that ref with a fresh `SEARXNG_SECRET`, start, and wait
+   for a direct `/healthz` 2xx on the published loopback endpoint. Only
+   then write `instance.json` and print the canonical URL. nerdctl owns
+   image identity and caching: Blip does not resolve digests or create
+   image aliases.
+
+Pull failure is exit `4` `pull_failed`: no URL, no fallback to a cached
+image, and no mutation of an existing container, its settings or its
+state record. The previous dated default differs from `:latest` and is
+replaced on a successful default `up`. To deliberately refresh a healthy
+instance, run `blip instance down` followed by `blip instance up`.
 
 Containers are **single-run**: no restart policy, no `--rm`/AutoRemove
 (nerdctl rootless rejects `-d --rm` anyway). A stopped container is finished;
@@ -677,16 +708,19 @@ no stale-lock case exists, and a parked `up`/`down` exits promptly when the
 caller's context is cancelled (SIGINT/SIGTERM included; 2026-11-28,
 DECISIONS) — so a second `up` serialises and then
 re-runs the decision table; `--image` takes any non-empty ref and
-an empty one is `invalid_flag` 2; the default image is pinned
-`docker.io/searxng/searxng:2026.11.23-a7163d091` (dated tags carry
-commit suffixes, measured on the registry; the pin moves by job, not
-at runtime); the `com.blip.image` label and the state record's
-`version` carry the image ref as passed to create; the stop timeout is
+an empty one is `invalid_flag` 2. The default is the official
+`docker.io/searxng/searxng:latest`. Default and explicit refs follow the
+same pull-on-create rules. The `com.blip.image` label and state `version`
+retain the selected ref. The stop timeout is
 5 s everywhere (recreate and `down`); the readiness poll goes through
 the egress client with the rule `{127.0.0.1}` (§11.3 — it is a blip
-call), dial 1 s per attempt, 200 ms interval, 30 s ceiling, the caller's
-context always honoured, 2xx = ready — and on readiness failure the
-container is stopped and removed: a failed `up` leaves no container —
+call) and issues `GET /healthz` at the canonical loopback endpoint.
+Only a direct 2xx is ready; redirects are never followed (even on the
+same origin) and count as failed attempts, not terminal errors.
+The dial timeout is 1 s, the attempt timeout 2 s, the poll interval
+200 ms, and the ceiling 30 s; the caller's context is always honoured.
+On readiness failure after create the new container is stopped and
+removed: a failed start leaves no new container —
 best-effort: the reported failure still wins, the stop/remove is
 attempted even on a wedged path, and a cleanup that itself fails names
 the leftover on stderr after the error object; the detached cleanup
@@ -710,37 +744,33 @@ socket on the machine is invisible to blip.
   (`nerdctl cp` refuses stopped containers in rootless mode).
 - Mount the settings **file**, never the directory: the entrypoint chowns a
   bind-mounted config *directory*, which under rootless becomes owned by a
-  subuid the user cannot write. The file is 0644 (the container's `searxng`
-  user, uid 977, must read it; it carries no secret).
-
-Image: `docker.io/searxng/searxng:<dated tag>`, pinned, multi-arch
-(~96 MB compressed).
+  subuid the user cannot write. The bind source must be 0644 before create
+  (the container's `searxng` user, uid 977, must read it; it carries no secret).
 
 ## 10. Settings provisioning
 
 SearXNG's stock `settings.yml` is ~3500 lines / 353 engines. blip embeds a
 small file that merges over the defaults via `use_default_settings`, its
-engine list pruned to the measured working set by `keep_only` (§8):
+engine list pruned by `keep_only` and web engine enablement set by the
+top-level overrides (§8):
 
 ```yaml
 use_default_settings:
   engines:
-    # pruned to the measured working set (§8): every enabled engine
-    # probed green live; `brave` stays in the list disabled - it
-    # defines the network brave.images needs
     keep_only:
       - google cse
       - google cse images
       - github
       - stackoverflow
-      - superuser
-      - askubuntu
       - mdn
-      - mankier
+      - duckduckgo
       - brave
-      - brave.images
-      - pexels
-      - wikicommons.images
+
+engines:
+  - name: duckduckgo
+    disabled: false
+  - name: brave
+    disabled: false
 
 general:
   instance_name: "blip"
@@ -767,13 +797,17 @@ yields 403), so a file is unavoidable. `secret_key` does map: the file carries
 no secret and stays byte-identical across installs; `instance up` passes
 `SEARXNG_SECRET=<random>` in the container environment at create time.
 
-The file is owned by blip: written from the embedded bytes when they differ
-from disk, hand edits overwritten on the next create, never parsed by blip
-(`doctor --probe` checks `format=json` by request, not by reading the file).
-The hash of the embedded bytes is stored in the container label
-`com.blip.settings-sha256`, which `instance up` compares **before** the
-healthy short-circuit. Ordering is stop/remove → write → create: the file is
-never rewritten under a running container.
+The file is owned by blip: written from the embedded bytes when absent or
+when the bytes differ from disk, hand edits overwritten on the next create,
+never parsed by blip (`doctor --probe` checks `format=json` by request, not
+by reading the file). Provision mode 0644 before create even if the bytes
+already match. For matching bytes, change only the mode if needed, without
+rewriting or replacing the file or changing its mtime. Provisioning failure
+is exit 5 `settings_write`, before create. The hash of the embedded bytes is
+stored in the container label `com.blip.settings-sha256`, which `instance up`
+compares **before** the healthy short-circuit. A healthy idempotent `up`
+leaves settings alone; on recreate the order is pull → stop/remove →
+provision → create, so no settings change occurs under the running container.
 
 ## 11. Egress and privacy invariants
 
@@ -788,9 +822,9 @@ never rewritten under a running container.
    caller named plus redirect hops within their registrable domains. The
    transport is built with `Proxy: nil` — the proxy environment must not add
    an egress destination. A test asserts no request dials outside its rule.
-   `search` never follows redirects (an absolute foreign 3xx is
-   `external_bang`; §6). `read` refuses non-public addresses unless
-   `--allow-private` (2026-11-28, DECISIONS: the refused set is loopback,
+   `search` never follows redirects; §6 defines how it classifies them.
+   `read` refuses non-public addresses unless `--allow-private` is set
+   (2026-11-28, DECISIONS: the refused set is loopback,
    RFC1918/ULA, link-local, and everything that is not global unicast or
    sits in an IANA special-purpose block — CGNAT 100.64/10 (cloud metadata
    lives inside it), benchmarking 198.18/15, 192.0.0.0/24, 192.88.99.0/24,

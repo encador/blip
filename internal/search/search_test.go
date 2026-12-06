@@ -1402,9 +1402,11 @@ func TestProbeBodyOverCapIsNotOK(t *testing.T) {
 	onlyRequest(t, s, "/search")
 }
 
-func TestConfigEngineNameCappedAtFiveHundredRunes(t *testing.T) {
+func TestConfigEngineNameAtCapKeepsFullName(t *testing.T) {
 	// A huge engine name rides in a /config body exactly at the cap, so the
-	// body bound cuts nothing here: the echo alone is capped at 500 runes.
+	// body bound cuts nothing here. The name is the engine's identity, not its
+	// display value: Config returns it complete, and the 500-rune cap belongs
+	// to doctor's emitted engines[].name alone (DESIGN §8, revised for M14).
 	s := testutil.Start(t)
 	base := testutil.ConfigBody("", false, false, []testutil.Engine{{Name: "", Enabled: true}})
 	name := "engine-" + strings.Repeat("n", doctorCap-len(base)-len("engine-"))
@@ -1426,10 +1428,12 @@ func TestConfigEngineNameCappedAtFiveHundredRunes(t *testing.T) {
 		t.Fatalf("%d engines, want 1", len(cfg.Engines))
 	}
 	got := cfg.Engines[0].Name
-	want := string([]rune(name)[:doctorEchoRunes])
-	if got != want {
-		t.Fatalf("engine name echoed as %d runes (prefix %.20q), want exactly the upstream name's first %d runes",
-			len([]rune(got)), got, doctorEchoRunes)
+	if got != name {
+		t.Fatalf("engine name returned as %d runes (prefix %.20q), want the upstream name complete (%d runes)",
+			len([]rune(got)), got, len([]rune(name)))
+	}
+	if !cfg.Engines[0].Enabled {
+		t.Fatal("enabled = false, want the upstream true")
 	}
 	onlyRequest(t, s, "/config")
 }
@@ -1563,9 +1567,12 @@ func TestProbeReasonCappedByRunesNotBytes(t *testing.T) {
 	onlyRequest(t, s, "/search")
 }
 
-func TestConfigTwoEnginesWithOverCapName(t *testing.T) {
+func TestConfigTwoEnginesKeepFullNames(t *testing.T) {
 	// A 501-rune name in the first of two engines: the list keeps the body's
-	// order and the second entry is untouched, so the cap is per name.
+	// order, both names arrive complete with their enabled bits, and the
+	// second entry is untouched — the long name is one rune over the display
+	// cap, so Config must not clip it; the short "brave" is the control and
+	// shares no prefix with it.
 	s := testutil.Start(t)
 	overCap := strings.Repeat("n", 501)
 	engines := []testutil.Engine{
@@ -1587,10 +1594,9 @@ func TestConfigTwoEnginesWithOverCapName(t *testing.T) {
 	if len(cfg.Engines) != 2 {
 		t.Fatalf("%d engines, want 2 in the body's order", len(cfg.Engines))
 	}
-	want := string([]rune(overCap)[:doctorEchoRunes])
-	if got := cfg.Engines[0].Name; got != want {
-		t.Fatalf("engines[0].name echoed as %d runes, want exactly the upstream name's first %d runes",
-			len([]rune(got)), doctorEchoRunes)
+	if got := cfg.Engines[0].Name; got != overCap {
+		t.Fatalf("engines[0].name returned as %d runes, want the upstream name complete (%d runes)",
+			len([]rune(got)), len([]rune(overCap)))
 	}
 	if !cfg.Engines[0].Enabled {
 		t.Fatal("engines[0].enabled = false, want the upstream true")

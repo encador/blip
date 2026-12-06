@@ -110,54 +110,69 @@ func packParagraphs(heading, body string) []string {
 }
 
 // firstLine splits s at its first newline, trimming the heading line and
-// the body's surrounding whitespace.
+// leaving the body as written: a body line's trailing CRs and indent are
+// classification data (a would-be closer with two CRs, a delimiter's valid
+// indent), never edge whitespace for this split.
 func firstLine(s string) (string, string) {
-	s = strings.TrimSpace(s)
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
 		return strings.TrimSpace(s[:i]), s[i+1:]
 	}
-	return s, ""
+	return strings.TrimSpace(s), ""
 }
 
 // splitParagraphs splits markdown body text into the units --for packs,
-// returning the trimmed blocks in order. A blank line (whitespace-only
-// line run) ends a block. Two shapes are atomic:
+// returning the blocks in order. A blank line (whitespace-only line run)
+// ends a block. Two shapes are atomic:
 //
-//   - A fenced code block is one unit: fences are tracked by length, so an
-//     opener is a run of three or more backticks or tildes (fenceStart) and
-//     only a line carrying a run of the same character at least as long
-//     closes it (fenceEnds). A four-backtick block is atomic like a
-//     three-backtick one, and its inner ``` line and blank lines are
-//     content, never a paragraph boundary.
+//   - A fenced code block is one unit: fences are tracked by extract.go's
+//     shared raw-line fenceOpen/fenceClose, so an opener needs at most
+//     three leading ASCII spaces, a run of three or more backticks or
+//     tildes, and no backtick after a backtick run; only a line with the
+//     same indentation rule, the same character at least as long, and
+//     nothing but spaces or tabs after it closes it. A four-backtick block
+//     is atomic like a three-backtick one, its inner ``` line and blank
+//     lines are content, and an unclosed fence runs to the end of input.
 //   - A table row line - one whose first non-space character is a pipe -
 //     is one unit of its own: it ends the running paragraph and is emitted
 //     trimmed, so consecutive rows become consecutive units that
 //     packParagraphs then packs greedily. A row line is never cut, because
 //     a unit is never cut, and it never opens or closes a fence (that test
 //     comes first, so a row inside a fence stays content).
+//
+// A fence-shaped marker line fenceOpen refused marks its block raw, so a
+// retained four-space marker line keeps its literal indentation and rankingText
+// cannot read it as a fence; a block that retained a raw line keeps every line
+// as stored after its leading edge through blockText, so a valid delimiter
+// indent and a would-be closer's trailing CRs survive. That leading edge is
+// trimmed unless the first content line is itself delimiter-shaped, so ordinary
+// prose ahead of a marker is trimmed as before and a leading inline span keeps
+// its indent.
 func splitParagraphs(body string) []string {
 	var out []string
 	var cur []string
-	fence := "" // the opening run while inside a fence
+	var fenceMark byte
+	fenceRun := 0
+	raw := false
 	flush := func() {
 		if len(cur) == 0 {
 			return
 		}
-		if text := strings.TrimSpace(strings.Join(cur, "\n")); text != "" {
+		if text := blockText(cur, raw); text != "" {
 			out = append(out, text)
 		}
 		cur = cur[:0]
+		raw = false
 	}
 	for _, line := range strings.Split(body, "\n") {
-		if fence != "" {
+		if fenceRun > 0 {
 			cur = append(cur, line)
-			if fenceEnds(line, fence) {
-				fence = ""
+			if fenceClose(line, fenceMark, fenceRun) {
+				fenceRun = 0
 			}
 			continue
 		}
-		if run, ok := fenceStart(line); ok {
-			fence = run
+		if mark, run, ok := fenceOpen(line); ok {
+			fenceMark, fenceRun, raw = mark, run, true
 			cur = append(cur, line)
 			continue
 		}
@@ -170,6 +185,12 @@ func splitParagraphs(body string) []string {
 		if trimmed == "" {
 			flush()
 			continue
+		}
+		if _, _, ok := fenceOpen(trimmed); ok {
+			// Trimming this line would hand consumers a fence the raw line
+			// never opened: keep the block raw so its literal indentation
+			// survives and the one classifier still reads the same answer.
+			raw = true
 		}
 		cur = append(cur, line)
 	}
@@ -257,59 +278,28 @@ func rankPassages(ps []passage, query string) []passage {
 // link target. That holds for a fenced block and for an inline code span
 // alike: a span is a run of N backticks closed by the next run of N
 // (slug.go's inlinePieces scanner), its body scoring verbatim with
-// nothing stripped. Fences are tracked by length - a block opened by N
-// backticks (or tildes) closes only on a run of at least N - so an inner
+// nothing stripped. Fences use extract.go's shared raw-line fenceOpen and
+// fenceClose, so an indented marker line outside a fence is prose and its
+// destination is dropped like any other, and a four-backtick block's inner
 // ``` line stays inert.
 func rankingText(s string) string {
 	lines := strings.Split(s, "\n")
-	fence := "" // the opening run: its fence character repeated
+	var fenceMark byte
+	fenceRun := 0
 	for i, line := range lines {
-		if fence != "" {
-			if fenceEnds(line, fence) {
-				fence = ""
+		if fenceRun > 0 {
+			if fenceClose(line, fenceMark, fenceRun) {
+				fenceRun = 0
 			}
 			continue
 		}
-		if run, ok := fenceStart(line); ok {
-			fence = run
+		if mark, run, ok := fenceOpen(line); ok {
+			fenceMark, fenceRun = mark, run
 			continue
 		}
 		lines[i] = stripDestinations(line)
 	}
 	return strings.Join(lines, "\n")
-}
-
-// fenceStart returns the opening fence run of line: a line whose trimmed
-// text starts with three or more backticks or tildes and carries no
-// further backtick after that run. The run is the character repeated its
-// length, so the close can be matched by size. A line-start code span is
-// not a fence: html2md renders a ``` span behind a longer delimiter run
-// closed on the same line, so a backtick after the opening run means
-// prose (CommonMark forbids backticks in a fence's info string).
-func fenceStart(line string) (string, bool) {
-	t := strings.TrimSpace(line)
-	for _, mark := range []byte{'`', '~'} {
-		n := 0
-		for n < len(t) && t[n] == mark {
-			n++
-		}
-		if n >= 3 && !strings.ContainsRune(t[n:], '`') {
-			return t[:n], true
-		}
-	}
-	return "", false
-}
-
-// fenceEnds reports whether line closes the fence opened by run: a line
-// whose trimmed text starts with a run of the same character at least as
-// long as the opening run.
-func fenceEnds(line, run string) bool {
-	t := strings.TrimSpace(line)
-	n := 0
-	for n < len(t) && t[n] == run[0] {
-		n++
-	}
-	return n >= len(run)
 }
 
 // stripDestinations drops the "(destination)" run of an inline link or

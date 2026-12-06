@@ -1014,13 +1014,24 @@ func TestInstanceSubcommandWithGlobalsBeforeWord(t *testing.T) {
 	})
 
 	t.Run("version after unknown word with bad url", func(t *testing.T) {
+		// Corrected in place by job 0328 (architect 0326 task 1): a post-word
+		// --version is an unknown flag, never a flag the unknown-command
+		// fallback reconsiders, and the parse error precedes --url validation.
+		// The old pin asserted exit 0 with the three version lines.
 		var out, errb bytes.Buffer
 		code := runCLI(t, &out, &errb, "frobnicate", "--url=garbage", "--version")
-		if code != 0 {
-			t.Fatalf("frobnicate --url=garbage --version: exit code %d, want 0", code)
+		if code != 2 {
+			t.Fatalf("frobnicate --url=garbage --version: exit code %d, want 2; stdout %q", code, out.String())
 		}
-		if text := out.String(); !strings.Contains(text, "blip dev") {
-			t.Fatalf("frobnicate --url=garbage --version did not print version: %q", text)
+		if out.Len() != 0 {
+			t.Fatalf("frobnicate --url=garbage --version wrote to stdout: %q", out.String())
+		}
+		errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "invalid_flag" {
+			t.Fatalf("frobnicate --url=garbage --version: error code %q, want invalid_flag", errCode)
+		}
+		if !strings.Contains(message, "--version") {
+			t.Fatalf("frobnicate --url=garbage --version: message %q does not identify --version", message)
 		}
 	})
 
@@ -1103,13 +1114,24 @@ func TestInstanceBranchLocks(t *testing.T) {
 	})
 
 	t.Run("version before down", func(t *testing.T) {
+		// Corrected in place by job 0328 (architect 0326 task 1): the parser
+		// between `instance` and its subcommand no longer registers --version,
+		// so the flag is an unknown flag with empty stdout. The old pin
+		// asserted exit 0 and the three version lines.
 		var out, errb bytes.Buffer
 		code := runCLI(t, &out, &errb, "instance", "--version", "down")
-		if code != 0 {
-			t.Fatalf("exit code %d, want 0", code)
+		if code != 2 {
+			t.Fatalf("instance --version down: exit code %d, want 2; stdout %q", code, out.String())
 		}
-		if text := out.String(); !strings.Contains(text, "blip dev") {
-			t.Fatalf("did not print version: %q", text)
+		if out.Len() != 0 {
+			t.Fatalf("instance --version down wrote to stdout: %q", out.String())
+		}
+		errCode, message := decodeErr(t, strings.TrimSpace(errb.String()))
+		if errCode != "invalid_flag" {
+			t.Fatalf("instance --version down: error code %q, want invalid_flag", errCode)
+		}
+		if !strings.Contains(message, "--version") {
+			t.Fatalf("instance --version down: message %q does not identify --version", message)
 		}
 	})
 

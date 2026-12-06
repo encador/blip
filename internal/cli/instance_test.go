@@ -40,7 +40,7 @@ const (
 	cliLabelImage    = "com.blip.image"
 	cliLabelSettings = "com.blip.settings-sha256"
 
-	cliDefaultImage = "docker.io/searxng/searxng:2026.11.23-a7163d091"
+	cliDefaultImage = "docker.io/searxng/searxng:latest"
 )
 
 // testCLIUID is the owner label value and the container-name suffix.

@@ -1,8 +1,9 @@
 # blip — milestone map
 
-One row per milestone. A milestone closes when its full suite and acceptance
-pass and the closing commit is made; the contract lives in `DESIGN.md`.
-Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
+One row per milestone. A milestone closes when the [project gate](AGENTS.md)
+and its milestone-specific acceptance checks pass and the closing commit is made.
+Completed milestone sections record what was agreed and tested at the time;
+see [DESIGN.md](DESIGN.md) for the current contract.
 
 | id | milestone | scope | status |
 |---|---|---|---|
@@ -16,6 +17,41 @@ Acceptance everywhere includes `go build ./...` and `go vet ./...` being clean.
 | M8 | measured-defect fixes | absolute `--max-chars` cascade; content-type branch with `unsupported_type`; heading-wrapper unwrap; GFM tables and row chunking; browser-shaped read headers; six-key search envelope with hostless-URL drops; engine pruning to the measured green set per DESIGN §6–§8, §11, §13 (2026-11-27) | done |
 | M9 | bounded output, truthful signals | the shared payload budget; verbatim passthrough with a markdown sniff; splitter fence truths; `needs_js` returns content; the §11.3 guard set and credential redaction; search/doctor bounds with an honest taxonomy; instance pull-first, backend compare, interruptible lock per the stress-test review and verification runs (2026-11-28, DESIGN §3, §6–§9, §11) | done |
 | M10 | the help surface | one composed help document — sections are the only sources, `blip --help` the assembly, every spelling pinned byte-identical; the header carries the agent rules (bounding never `head`, stdout/stderr, exit table, config), every section its command's; `--version` top-level-only; the `unknown_command` hint per DESIGN §3 (2026-12-02, job 0287) | done |
+| M11 | Read bounds and Markdown fences | eliminate quadratic cap fitting; one raw-line fence rule across sniffing, outlines, passage packing/ranking and truncation (DESIGN §7, job 0308) | done |
+| M12 | CLI contract cleanup | document the shared `read --max-chars` budget and its omission-marker exception; enforce top-level-only `--version` (DESIGN §3, §7; job 0326) | done |
+| M13 | Managed instance correctness | require the recorded running endpoint to match the published loopback URL, require direct readiness, and repair settings mode before create (DESIGN §9–10; job 0334) | done |
+| M14 | Doctor probe identity | use full `/config` engine names for selection, requests, and failure matching; keep the display cap (DESIGN §8; job 0345) | done |
+| M15 | Managed engine set | seven enabled engines for web, developer lookups and images; keep DuckDuckGo and Brave web enabled regardless of probe or search results (DESIGN §8, §10; job 0354) | done |
+| M16 | Refresh the default managed image | pull SearXNG `:latest` on each eligible `instance up` and reuse healthy containers only if the pulled digest matches; preserve explicit overrides (DESIGN §9; job 0360) | done |
+| M17 | Simplify managed image pulls | keep SearXNG `:latest`, pull only before create or replacement, and leave image identity and caching to nerdctl (DESIGN §9; job 0377) | done |
+
+## Open Issues
+
+Confirmed issues not yet assigned to a milestone. Record what was observed,
+link the evidence, and note any constraint a fix must preserve. An entry
+neither schedules work nor authorizes a fix. Move it into milestone scope
+when an approved job takes it on.
+
+- **M16 image digest aliases survive `instance down`.** In runner
+  [0361's disposable namespace](work/0361-latest-searxng-image.runner/log.md),
+  `down` removed the container and state, but a later scoped prune still
+  untagged the exact `searxng/searxng@sha256:…` alias. M17 removes automatic
+  alias creation, not existing cache aliases. [Runner 0378](work/0378-simplify-managed-image.runner/log.md)
+  confirmed the same for an alias inherited from an M16 container. Any
+  cleanup policy must preserve images and aliases used by other workloads.
+  Disk impact has not been measured.
+- **Clarify the scope of `instance down` help.** The
+  [M17 tester](work/0384-explore-pull-on-create.tester/log.md) confirmed
+  that `instance.json` and the labelled container were removed, while
+  `settings.yml` and nerdctl volume directories remained. Specify what
+  "state" and "leftovers" mean without broadening deletion; volume origin
+  and disk impact were not measured.
+- **Document network isolation for rootless nerdctl smoke tests.** In
+  [runner 0378](work/0378-simplify-managed-image.runner/log.md), a fresh
+  containerd namespace alone first hit a subnet overlap, then a shared
+  `nerdctl0` bridge collision after changing the subnet. An isolated CNI
+  config with a fresh bridge, unused subnet and separate IPAM directory
+  worked. Keep existing user networks untouched.
 
 ## M1 — Skeleton & configuration
 
@@ -271,3 +307,110 @@ Acceptance: the project gate at every task close and the milestone
 close; my closing run — the spelling sweep, the error paths, the
 composed document read end to end with nothing left that only an
 AGENTS.md teaches.
+
+## M11 — Read bounds and Markdown fences
+
+Repository audit at `cfc68b8` (2026-12-04): project gate and race suite
+passed, but a 416,000-byte document with 32,000 short paragraphs took
+11.5 s to return 55 content runes at cap 16. A 12,000-section document
+took 7.65 s on the capped section path. The two fit loops reassemble
+prefixes, doing quadratic work. Separately, the fence recognizers
+disagree: a legal tilde info string with a backtick breaks the outline,
+a delimiter followed by text ends a block early for `--for`, and a
+four-space-indented delimiter causes truncation to drop subsequent prose.
+All measured on the built CLI against disposable loopback responses.
+
+Cases and acceptance: `work/0308-read-bounds-and-fences.architect/job.md`.
+Keep the existing payload budget and bytes for cap fitting; pin the
+named fence corrections through public extraction and the CLI. Project
+gate, before/after public benchmarks, and a closing local CLI run: each
+large fixture finishes in under 3 s with the specified output.
+
+## M12 — CLI contract cleanup
+
+Two CLI mismatches remained after M10–M11. The `read` section called
+`--max-chars` a cap on the whole output, but DESIGN §7 defined a budget
+shared by content and view metadata, excluding omission markers.
+[Tester 0325, finding 2](work/0325-smoke-raw-line-fences.tester/log.md#findings)
+measured 32 content runes at cap 5. The fallback parsers still accepted
+`--version` after `instance` and unknown command words despite DESIGN §3;
+on `a32c47e` those spellings printed version and exited 0, while
+`instance up --version` correctly exited 2 `invalid_flag`.
+
+Scope: help wording and argument dispatch only. Preserve the budget and
+payload, help composition and routing, and `--url` precedence. Doctor
+probe identity and the three managed-instance issues remain out of scope.
+
+Cases and acceptance: [job 0326](work/0326-cli-contract-cleanup.architect/job.md).
+Project gate plus a built-CLI argument sweep and a disposable loopback
+read proving the documented marker overshoot is unchanged.
+
+## M13 — Managed instance correctness
+
+A built CLI at `5f0641d`, with a disposable nerdctl shim and loopback
+server, reproduced all three `instance up` issues: a correct port let
+it print a different host, scheme, path, query or fragment than the
+endpoint it checked; a `/healthz` redirect to a 200 counted as ready;
+and identical settings at 0600 stayed at 0600 through cold and
+replacement creates.
+
+For a running managed container, a noncanonical recorded URL is a
+`state_mismatch`, not a state repair. Require a direct `/healthz` 2xx,
+and ensure the settings bind source is 0644 before create without
+rewriting identical bytes or touching the file under a running
+container. Keep pull-first recreate, cleanup and the single URL line.
+The doctor issue is out of scope.
+
+Cases and acceptance: [job 0334](work/0334-managed-instance-correctness.architect/job.md).
+Project gate and a built-CLI smoke using only an isolated nerdctl shim,
+disposable state, and loopback HTTP. No real container or pull.
+
+## M14 — Doctor probe identity
+
+A loopback fixture at `fa5103e` advertised two 501-rune names with the
+same 500-rune prefix. `doctor --probe` sent the prefix, missed the failure
+entry keyed by the full name, and exited 0. `--all-engines` sent the
+same prefix twice. Named selection rejected either full name and accepted
+the prefix as both engines. `search.Config` clipped the names before doctor
+could select them or send the requests.
+
+Use full decoded names for selection, requests, and failure matching.
+Keep the 500-rune JSON display cap and the existing payload, probe order,
+bounds, and exit taxonomy.
+
+Cases and acceptance: [job 0345](work/0345-doctor-probe-identity.architect/job.md).
+Project gate and five built-CLI cases using a disposable loopback fixture.
+
+## M15 — Managed engine set
+
+Enable `google cse`, `google cse images`, `github`, `stackoverflow`,
+`mdn`, `duckduckgo` (stock HTML endpoint), and `brave` (web). Keep
+DuckDuckGo and Brave enabled regardless of probe or search results.
+
+Cases and acceptance: [job 0354](work/0354-managed-engine-set.architect/job.md).
+Project gate plus disposable managed recreation, live engine and CLI
+checks, and cleanup on the pinned image.
+
+## M16 — Refresh the default managed image
+
+Replace the dated pin with the official `:latest`; pull it after ownership
+and state checks even when reusing a healthy instance. Compare and create
+by immutable digest, preserving the selected ref in state. Pull failures
+leave the existing instance untouched. Explicit overrides keep their
+previous behavior.
+
+Cases and acceptance: [job 0360](work/0360-latest-searxng-image.architect/job.md).
+Project gate, deterministic moved-tag coverage, and a disposable
+Docker Hub refresh, migration, readiness, reuse and cleanup smoke.
+
+## M17 — Simplify managed image pulls
+
+Reverse M16's digest management, keep the official `:latest` default, and
+let nerdctl manage image identity and caching. Pull only before create or
+replacement. Reuse healthy instances with matching ref and settings; use
+`down` then `up` for a deliberate refresh. Preserve M16's state format and
+the pull-before-stop guarantee.
+
+Cases and acceptance: [job 0377](work/0377-simplify-managed-image.architect/job.md).
+Project gate and disposable M16 reuse without image operations followed by
+a real pull, readiness, engine configuration and cleanup.

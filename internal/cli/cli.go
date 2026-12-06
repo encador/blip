@@ -137,21 +137,19 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		pre.SetInterspersed(false)
 		preURL := pre.String("url", "", "instance URL")
 		preHelp := pre.Bool("help", false, "show help")
-		preVersion := pre.Bool("version", false, "print build information")
+		// --version is top-level only, so it is not registered here: a
+		// post-word --version is an unknown flag, before help or --url.
 		if err := pre.Parse(rest); err != nil {
 			return fail(stderr, codeInvalidFlag, err.Error())
 		}
 		if words := pre.Args(); len(words) > 0 && (words[0] == "up" || words[0] == "down") {
-			// --help and --version are always text, and win over any --url.
-			// `--help` anywhere within instance's parse prints the instance
-			// section — uniform routing, no exceptions: the word names a
-			// command whose section it is.
+			// --help is always text, and wins over any --url. `--help`
+			// anywhere within instance's parse prints the instance section —
+			// uniform routing, no exceptions: the word names a command whose
+			// section it is.
 			if *preHelp {
 				fmt.Fprint(stdout, helpInstance)
 				return exitOK
-			}
-			if *preVersion {
-				return writeVersion(stdout)
 			}
 			// A --url passed after the word takes the same precedence as
 			// search's: it replaces the one parsed before the command word.
@@ -166,22 +164,23 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 
 		// Anything else keeps M1's unknown-command path: a globals-only
-		// interspersed parse, so --help, --version and --url behave the same
-		// in either position, and the error names the words, never the flags.
+		// interspersed parse, so --help and --url behave the same in either
+		// position, and the error names the words, never the flags. --version
+		// is top-level only, so a post-word --version is an unknown flag, before
+		// help or --url validation.
 		ifs := pflag.NewFlagSet("blip", pflag.ContinueOnError)
 		ifs.SetOutput(io.Discard)
 		ifs.SortFlags = false
 		iflags := ifs.String("url", "", "instance URL")
 		ihelp := ifs.Bool("help", false, "show help")
-		iversion := ifs.Bool("version", false, "print build information")
 		if err := ifs.Parse(rest); err != nil {
 			return fail(stderr, codeInvalidFlag, err.Error())
 		}
 
-		// --help and --version are always text, and win over any --url. With
-		// no command word `instance --help` prints the merged instance
-		// section; an unknown word keeps the complete document, as every
-		// unknown-word --help does.
+		// --help is always text, and wins over any --url. With no command
+		// word `instance --help` prints the merged instance section; an
+		// unknown word keeps the complete document, as every unknown-word
+		// --help does.
 		if *ihelp {
 			if len(ifs.Args()) == 0 {
 				fmt.Fprint(stdout, helpInstance)
@@ -189,9 +188,6 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				fmt.Fprint(stdout, helpDocument())
 			}
 			return exitOK
-		}
-		if *iversion {
-			return writeVersion(stdout)
 		}
 
 		// A post-word --url takes the same precedence as search's: it
@@ -213,30 +209,27 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 // runUnknownCommand reports an unknown command with M1's handling of the
 // global flags: the arguments after the command word are parsed by a
-// globals-only interspersed flagset, so --help, --version, --url and an
-// unknown flag behave the same in either position. Help and version win over
-// URL validation; a bad URL wins over the unknown command, as M1's top-level
-// parse did. The error names the command words only, never the flags.
+// globals-only interspersed flagset, so --help, --url and an unknown flag
+// behave the same in either position. --version is top-level only, so a
+// post-word --version is an unknown flag; the parse error precedes help and
+// URL validation. Help wins over URL validation; a bad URL wins over the
+// unknown command, as M1's top-level parse did. The error names the command
+// words only, never the flags.
 func runUnknownCommand(command []string, args []string, globalURL string, globalURLSet bool, stdout, stderr io.Writer) int {
 	fs := pflag.NewFlagSet("blip", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.SortFlags = false
 	url := fs.String("url", "", "instance URL")
 	help := fs.Bool("help", false, "show help")
-	version := fs.Bool("version", false, "print build information")
 	if err := fs.Parse(args); err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 
-	// --help and --version are always text, and win over any --url. An
-	// unknown word's --help prints the complete document, as the top-level
-	// --help does.
+	// --help is always text, and wins over any --url. An unknown word's
+	// --help prints the complete document, as the top-level --help does.
 	if *help {
 		fmt.Fprint(stdout, helpDocument())
 		return exitOK
-	}
-	if *version {
-		return writeVersion(stdout)
 	}
 
 	// A post-word --url takes the same precedence as search's: it replaces

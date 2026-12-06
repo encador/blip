@@ -62,10 +62,20 @@ const (
 	testLabelSettings = "com.blip.settings-sha256"
 )
 
-// The pinned image refs: §9's default, and case 8's `--image`.
+// The image refs: §9's default (M17 keeps the official `:latest`), case 8's
+// `--image`, and the dated tag M16's default pinned, which a default run now
+// replaces because its label differs from `:latest`.
+//
+// The dated ref also serves as the exact explicit override the lifecycle, state,
+// cleanup and settings cases select: those cases are about unchanged behavior,
+// not about the default image, so an explicit ref keeps their assertions green
+// under either flow. Only the cases about the default (cold start, healthy
+// reuse, down then up, label changes and the dated legacy label) let `up`
+// choose the default itself.
 const (
-	testDefaultImage = "docker.io/searxng/searxng:2026.11.23-a7163d091"
+	testDefaultImage = "docker.io/searxng/searxng:latest"
 	testOtherImage   = "docker.io/searxng/searxng:9.9.9"
+	testDatedImage   = "docker.io/searxng/searxng:2026.11.23-a7163d091"
 )
 
 // The 64-hex-char ids a daemon stores, as the closing smoke measured them, and
@@ -78,32 +88,29 @@ const (
 )
 
 // testEmbeddedSettings is the bytes `internal/instance/settings.yml` holds —
-// the pruned working set frozen from live measurement (architect job 0173
-// task 7, D12/D13): a `keep_only` list of the engines that answered green on
-// this machine, with `brave` kept in the list disabled because it defines the
-// network `brave.images` needs. Copied verbatim from the frozen bytes, one
-// trailing newline, no leading blank line. The settings file on disk, the
+// DESIGN §10's seven-engine managed set frozen for M15: a `keep_only` list of
+// google cse, google cse images, github, stackoverflow, mdn, duckduckgo and
+// brave, with the two top-level per-engine `disabled: false` overrides that
+// enable duckduckgo and brave. Copied verbatim from DESIGN §10, one trailing
+// newline, no leading blank line. The settings file on disk, the
 // settings-sha256 label and the "hand edits are overwritten" cases all
 // compare against it.
 var testEmbeddedSettings = []byte(`use_default_settings:
   engines:
-    # pruned to the measured working set (DESIGN §8, DECISIONS
-    # 2026-11-27): every enabled engine probed green live; ` + "`brave`" + `
-    # stays in the list disabled - it defines the network brave.images
-    # needs (upstream KeyError without it)
     keep_only:
       - google cse
       - google cse images
       - github
       - stackoverflow
-      - superuser
-      - askubuntu
       - mdn
-      - mankier
+      - duckduckgo
       - brave
-      - brave.images
-      - pexels
-      - wikicommons.images
+
+engines:
+  - name: duckduckgo
+    disabled: false
+  - name: brave
+    disabled: false
 
 general:
   instance_name: "blip"
@@ -436,6 +443,16 @@ func testWantNoMutations(t *testing.T, f *runtime.Fake) {
 	}
 }
 
+// testWantNoPull asserts the flow never attempted a pull. The Fake's Pull
+// would succeed, so a flow that contacted the registry passes quietly unless
+// its attempt is asserted here.
+func testWantNoPull(t *testing.T, f *runtime.Fake) {
+	t.Helper()
+	if pulls := testCountOp(f.Calls(), "pull"); pulls != 0 {
+		t.Fatalf("%d pull attempts in %v, want none", pulls, testCallLog(f.Calls()))
+	}
+}
+
 // testWantRecreate asserts the recorded order stop(seeded), remove(seeded), then
 // create — the recreate order DESIGN §9–§10 pins, with the settings write
 // between the remove and the create.
@@ -452,6 +469,48 @@ func testWantRecreate(t *testing.T, f *runtime.Fake, seeded string) []string {
 		t.Fatalf("call log %v, want stop(%s) before remove(%s) before create", log, seeded, seeded)
 	}
 	return log
+}
+
+// testWantCreatesBy asserts the run created want containers and that every
+// create named ref: the selected ref itself, never a digest, a local alias or
+// an image the flow resolved on its own. The Fake records the Spec, so this is
+// the image nerdctl's create argv would carry.
+func testWantCreatesBy(t *testing.T, f *runtime.Fake, want int, ref string) {
+	t.Helper()
+	var creates []runtime.Call
+	for _, call := range f.Calls() {
+		if call.Op == "create" {
+			creates = append(creates, call)
+		}
+	}
+	if len(creates) != want {
+		t.Fatalf("%d create calls, want %d: %v", len(creates), want, testCallLog(f.Calls()))
+	}
+	for _, call := range creates {
+		if got := call.Spec.Image; got != ref {
+			t.Fatalf("create image %q, want the selected ref %q", got, ref)
+		}
+	}
+}
+
+// testWantCreatedBy is testWantCreatesBy for the one-create runs.
+func testWantCreatedBy(t *testing.T, f *runtime.Fake, ref string) {
+	t.Helper()
+	testWantCreatesBy(t, f, 1, ref)
+}
+
+// testWantNoImageOperations asserts the run issued no image-management call:
+// no digest lookup, tag, alias verification or image listing. The Fake's call
+// log names every backend operation, so an extra op is the evidence.
+func testWantNoImageOperations(t *testing.T, f *runtime.Fake) {
+	t.Helper()
+	for _, call := range f.Calls() {
+		switch call.Op {
+		case "list", "inspect", "pull", "create", "start", "stop", "remove":
+		default:
+			t.Fatalf("call log %v carries the image-management op %q", testCallLog(f.Calls()), call.Op)
+		}
+	}
 }
 
 // testWaitFor polls cond until it holds or within elapses.
@@ -595,6 +654,10 @@ func TestUpColdStart(t *testing.T) {
 	if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != testDefaultImage {
 		t.Fatalf("pulled %v, want [%s]", pulled, testDefaultImage)
 	}
+	// The create names the selected ref itself: M17 leaves image identity and
+	// caching to nerdctl, so there is no digest lookup, tag or alias to observe.
+	testWantCreatedBy(t, fake, testDefaultImage)
+	testWantNoImageOperations(t, fake)
 
 	// The readiness poll recorded a blip request, and it is the only kind of
 	// dial this flow makes: the testutil server on 127.0.0.1 answered it.
@@ -817,10 +880,11 @@ func TestUpAdoptRefused(t *testing.T) {
 		t.Fatalf("adopt_refused message %q does not name `blip instance down`", message)
 	}
 	testWantNoMutations(t, fake)
+	testWantNoPull(t, fake)
 }
 
 // Case 5: every state/container disagreement is exit 5 state_mismatch with no
-// mutation.
+// mutation and no registry access — not even a pull that would succeed.
 func TestUpStateMismatch(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -921,6 +985,7 @@ func TestUpStateMismatch(t *testing.T) {
 				t.Fatalf("state_mismatch message %q does not carry the row's reason %q", message, tc.wantMessage)
 			}
 			testWantNoMutations(t, fake)
+			testWantNoPull(t, fake)
 		})
 	}
 }
@@ -990,7 +1055,12 @@ func TestUpSettingsLabelMismatchRecreates(t *testing.T) {
 	if stdout != testUrlFor(port)+"\n" {
 		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
 	}
-	testWantRecreate(t, fake, "seeded-1")
+	log := testWantRecreate(t, fake, "seeded-1")
+	// One pull of the selected ref, before the stop and remove that replace it.
+	if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != testDefaultImage {
+		t.Fatalf("pulled %v, want exactly one pull of %s before the mutation", pulled, testDefaultImage)
+	}
+	testWantOrder(t, log, "pull:"+testDefaultImage, "stop:seeded-1", "remove:seeded-1")
 
 	// The settings file now carries the embedded bytes, 0644.
 	settings, err := os.ReadFile(env.settingsPath())
@@ -1016,6 +1086,53 @@ func TestUpSettingsLabelMismatchRecreates(t *testing.T) {
 	if got := container.Labels[testLabelSettings]; got != testSettingsSHA256() {
 		t.Fatalf("recreated settings label %q, want %q", got, testSettingsSHA256())
 	}
+	// The replacement is created from the selected ref, not an image the flow
+	// resolved on its own.
+	testWantCreatedBy(t, fake, testDefaultImage)
+
+	// The healthy repeat on the replacement is the reuse half of the
+	// replacement/reuse composition: the same container and URL, both files
+	// untouched in bytes and metadata, reads only, and no registry access.
+	// The Fake's Pull would succeed, so the repeat runs through a wrapper that
+	// denies and records every attempt.
+	testAgeFile(t, env.statePath())
+	testAgeFile(t, env.settingsPath())
+	beforeState := testCaptureFile(t, env.statePath())
+	beforeSettings := testCaptureFile(t, env.settingsPath())
+	afterReplace := len(fake.Calls())
+	backend := &testDenyPullBackend{Backend: fake}
+
+	code, stdout, stderr = testRunUp(t, UpOptions{Backend: backend})
+	if code != 0 {
+		t.Fatalf("healthy repeat: exit %d, want 0; attempted pulls %v; stderr %q", code, backend.deniedOps(), stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("healthy repeat stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+	if denied := backend.deniedOps(); len(denied) != 0 {
+		t.Fatalf("the healthy repeat attempted pulls %v; a matching instance needs no registry", denied)
+	}
+	if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != testDefaultImage {
+		t.Fatalf("pulled %v across the replacement and the repeat, want only the replacement's one pull", pulled)
+	}
+	repeatCalls := fake.Calls()[afterReplace:]
+	if got := testMutations(repeatCalls); len(got) != 0 {
+		t.Fatalf("the healthy repeat mutated: %v", got)
+	}
+	for _, call := range repeatCalls {
+		if call.Op != "list" && call.Op != "inspect" {
+			t.Fatalf("the healthy repeat ran a %s call, want list and inspect only", call.Op)
+		}
+	}
+	inst, err := state.Load(env.statePath())
+	if err != nil {
+		t.Fatalf("load the state record after the healthy repeat: %v", err)
+	}
+	if inst.ContainerID != recreated || inst.URL != testUrlFor(port) || inst.Version != testDefaultImage {
+		t.Fatalf("state record %+v, want the replacement %s at %s with %s", inst, recreated, testUrlFor(port), testDefaultImage)
+	}
+	testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+	testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
 }
 
 // Case 8: an image label mismatch with a different --image recreates from the
@@ -1043,7 +1160,12 @@ func TestUpImageMismatchRecreates(t *testing.T) {
 	if stdout != testUrlFor(port)+"\n" {
 		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
 	}
-	testWantRecreate(t, fake, "seeded-1")
+	log := testWantRecreate(t, fake, "seeded-1")
+	// One pull of the selected ref, before the stop and remove that replace it.
+	if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != testOtherImage {
+		t.Fatalf("pulled %v, want exactly one pull of the selected ref %s before the mutation", pulled, testOtherImage)
+	}
+	testWantOrder(t, log, "pull:"+testOtherImage, "stop:seeded-1", "remove:seeded-1")
 
 	recreated := testOnlyLabelled(t, fake)
 	container, err := fake.Inspect(context.Background(), recreated)
@@ -1053,6 +1175,7 @@ func TestUpImageMismatchRecreates(t *testing.T) {
 	if got := container.Labels[testLabelImage]; got != testOtherImage {
 		t.Fatalf("recreated image label %q, want the passed ref %q", got, testOtherImage)
 	}
+	testWantCreatedBy(t, fake, testOtherImage)
 	inst, err := state.Load(env.statePath())
 	if err != nil {
 		t.Fatalf("load state: %v", err)
@@ -1093,7 +1216,12 @@ func TestUpStoppedContainerRecreates(t *testing.T) {
 	if stdout != testUrlFor(port)+"\n" {
 		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
 	}
-	testWantRecreate(t, fake, "seeded-1")
+	log := testWantRecreate(t, fake, "seeded-1")
+	// One pull of the selected ref, before the stop and remove that replace it.
+	if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != testDefaultImage {
+		t.Fatalf("pulled %v, want exactly one pull of %s before the mutation", pulled, testDefaultImage)
+	}
+	testWantOrder(t, log, "pull:"+testDefaultImage, "stop:seeded-1", "remove:seeded-1")
 	for _, call := range fake.Calls() {
 		if call.Op == "start" && call.ID == "seeded-1" {
 			t.Fatalf("the flow started the recorded stopped container: %v", testCallLog(fake.Calls()))
@@ -1107,6 +1235,8 @@ func TestUpStoppedContainerRecreates(t *testing.T) {
 	if testCountOp(fake.Calls(), "start") != 1 {
 		t.Fatalf("start calls %v, want exactly one (the fresh container)", testCallLog(fake.Calls()))
 	}
+	// The stopped container's replacement is created from the selected ref.
+	testWantCreatedBy(t, fake, testDefaultImage)
 }
 
 // Pin 1 (job 0162, re-measured for M7 job 0165): the recreate path under the
@@ -1335,9 +1465,11 @@ func testMutateSettings(t *testing.T, src []byte, old, new string) []byte {
 	return bytes.Replace(src, []byte(old), []byte(new), 1)
 }
 
-// Case (architect job 0173 task 7, D12/D13): the embedded settings bytes carry
-// the frozen keep_only working set — all 12 engines measured green live — and
-// `use_default_settings` is no longer the bare `true` that loads every engine.
+// Case (M15, DESIGN §10): the embedded settings bytes carry the frozen
+// seven-engine managed set — google cse, google cse images, github,
+// stackoverflow, mdn, duckduckgo, brave — with the two top-level per-engine
+// `disabled: false` overrides, and `use_default_settings` is no longer the
+// bare `true` that loads every engine.
 func TestEmbeddedSettingsKeepOnly(t *testing.T) {
 	const bareDefault = "use_default_settings: true"
 	if bytes.Contains(settingsBytes, []byte(bareDefault)) {
@@ -1352,14 +1484,9 @@ func TestEmbeddedSettingsKeepOnly(t *testing.T) {
 		"google cse images",
 		"github",
 		"stackoverflow",
-		"superuser",
-		"askubuntu",
 		"mdn",
-		"mankier",
+		"duckduckgo",
 		"brave",
-		"brave.images",
-		"pexels",
-		"wikicommons.images",
 	}
 	got, err := testKeepOnlyEntries(settingsBytes)
 	if err != nil {
@@ -1595,14 +1722,37 @@ func TestUpLockSerialises(t *testing.T) {
 	}
 }
 
-// Case 17: a running but unhealthy container is recreated, and when the fresh
-// one also fails the poll the flow ends 4 start_failed with no container left.
+// Case 17: a running but unhealthy container really fails readiness — the full
+// ceiling, with a live caller context — and its replacement is healthy. One
+// pull precedes the stop and remove, the replacement gets a new id, and the run
+// prints only its URL. The fixture flips /healthz to 200 once the seeded
+// container has been stopped, so the same loopback endpoint readies the
+// replacement.
 func TestUpUnhealthyRecreates(t *testing.T) {
 	env := testNewInstanceEnv(t)
 	s := testutil.Start(t)
-	s.RespondHealthz(500)
-	port := testPortOf(t, s)
+	var trace testTrace
 	fake := &runtime.Fake{}
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		trace.record(r)
+		if r.URL.Path != "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		stopped := false
+		for _, call := range fake.Calls() {
+			if call.Op == "stop" && call.ID == "seeded-1" {
+				stopped = true
+				break
+			}
+		}
+		if stopped {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	port := testPortOf(t, s)
 	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
 	testWriteState(t, env.statePath(), state.Instance{
 		URL:         testUrlFor(port),
@@ -1613,22 +1763,71 @@ func TestUpUnhealthyRecreates(t *testing.T) {
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
 	fake.Publish(port)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// A live caller context: the readiness ceiling ends the unhealthy poll,
+	// not the caller. The generous timeout only bounds a wedged run.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	var out, errb bytes.Buffer
+	began := time.Now()
 	code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
-	testWantFailure(t, code, out.String(), errb.String(), 4, "start_failed")
+	elapsed := time.Since(began)
 
-	// The unhealthy container went first, then the fresh one was created and
-	// also removed: nothing is left under the label.
-	log := testCallLog(fake.Calls())
-	stop := testIndexOf(log, "stop:seeded-1")
-	remove := testIndexOf(log, "remove:seeded-1")
-	create := testIndexOf(log, "create:"+testContainerName())
-	if stop < 0 || remove < 0 || create < 0 || !(stop < remove && remove < create) {
-		t.Fatalf("call log %v, want stop/remove of the seeded container before the create", log)
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, errb.String())
 	}
-	testNoLabelled(t, fake)
+	if ctx.Err() != nil {
+		t.Fatalf("caller context ended with %v, want it live past the readiness ceiling", ctx.Err())
+	}
+	if elapsed < healthzCeiling {
+		t.Fatalf("the unhealthy poll ended after %v, want the full %v readiness ceiling", elapsed, healthzCeiling)
+	}
+	if got := trace.healthzAttempts(); got < 2 {
+		t.Fatalf("healthz server recorded %d GET /healthz attempts, want the repeated poll", got)
+	}
+	if out.String() != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the replacement's URL line", out.String())
+	}
+	if !testHasLine(errb.String(), "blip: recreating container seeded-1: the container never answered /healthz") {
+		t.Fatalf("stderr %q lacks the readiness reason for the replacement", errb.String())
+	}
+	if strings.Contains(errb.String(), "interrupted") {
+		t.Fatalf("stderr %q reports an interrupted run, want the readiness failure", errb.String())
+	}
+
+	// The replace's one pull came before the stop and remove of the unhealthy
+	// container; the fresh container follows both.
+	log := testCallLog(fake.Calls())
+	if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != testDefaultImage {
+		t.Fatalf("pulled %v, want exactly one pull of %s before the mutation", pulled, testDefaultImage)
+	}
+	testWantOrder(t, log, "pull:"+testDefaultImage, "stop:seeded-1", "remove:seeded-1", "create:"+testContainerName())
+
+	// The replacement's actual identity and output.
+	created := testCreatedID(t, fake)
+	if created == "" || created == "seeded-1" {
+		t.Fatalf("created container id %q, want a new container", created)
+	}
+	inst, err := state.Load(env.statePath())
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if inst.ContainerID != created || inst.URL != testUrlFor(port) || inst.Version != testDefaultImage {
+		t.Fatalf("state record %+v, want %s at %s with %s", inst, created, testUrlFor(port), testDefaultImage)
+	}
+	if _, err := fake.Inspect(context.Background(), "seeded-1"); !errors.Is(err, runtime.NotFound) {
+		t.Fatalf("the unhealthy seeded container survived the replacement (inspect err %v)", err)
+	}
+	if labelled := testOnlyLabelled(t, fake); labelled != created {
+		t.Fatalf("labelled container %q, want the replacement %s", labelled, created)
+	}
+	container, err := fake.Inspect(context.Background(), created)
+	if err != nil {
+		t.Fatalf("inspect the replacement: %v", err)
+	}
+	if !container.Running || container.Labels[testLabelImage] != testDefaultImage {
+		t.Fatalf("replacement %+v, want a running container labelled %s", container, testDefaultImage)
+	}
+	testWantCreatedBy(t, fake, testDefaultImage)
 }
 
 // The stderr shape pin: whatever fails, the error is the single-line JSON
@@ -1783,7 +1982,7 @@ func TestUpCleanupSurvivesCancelledContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	var out, errb bytes.Buffer
-	code := Up(ctx, UpOptions{Backend: testCtxGuardBackend{backend: fake}}, &out, &errb)
+	code := Up(ctx, UpOptions{Backend: testCtxGuardBackend{backend: fake}, Image: testDatedImage}, &out, &errb)
 	testWantFailure(t, code, out.String(), errb.String(), 4, "start_failed")
 
 	// The caller's context is dead, so the Fake saw neither stop nor remove:
@@ -1898,7 +2097,7 @@ func TestUpPostStartInspectFailureCleansUp(t *testing.T) {
 	fake.Publish(port)
 	fake.Fail("inspect", errors.New("engine said no"))
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake, Image: testDatedImage})
 	testWantFailure(t, code, stdout, stderr, 4, "runtime_error")
 
 	// The container the flow created and started, from the Fake's own log:
@@ -2190,7 +2389,7 @@ func TestUpCleanupLeftoverIsTruthful(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			var out, errb bytes.Buffer
-			code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+			code := Up(ctx, UpOptions{Backend: fake, Image: testDatedImage}, &out, &errb)
 			stderr := errb.String()
 			testWantFailure(t, code, out.String(), stderr, 4, tc.code)
 
@@ -2242,7 +2441,7 @@ func TestUpInspectFailureNamesLeftover(t *testing.T) {
 	fake.Fail("inspect", errors.New("engine said no"))
 	fake.Fail("remove", errors.New("engine said no"))
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake, Image: testDatedImage})
 	testWantFailure(t, code, stdout, stderr, 4, "runtime_error")
 
 	// The refused remove left the created container behind under the label.
@@ -2932,10 +3131,32 @@ func TestUpRecreatePullFailureKeepsContainer(t *testing.T) {
 		Version:     testDefaultImage,
 	})
 	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	testAgeFile(t, env.statePath())
+	testAgeFile(t, env.settingsPath())
+	beforeState := testCaptureFile(t, env.statePath())
+	beforeSettings := testCaptureFile(t, env.settingsPath())
 	fake.Fail("pull", errors.New("registry unreachable"))
 
 	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake, Image: testOtherImage})
 	testWantFailure(t, code, stdout, stderr, 4, "pull_failed")
+
+	// The failed pull is the run's only pull, and it changed neither file. The
+	// Fake logs the attempt without recording a successful pull.
+	pulls := 0
+	for _, call := range fake.Calls() {
+		if call.Op != "pull" {
+			continue
+		}
+		pulls++
+		if call.Image != testOtherImage {
+			t.Fatalf("pull of %q, want the selected ref %q", call.Image, testOtherImage)
+		}
+	}
+	if pulls != 1 {
+		t.Fatalf("%d pull calls, want exactly the one that failed: %v", pulls, testCallLog(fake.Calls()))
+	}
+	testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+	testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
 
 	// Nothing destroyed: no stop and no remove in the call log.
 	if got := testCountOp(fake.Calls(), "stop"); got != 0 {
@@ -2966,32 +3187,81 @@ func TestUpRecreatePullFailureKeepsContainer(t *testing.T) {
 
 // Case 2: a failed up whose recorded container is already gone deletes
 // instance.json — no state record outlives its container. The fixture is a
-// record naming an id the backend does not know, no labelled container at all
-// (so the flow takes the cold-start path) and a failing pull.
+// record naming an id the backend does not know and no labelled container at
+// all, so the flow takes the cold-start path. The rows are the two ways the
+// cold start's pull fails: the backend answering an error, and the backend
+// answering nil after the caller's context ended. The second row composes the
+// cold pull cancellation with the stale record: the pull read the canceled
+// caller, no create or start is attempted, and the record still cannot
+// outlive its container.
 func TestUpFailedPullDeletesStateOfGoneContainer(t *testing.T) {
-	env := testNewInstanceEnv(t)
-	fake := &runtime.Fake{}
-	testWriteState(t, env.statePath(), state.Instance{
-		URL:         testUrlFor(41000),
-		ContainerID: "gone-1",
-		Backend:     "fake",
-		Version:     testDefaultImage,
-	})
-	fake.Fail("pull", errors.New("registry unreachable"))
-
-	// The fixture's facts, measured before the flow runs: the recorded id is
-	// unknown to the backend and nothing carries the owner label, so the
-	// record names a container that no longer exists.
-	if _, err := fake.Inspect(context.Background(), "gone-1"); !errors.Is(err, runtime.NotFound) {
-		t.Fatalf("inspect the recorded id: err %v, want runtime.NotFound", err)
+	cases := []struct {
+		name string
+		// cancelled is the row whose backend answers the pull successfully
+		// after the caller's context ended.
+		cancelled bool
+	}{
+		{name: "pull error"},
+		{name: "caller cancelled after a successful pull", cancelled: true},
 	}
-	testNoLabelled(t, fake)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			fake := &runtime.Fake{}
+			testWriteState(t, env.statePath(), state.Instance{
+				URL:         testUrlFor(41000),
+				ContainerID: "gone-1",
+				Backend:     "fake",
+				Version:     testDefaultImage,
+			})
 
-	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
-	testWantFailure(t, code, stdout, stderr, 4, "pull_failed")
+			// The fixture's facts, measured before the flow runs: the recorded
+			// id is unknown to the backend and nothing carries the owner label,
+			// so the record names a container that no longer exists.
+			if _, err := fake.Inspect(context.Background(), "gone-1"); !errors.Is(err, runtime.NotFound) {
+				t.Fatalf("inspect the recorded id: err %v, want runtime.NotFound", err)
+			}
+			testNoLabelled(t, fake)
 
-	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("state file %s survives a failed up whose recorded container is gone (stat err %v); no state record may outlive its container", env.statePath(), err)
+			ctx := context.Background()
+			var backend runtime.Backend = fake
+			var cancelled *testPullContextBackend
+			if tc.cancelled {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				cancelled = &testPullContextBackend{Backend: fake, cancelAfterPull: cancel}
+				backend = cancelled
+			} else {
+				fake.Fail("pull", errors.New("registry unreachable"))
+			}
+
+			var out, errb bytes.Buffer
+			code := Up(ctx, UpOptions{Backend: backend}, &out, &errb)
+			testWantFailure(t, code, out.String(), errb.String(), 4, "pull_failed")
+
+			if tc.cancelled {
+				// The fixture's facts, measured before the contract: the pull
+				// succeeded and the caller's context ended immediately after.
+				if !errors.Is(ctx.Err(), context.Canceled) {
+					t.Fatalf("caller context ended with %v, want the cancellation after the successful pull", ctx.Err())
+				}
+				if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != testDefaultImage {
+					t.Fatalf("pulled %v, want the cold start's one successful pull of %s before the cancellation", pulled, testDefaultImage)
+				}
+				// The canceled pull is reported before any create or start is
+				// attempted, whether or not the backend would honour the
+				// canceled context.
+				if attempts := cancelled.attemptsSnapshot(); len(attempts) != 0 {
+					t.Fatalf("the canceled cold pull was followed by backend attempts %v, want no create or start", attempts)
+				}
+			}
+			testWantNoMutations(t, fake)
+
+			if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("state file %s survives a failed up whose recorded container is gone (stat err %v); no state record may outlive its container", env.statePath(), err)
+			}
+		})
 	}
 }
 
@@ -3228,7 +3498,7 @@ func TestUpCleanupWedgedStopEndsAtDeadline(t *testing.T) {
 	var out, errb bytes.Buffer
 	done := make(chan int, 1)
 	start := time.Now()
-	go func() { done <- Up(ctx, UpOptions{Backend: backend}, &out, &errb) }()
+	go func() { done <- Up(ctx, UpOptions{Backend: backend, Image: testDatedImage}, &out, &errb) }()
 
 	var code int
 	select {
@@ -3519,4 +3789,1725 @@ func TestUpMalformedOrIncompleteRecordKept(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The M13 fixtures record method and path themselves, because the testutil
+// server keeps neither method nor a guarantee against other requests.
+
+// testTrace is the method and path of every request a handler answered.
+type testTrace struct {
+	mu      sync.Mutex
+	entries []string
+}
+
+// record appends one request's method and path.
+func (tr *testTrace) record(r *http.Request) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.entries = append(tr.entries, r.Method+" "+r.URL.Path)
+}
+
+// snapshot returns the recorded requests, in order.
+func (tr *testTrace) snapshot() []string {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return append([]string(nil), tr.entries...)
+}
+
+// healthzAttempts counts the GET /healthz requests recorded so far.
+func (tr *testTrace) healthzAttempts() int {
+	n := 0
+	for _, entry := range tr.snapshot() {
+		if entry == http.MethodGet+" /healthz" {
+			n++
+		}
+	}
+	return n
+}
+
+// testWantTrace asserts the fixture handler answered exactly want, in order.
+func testWantTrace(t *testing.T, tr *testTrace, want ...string) {
+	t.Helper()
+	got := tr.snapshot()
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("healthz server recorded %v, want exactly %v", got, want)
+	}
+}
+
+// testRespondDirect installs the direct readiness fixture: GET /healthz answers
+// 204, everything else 404, and every request is recorded.
+func testRespondDirect(s *testutil.SearXNG, tr *testTrace) {
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		tr.record(r)
+		if r.URL.Path != "/healthz" {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+// testRespondTransientHealthz installs the transient redirect fixture: the
+// first /healthz answers 302 to /landing, later ones 204, and /landing 200.
+// Every request is recorded; onDirect runs before the direct 204 is written.
+func testRespondTransientHealthz(s *testutil.SearXNG, tr *testTrace, onDirect func()) {
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		tr.record(r)
+		switch r.URL.Path {
+		case "/healthz":
+			if tr.healthzAttempts() == 1 {
+				w.Header().Set("Location", "/landing")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			if onDirect != nil {
+				onDirect()
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case "/landing":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// testWantReadOnly asserts the run only listed and inspected: no pull and no
+// create, start, stop or remove.
+func testWantReadOnly(t *testing.T, f *runtime.Fake) {
+	t.Helper()
+	for _, call := range f.Calls() {
+		if call.Op != "list" && call.Op != "inspect" {
+			t.Fatalf("call log %v carries a %s call, want only list and inspect", testCallLog(f.Calls()), call.Op)
+		}
+	}
+}
+
+// testWantOrder asserts log carries entries in this order, each after the last.
+func testWantOrder(t *testing.T, log []string, entries ...string) {
+	t.Helper()
+	last := -1
+	for _, entry := range entries {
+		at := testIndexOf(log, entry)
+		if at < 0 {
+			t.Fatalf("call log %v lacks %q", log, entry)
+		}
+		if at <= last {
+			t.Fatalf("call log %v, want %v in order", log, entries)
+		}
+		last = at
+	}
+}
+
+// testFile is a path, its FileInfo (identity and mtime) and the bytes held.
+type testFile struct {
+	path string
+	info os.FileInfo
+	data []byte
+}
+
+// testCaptureFile stats and reads path.
+func testCaptureFile(t *testing.T, path string) testFile {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return testFile{path: path, info: info, data: data}
+}
+
+// testWantSameFile asserts got is still before (identity, bytes, aged mtime) at wantMode.
+func testWantSameFile(t *testing.T, what string, got, before testFile, wantMode os.FileMode) {
+	t.Helper()
+	if got.info == nil {
+		t.Fatalf("the %s at %s is missing, want the untouched file", what, got.path)
+	}
+	if !os.SameFile(before.info, got.info) {
+		t.Fatalf("the %s at %s was replaced, want the same file", what, got.path)
+	}
+	if !bytes.Equal(got.data, before.data) {
+		t.Fatalf("%s bytes %q, want the unchanged %q", what, got.data, before.data)
+	}
+	if !got.info.ModTime().Equal(before.info.ModTime()) {
+		t.Fatalf("%s mtime moved to %v, want the untouched %v", what, got.info.ModTime(), before.info.ModTime())
+	}
+	if mode := got.info.Mode().Perm(); mode != wantMode {
+		t.Fatalf("%s mode %o, want %o", what, mode, wantMode)
+	}
+}
+
+// testWantExactMode asserts got's complete mode, including Linux special bits,
+// is want. Perm() alone hides setuid, setgid and sticky.
+func testWantExactMode(t *testing.T, what string, got testFile, want os.FileMode) {
+	t.Helper()
+	if got.info == nil {
+		t.Fatalf("the %s at %s is missing, want mode %v", what, got.path, want)
+	}
+	if mode := got.info.Mode(); mode != want {
+		t.Fatalf("%s mode %v (%#o), want exactly %v (%#o) including special bits", what, mode, uint32(mode), want, uint32(want))
+	}
+}
+
+// testFileObservation is one backend call and the settings file it saw.
+type testFileObservation struct {
+	op   string
+	file testFile
+}
+
+// testObserveBackend wraps the Fake and records the settings bind source at
+// pull, create, stop and remove: at create the Spec's BindSource, the file the
+// container actually mounts; elsewhere the state-dir settings path.
+type testObserveBackend struct {
+	runtime.Backend
+	settingsPath string
+	mu           sync.Mutex
+	seen         []testFileObservation
+}
+
+// observe records the file at path for op; a missing file gets nil info.
+func (b *testObserveBackend) observe(op, path string) {
+	observed := testFile{path: path}
+	if info, err := os.Stat(path); err == nil {
+		observed.info = info
+		observed.data, _ = os.ReadFile(path)
+	}
+	b.mu.Lock()
+	b.seen = append(b.seen, testFileObservation{op: op, file: observed})
+	b.mu.Unlock()
+}
+
+func (b *testObserveBackend) Pull(ctx context.Context, image string, progress io.Writer) error {
+	b.observe("pull", b.settingsPath)
+	return b.Backend.Pull(ctx, image, progress)
+}
+
+func (b *testObserveBackend) Create(ctx context.Context, spec runtime.Spec) (string, error) {
+	b.observe("create", spec.BindSource)
+	return b.Backend.Create(ctx, spec)
+}
+
+func (b *testObserveBackend) Stop(ctx context.Context, id string, seconds int) error {
+	b.observe("stop", b.settingsPath)
+	return b.Backend.Stop(ctx, id, seconds)
+}
+
+func (b *testObserveBackend) Remove(ctx context.Context, id string) error {
+	b.observe("remove", b.settingsPath)
+	return b.Backend.Remove(ctx, id)
+}
+
+// settingsAt returns the settings file the first observation of op saw.
+func (b *testObserveBackend) settingsAt(t *testing.T, op string) testFile {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, observed := range b.seen {
+		if observed.op == op {
+			return observed.file
+		}
+	}
+	t.Fatalf("the backend observed no %s call", op)
+	return testFile{}
+}
+
+// Case (M13 task 1): a matching running record with a direct 204 is served
+// from the canonical URL. The run prints exactly that line, probes once, and
+// leaves the state record and the equal-bytes settings file (0600, aged)
+// untouched — the same files, not merely the same bytes.
+func TestUpIdempotentDirect204KeepsStateAndSettings(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	var trace testTrace
+	testRespondDirect(s, &trace)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: "seeded-1",
+		Backend:     "fake",
+		Version:     testDefaultImage,
+		StartedAt:   time.Now().UTC(),
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o600)
+	testAgeFile(t, env.statePath())
+	testAgeFile(t, env.settingsPath())
+	beforeState := testCaptureFile(t, env.statePath())
+	beforeSettings := testCaptureFile(t, env.settingsPath())
+	if got := beforeSettings.info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("seeded settings mode %o, want the case's 0600", got)
+	}
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+	testWantTrace(t, &trace, "GET /healthz")
+	testWantReadOnly(t, fake)
+	testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+	testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o600)
+}
+
+// Case (M13 task 1): a running record whose url names the matching published
+// port but is not the exact canonical http://127.0.0.1:<port> is a URL
+// disagreement. Each variant is exit 5 state_mismatch with empty stdout, zero
+// HTTP requests, no pull or other runtime call, an untouched settings file and
+// an untouched state record, and the message names both the recorded url and
+// the expected endpoint. The existing wrong-port and malformed-url cases stay
+// the controls.
+func TestUpRecordedURLDisagreement(t *testing.T) {
+	cases := []struct {
+		name string
+		url  func(port int) string
+	}{
+		{
+			name: "foreign host",
+			url:  func(port int) string { return fmt.Sprintf("http://example.invalid:%d", port) },
+		},
+		{
+			name: "localhost instead of 127.0.0.1",
+			url:  func(port int) string { return fmt.Sprintf("http://localhost:%d", port) },
+		},
+		{
+			name: "https scheme",
+			url:  func(port int) string { return fmt.Sprintf("https://127.0.0.1:%d", port) },
+		},
+		{
+			name: "path added",
+			url:  func(port int) string { return testUrlFor(port) + "/searxng" },
+		},
+		{
+			name: "query added",
+			url:  func(port int) string { return testUrlFor(port) + "/?q=1" },
+		},
+		{
+			name: "fragment added",
+			url:  func(port int) string { return testUrlFor(port) + "/#top" },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testutil.Start(t)
+			var trace testTrace
+			testRespondDirect(s, &trace)
+			port := testPortOf(t, s)
+			recorded := tc.url(port)
+			fake := &runtime.Fake{}
+			testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+			testWriteState(t, env.statePath(), state.Instance{
+				URL:         recorded,
+				ContainerID: "seeded-1",
+				Backend:     "fake",
+				Version:     testDefaultImage,
+			})
+			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+			testAgeFile(t, env.statePath())
+			testAgeFile(t, env.settingsPath())
+			beforeState := testCaptureFile(t, env.statePath())
+			beforeSettings := testCaptureFile(t, env.settingsPath())
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+			message := testWantFailure(t, code, stdout, stderr, 5, "state_mismatch")
+
+			if !strings.Contains(message, recorded) {
+				t.Fatalf("state_mismatch message %q names no recorded url %q", message, recorded)
+			}
+			if !strings.Contains(message, testUrlFor(port)) {
+				t.Fatalf("state_mismatch message %q names no expected endpoint %q", message, testUrlFor(port))
+			}
+			testWantTrace(t, &trace) // no probe on either address
+			testWantReadOnly(t, fake)
+			testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+			testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+		})
+	}
+}
+
+// Case (M13 task 1): a stopped recorded container with no published port and a
+// noncanonical url still recreates. The run pulls first, then stops and
+// removes the old container, creates and starts a fresh one, probes once
+// directly, and saves and prints the newly verified canonical URL.
+func TestUpStoppedNoncanonicalURLRecreates(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	var trace testTrace
+	testRespondDirect(s, &trace)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, "seeded-1", false, 0, testDefaultImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         "https://example.invalid:41000/old?q=1#top",
+		ContainerID: "seeded-1",
+		Backend:     "fake",
+		Version:     testDefaultImage,
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	fake.Publish(port)
+
+	// The fixture's facts, measured before the flow runs: the recorded
+	// container is stopped and publishes no port, so only the recreate path
+	// can produce a running instance.
+	container, err := fake.Inspect(context.Background(), "seeded-1")
+	if err != nil {
+		t.Fatalf("inspect the seeded container: %v", err)
+	}
+	if container.Running {
+		t.Fatal("the seeded container runs, want the stopped state the recreate path acts on")
+	}
+	if container.HostPort != 0 {
+		t.Fatalf("seeded container publishes port %d, want none", container.HostPort)
+	}
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the new canonical URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+
+	recreated := testOnlyLabelled(t, fake)
+	testWantOrder(t, testCallLog(fake.Calls()),
+		"pull:"+testDefaultImage,
+		"stop:seeded-1",
+		"remove:seeded-1",
+		"create:"+testContainerName(),
+		"start:"+recreated,
+	)
+	testWantTrace(t, &trace, "GET /healthz")
+
+	inst, err := state.Load(env.statePath())
+	if err != nil {
+		t.Fatalf("load the saved state: %v", err)
+	}
+	if inst.URL != testUrlFor(port) {
+		t.Fatalf("saved state url %q, want the new canonical %q", inst.URL, testUrlFor(port))
+	}
+	if inst.ContainerID != recreated {
+		t.Fatalf("saved state container_id %q, want the recreated %q", inst.ContainerID, recreated)
+	}
+}
+
+// Case (M13 task 1): a first /healthz that answers 302 to /landing, then a
+// direct 204, is not ready on the redirect. The poll must issue a second
+// /healthz and never request /landing. Running leaves the container and its
+// files alone; cold start saves the state record only after the direct 204.
+func TestUpTransientRedirectThenDirect204(t *testing.T) {
+	cases := []struct {
+		name string
+		cold bool
+	}{
+		{name: "running"},
+		{name: "cold", cold: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testutil.Start(t)
+			var trace testTrace
+			var stateAtDirect chan error
+			var onDirect func()
+			if tc.cold {
+				stateAtDirect = make(chan error, 1)
+				onDirect = func() {
+					_, err := os.Stat(env.statePath())
+					// A regression that answers the first redirect and keeps
+					// retrying calls this more than once; the capture must not
+					// block the handler while the flow is still being measured.
+					select {
+					case stateAtDirect <- err:
+					default:
+					}
+				}
+			}
+			testRespondTransientHealthz(s, &trace, onDirect)
+			port := testPortOf(t, s)
+			fake := &runtime.Fake{}
+			var beforeState, beforeSettings testFile
+			if !tc.cold {
+				testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+				testWriteState(t, env.statePath(), state.Instance{
+					URL:         testUrlFor(port),
+					ContainerID: "seeded-1",
+					Backend:     "fake",
+					Version:     testDefaultImage,
+				})
+			}
+			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+			fake.Publish(port)
+			if !tc.cold {
+				testAgeFile(t, env.statePath())
+				testAgeFile(t, env.settingsPath())
+				beforeState = testCaptureFile(t, env.statePath())
+				beforeSettings = testCaptureFile(t, env.settingsPath())
+			}
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+			if code != 0 {
+				t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+			}
+			if stdout != testUrlFor(port)+"\n" {
+				t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+			}
+			testWantTrace(t, &trace, "GET /healthz", "GET /healthz")
+
+			if tc.cold {
+				if err := <-stateAtDirect; !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("state record stat while the direct 204 was served: %v, want %v", err, os.ErrNotExist)
+				}
+				inst, err := state.Load(env.statePath())
+				if err != nil {
+					t.Fatalf("load the saved state after success: %v", err)
+				}
+				if inst.URL != testUrlFor(port) {
+					t.Fatalf("saved state url %q, want the canonical %q", inst.URL, testUrlFor(port))
+				}
+				return
+			}
+			testWantReadOnly(t, fake)
+			testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+			testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+		})
+	}
+}
+
+// Case (M13 task 1): a cold start whose /healthz always redirects to a 200
+// /landing never follows it. The poll keeps retrying GET /healthz — never
+// /landing or anything else — until the caller's deadline, then the run is
+// exit 4 start_failed with empty stdout, the new container stopped and
+// removed, and no state record.
+func TestUpPersistentRedirectColdFailsAtCallerDeadline(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	var trace testTrace
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		trace.record(r)
+		switch r.URL.Path {
+		case "/healthz":
+			w.Header().Set("Location", "/landing")
+			w.WriteHeader(http.StatusFound)
+		case "/landing":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+
+	// A public caller deadline, far longer than one poll interval and far
+	// shorter than the production readiness ceiling: the run must retry the
+	// redirect and fail because that deadline passes, not on the first 302.
+	const callerDeadline = time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), callerDeadline)
+	defer cancel()
+	var out, errb bytes.Buffer
+	began := time.Now()
+	code := Up(ctx, UpOptions{Backend: fake}, &out, &errb)
+	elapsed := time.Since(began)
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("caller context ended with %v, want the deadline to have passed", ctx.Err())
+	}
+
+	got := trace.snapshot()
+	if len(got) < 2 {
+		t.Fatalf("healthz server recorded %v, want repeated GET /healthz attempts", got)
+	}
+	for _, entry := range got {
+		if entry != "GET /healthz" {
+			t.Fatalf("healthz server recorded %v, want only GET /healthz requests", got)
+		}
+	}
+	testWantFailure(t, code, out.String(), errb.String(), 4, "start_failed")
+	if elapsed < callerDeadline-250*time.Millisecond {
+		t.Fatalf("up gave up after %v with a %v caller deadline: the redirect was not retried until the deadline", elapsed, callerDeadline)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("up took %v with a %v caller deadline", elapsed, callerDeadline)
+	}
+
+	created := testCreatedID(t, fake)
+	log := testCallLog(fake.Calls())
+	stop := testIndexOf(log, "stop:"+created)
+	remove := testIndexOf(log, "remove:"+created)
+	if stop < 0 || remove < 0 || stop > remove {
+		t.Fatalf("call log %v, want a stop of %s before its remove", log, created)
+	}
+	testNoLabelled(t, fake)
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s exists after a failed cold start (stat err %v)", env.statePath(), err)
+	}
+}
+
+// Case (M13 task 1): equal embedded settings at 0600 are corrected to 0644 at
+// the bind source before create without rewriting or replacing the file: same
+// identity, bytes and aged mtime, on a cold start and on a stale-label
+// recreate. The recreate pulls before it stops and removes the old container,
+// and the old settings are still 0600 at those calls. Already-0644 equal bytes
+// stay untouched.
+func TestUpSettingsEqualBytesMode(t *testing.T) {
+	cases := []struct {
+		name     string
+		seeded   os.FileMode
+		recreate bool
+		sticky   bool
+	}{
+		{name: "cold", seeded: 0o600},
+		{name: "stale settings label recreate", seeded: 0o600, recreate: true},
+		{name: "already 0644 stays unchanged", seeded: 0o644},
+		{name: "sticky special bit cleared", seeded: os.ModeSticky | 0o644, sticky: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testutil.Start(t)
+			var trace testTrace
+			testRespondDirect(s, &trace)
+			port := testPortOf(t, s)
+			fake := &runtime.Fake{}
+			if tc.recreate {
+				testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, strings.Repeat("0", 64))
+				testWriteState(t, env.statePath(), state.Instance{
+					URL:         testUrlFor(port),
+					ContainerID: "seeded-1",
+					Backend:     "fake",
+					Version:     testDefaultImage,
+				})
+			}
+			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, tc.seeded)
+			if tc.sticky {
+				if err := os.Chmod(env.settingsPath(), tc.seeded); err != nil {
+					t.Fatalf("chmod the sticky fixture %s: %v", env.settingsPath(), err)
+				}
+				info, err := os.Stat(env.settingsPath())
+				if err != nil {
+					t.Fatalf("stat the sticky fixture %s: %v", env.settingsPath(), err)
+				}
+				if info.Mode()&os.ModeSticky == 0 {
+					t.Fatalf("fixture mode %v carries no sticky bit, want %v", info.Mode(), tc.seeded)
+				}
+				if info.Mode().Perm() != 0o644 {
+					t.Fatalf("fixture mode %v has permissions %o, want 0644", info.Mode(), info.Mode().Perm())
+				}
+			}
+			testAgeFile(t, env.settingsPath())
+			before := testCaptureFile(t, env.settingsPath())
+			fake.Publish(port)
+			backend := &testObserveBackend{Backend: fake, settingsPath: env.settingsPath()}
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: backend, Image: testDatedImage})
+			if code != 0 {
+				t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+			}
+			if stdout != testUrlFor(port)+"\n" {
+				t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+			}
+			testWantTrace(t, &trace, "GET /healthz")
+			atCreate := backend.settingsAt(t, "create")
+			testWantSameFile(t, "settings bind source at create", atCreate, before, 0o644)
+			if tc.sticky {
+				testWantExactMode(t, "settings bind source at create", atCreate, 0o644)
+			}
+			if tc.recreate {
+				testWantOrder(t, testCallLog(fake.Calls()),
+					"pull:"+testDatedImage,
+					"stop:seeded-1",
+					"remove:seeded-1",
+					"create:"+testContainerName(),
+				)
+				for _, op := range []string{"pull", "stop", "remove"} {
+					testWantSameFile(t, "settings file at "+op, backend.settingsAt(t, op), before, tc.seeded)
+				}
+			}
+			after := testCaptureFile(t, env.settingsPath())
+			testWantSameFile(t, "settings file after success", after, before, 0o644)
+			if tc.sticky {
+				testWantExactMode(t, "settings file after success", after, 0o644)
+			}
+		})
+	}
+}
+
+// Case (M13 review pin): a running record whose published port is outside the
+// managed range is refused even when the state url spells the same invalid
+// endpoint. Published 0 and 70000 are both exit 5 state_mismatch with empty
+// stdout, no HTTP request, no pull or mutation, and both files untouched.
+func TestUpRunningInvalidPublishedPortDisagrees(t *testing.T) {
+	cases := []struct {
+		name string
+		port int
+	}{
+		{name: "zero", port: 0},
+		{name: "above range", port: 70000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testutil.Start(t)
+			var trace testTrace
+			testRespondDirect(s, &trace)
+			recorded := testUrlFor(tc.port)
+			fake := &runtime.Fake{}
+			testSeedBlip(t, fake, "seeded-1", true, tc.port, testDefaultImage, testSettingsSHA256())
+			testWriteState(t, env.statePath(), state.Instance{
+				URL:         recorded,
+				ContainerID: "seeded-1",
+				Backend:     "fake",
+				Version:     testDefaultImage,
+			})
+			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+			testAgeFile(t, env.statePath())
+			testAgeFile(t, env.settingsPath())
+			beforeState := testCaptureFile(t, env.statePath())
+			beforeSettings := testCaptureFile(t, env.settingsPath())
+
+			// The fixture's facts, measured before the flow runs: the seeded
+			// container runs while publishing the invalid port the row names.
+			container, err := fake.Inspect(context.Background(), "seeded-1")
+			if err != nil {
+				t.Fatalf("inspect the seeded container: %v", err)
+			}
+			if !container.Running {
+				t.Fatal("the seeded container is stopped, want the running state the URL gate acts on")
+			}
+			if container.HostPort != tc.port {
+				t.Fatalf("seeded container publishes port %d, want %d", container.HostPort, tc.port)
+			}
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+			message := testWantFailure(t, code, stdout, stderr, 5, "state_mismatch")
+			if !strings.Contains(message, recorded) {
+				t.Fatalf("state_mismatch message %q names no recorded url %q", message, recorded)
+			}
+			if !strings.Contains(message, strconv.Itoa(tc.port)) {
+				t.Fatalf("state_mismatch message %q names no published port %d", message, tc.port)
+			}
+			testWantTrace(t, &trace) // no probe of the invalid endpoint
+			testWantReadOnly(t, fake)
+			testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+			testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+		})
+	}
+}
+
+// Case (M13 review pin): a cold start whose Fake publishes 70000 creates and
+// starts the container, then refuses the invalid read-back port. The failure
+// is exit 4 start_failed with empty stdout, the created container is stopped
+// before it is removed, and no state record is written.
+func TestUpColdInvalidPublishedPortFailsStart(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+	fake.Publish(70000)
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	testWantFailure(t, code, stdout, stderr, 4, "start_failed")
+
+	created := testCreatedID(t, fake)
+	testWantOrder(t, testCallLog(fake.Calls()),
+		"create:"+testContainerName(),
+		"start:"+created,
+		"stop:"+created,
+		"remove:"+created,
+	)
+	testNoLabelled(t, fake)
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s exists after a failed cold start (stat err %v)", env.statePath(), err)
+	}
+}
+
+// testPullContextBackend wraps the Fake and records the context its Pull saw.
+// A recreate whose readiness wait ends on the caller's deadline calls Pull
+// with that canceled context; the wrapper returns the context's error instead
+// of letting the Fake pull, so the composition is observable. cancelAfterPull
+// lets a case cancel the caller's context once the pull has succeeded. Every
+// destructive method is recorded before it decides anything, so a case can pin
+// that the flow never invokes one after a canceled pull, independent of whether
+// the backend would itself honour the canceled context.
+type testPullContextBackend struct {
+	runtime.Backend
+	mu              sync.Mutex
+	observed        error
+	cancelAfterPull context.CancelFunc
+	attempts        []string
+}
+
+func (b *testPullContextBackend) Pull(ctx context.Context, image string, progress io.Writer) error {
+	err := ctx.Err()
+	b.mu.Lock()
+	b.observed = err
+	b.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("test: pull %s: %w", image, err)
+	}
+	if err := b.Backend.Pull(ctx, image, progress); err != nil {
+		return err
+	}
+	if b.cancelAfterPull != nil {
+		b.cancelAfterPull()
+	}
+	return nil
+}
+
+// recordAttempt logs one destructive backend invocation before it decides
+// whether to honour the context.
+func (b *testPullContextBackend) recordAttempt(op, id string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.attempts = append(b.attempts, op+":"+id)
+}
+
+func (b *testPullContextBackend) attemptsSnapshot() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.attempts...)
+}
+
+func (b *testPullContextBackend) Stop(ctx context.Context, id string, seconds int) error {
+	b.recordAttempt("stop", id)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("test: stop %s: %w", id, err)
+	}
+	return b.Backend.Stop(ctx, id, seconds)
+}
+
+func (b *testPullContextBackend) Remove(ctx context.Context, id string) error {
+	b.recordAttempt("remove", id)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("test: remove %s: %w", id, err)
+	}
+	return b.Backend.Remove(ctx, id)
+}
+
+func (b *testPullContextBackend) Create(ctx context.Context, spec runtime.Spec) (string, error) {
+	b.recordAttempt("create", spec.Name)
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("test: create %s: %w", spec.Name, err)
+	}
+	return b.Backend.Create(ctx, spec)
+}
+
+func (b *testPullContextBackend) Start(ctx context.Context, id string) error {
+	b.recordAttempt("start", id)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("test: start %s: %w", id, err)
+	}
+	return b.Backend.Start(ctx, id)
+}
+
+func (b *testPullContextBackend) contextErr() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.observed
+}
+
+// Case (M13 review pin): one representative running persistent redirect under
+// a caller deadline. The healthz poll retries only GET /healthz until the
+// deadline, then the existing recreate path calls Pull, whose wrapper sees the
+// canceled context and returns its error: the run is exit 4 pull_failed with
+// no stop, remove or mutation and both files untouched. The cold-start error
+// is the separate cold case's contract, not this one's.
+func TestUpRunningPersistentRedirectPullFailsAtCallerDeadline(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testutil.Start(t)
+	var trace testTrace
+	s.Respond(func(w http.ResponseWriter, r *http.Request) {
+		trace.record(r)
+		switch r.URL.Path {
+		case "/healthz":
+			w.Header().Set("Location", "/landing")
+			w.WriteHeader(http.StatusFound)
+		case "/landing":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: "seeded-1",
+		Backend:     "fake",
+		Version:     testDefaultImage,
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	testAgeFile(t, env.statePath())
+	testAgeFile(t, env.settingsPath())
+	beforeState := testCaptureFile(t, env.statePath())
+	beforeSettings := testCaptureFile(t, env.settingsPath())
+	backend := &testPullContextBackend{Backend: fake}
+
+	const callerDeadline = time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), callerDeadline)
+	defer cancel()
+	var out, errb bytes.Buffer
+	began := time.Now()
+	code := Up(ctx, UpOptions{Backend: backend}, &out, &errb)
+	elapsed := time.Since(began)
+
+	got := trace.snapshot()
+	if len(got) < 2 {
+		t.Fatalf("healthz server recorded %v, want repeated GET /healthz attempts", got)
+	}
+	for _, entry := range got {
+		if entry != "GET /healthz" {
+			t.Fatalf("healthz server recorded %v, want only GET /healthz requests", got)
+		}
+	}
+	testWantFailure(t, code, out.String(), errb.String(), 4, "pull_failed")
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("caller context ended with %v, want the deadline to have passed", ctx.Err())
+	}
+	if observed := backend.contextErr(); !errors.Is(observed, context.DeadlineExceeded) {
+		t.Fatalf("Pull observed context %v, want %v", observed, context.DeadlineExceeded)
+	}
+	if elapsed < callerDeadline-250*time.Millisecond {
+		t.Fatalf("up gave up after %v with a %v caller deadline: the redirect was not retried until the deadline", elapsed, callerDeadline)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("up took %v with a %v caller deadline", elapsed, callerDeadline)
+	}
+
+	testWantNoMutations(t, fake)
+	testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+	testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+	container, err := fake.Inspect(context.Background(), "seeded-1")
+	if err != nil {
+		t.Fatalf("inspect the seeded container after the failure: %v", err)
+	}
+	if !container.Running {
+		t.Fatal("the seeded container is stopped after a failed pull, want it untouched")
+	}
+	if labelled := testOnlyLabelled(t, fake); labelled != "seeded-1" {
+		t.Fatalf("labelled container %q, want the untouched seeded-1", labelled)
+	}
+}
+
+// Case (M13 review pin): equal embedded settings at 0000 are unreadable under
+// this process's effective UID, so the cold start refuses with exit 5
+// settings_write before any pull or create and writes no state record. A
+// process with root or another read override can read the fixture; that run
+// skips rather than asserting a refusal it cannot produce.
+func TestUpSettingsUnreadableEqualBytesFails(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	fake := &runtime.Fake{}
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o000)
+	if err := os.Chmod(env.settingsPath(), 0o000); err != nil {
+		t.Fatalf("chmod the 0000 settings fixture: %v", err)
+	}
+	before, err := os.Stat(env.settingsPath())
+	if err != nil {
+		t.Fatalf("stat the 0000 settings fixture: %v", err)
+	}
+	if before.Mode().Perm() != 0o000 {
+		t.Fatalf("settings fixture mode %v, want 0000", before.Mode())
+	}
+	if _, err := os.ReadFile(env.settingsPath()); err == nil {
+		t.Skip("the 0000 settings fixture is readable by this process (root or read override); the refusal cannot be observed")
+	}
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	testWantFailure(t, code, stdout, stderr, 5, "settings_write")
+	if pulls := testCountOp(fake.Calls(), "pull"); pulls != 0 {
+		t.Fatalf("%d pulls, want none: the settings read precedes the pull: %v", pulls, testCallLog(fake.Calls()))
+	}
+	testWantNoMutations(t, fake)
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s exists after a failed settings write (stat err %v)", env.statePath(), err)
+	}
+	after, err := os.Stat(env.settingsPath())
+	if err != nil {
+		t.Fatalf("stat the settings file after the failure: %v", err)
+	}
+	if !os.SameFile(before, after) {
+		t.Fatalf("the refused up replaced the settings file at %s", env.settingsPath())
+	}
+	if after.Mode() != 0o000 {
+		t.Fatalf("settings file mode %v after the refusal, want the untouched 0000", after.Mode())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// M17 (architect job 0377 task 1): the selected ref is pulled only before a
+// create or replacement, a healthy instance with matching labels is reused
+// without the registry, and nerdctl owns image identity and caching. The cases
+// below are the freeze: red where M16 still refreshes and creates by digest,
+// green where the lifecycle is unchanged (explicit refs, guards, state).
+// ---------------------------------------------------------------------------
+
+// testImmutableImage is an explicitly selected immutable ref: a repository and
+// a canonical sha256 digest. It is a chosen ref like any other; the flow must
+// pass it through untouched and never treat it as the default.
+const testImmutableImage = "docker.io/searxng/searxng@sha256:0b104e2e1117b0ca83a36f3ac6ecda7d9ee948ccea6ead74750a03e1b856229a"
+
+// testDenyPullBackend denies and records every Pull. Pull is the Backend's
+// only registry operation: a healthy reuse must never reach it, and M17 has no
+// digest lookup, tag or alias surface left to deny. A nil return would let a
+// flow that contacts the registry pass silently, so the denial is an error and
+// the attempt stays in deniedOps.
+type testDenyPullBackend struct {
+	runtime.Backend
+	mu     sync.Mutex
+	denied []string
+}
+
+func (b *testDenyPullBackend) Pull(_ context.Context, image string, _ io.Writer) error {
+	b.mu.Lock()
+	b.denied = append(b.denied, image)
+	b.mu.Unlock()
+	return fmt.Errorf("test: pull %s denied: a matching instance needs no registry", image)
+}
+
+func (b *testDenyPullBackend) deniedOps() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.denied...)
+}
+
+// Case (M17): a healthy instance whose selected ref and settings match is
+// reused without contacting the registry — same id and URL, state and settings
+// bytes untouched, no mutation and no attempted pull. The rows are the
+// implicit default and the exact explicit default ref. The digest-created
+// container M16 left is the PATH fixture's case: it records the selected
+// `:latest` label while running an older repository digest, and its moved-tag
+// identity is a fixture input there.
+//
+// Red against M16: the measured calls for the implicit row are
+// `[list inspect pull:docker.io/searxng/searxng:latest image]` and the pull
+// denial fails the run with exit 4 pull_failed.
+func TestUpHealthyDefaultReuseDeniesImageOperations(t *testing.T) {
+	cases := []struct {
+		name  string
+		image string
+	}{
+		{name: "implicit default"},
+		{name: "explicit exact default", image: testDefaultImage},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testStartHealthz(t)
+			port := testPortOf(t, s)
+			fake := &runtime.Fake{}
+			testSeedBlip(t, fake, "seeded-1", true, port, testDefaultImage, testSettingsSHA256())
+			testWriteState(t, env.statePath(), state.Instance{
+				URL:         testUrlFor(port),
+				ContainerID: "seeded-1",
+				Backend:     "fake",
+				Version:     testDefaultImage,
+				StartedAt:   time.Now().UTC(),
+			})
+			testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+			testAgeFile(t, env.statePath())
+			testAgeFile(t, env.settingsPath())
+			beforeState := testCaptureFile(t, env.statePath())
+			beforeSettings := testCaptureFile(t, env.settingsPath())
+			backend := &testDenyPullBackend{Backend: fake}
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: backend, Image: tc.image})
+			if code != 0 {
+				t.Fatalf("exit %d, want 0; attempted pulls %v; stderr %q", code, backend.deniedOps(), stderr)
+			}
+			if stdout != testUrlFor(port)+"\n" {
+				t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+			}
+
+			// The measured evidence: no pull was attempted, and only reads ran.
+			if denied := backend.deniedOps(); len(denied) != 0 {
+				t.Fatalf("the healthy reuse attempted pulls %v; a matching instance needs no registry", denied)
+			}
+			testWantNoMutations(t, fake)
+			for _, call := range fake.Calls() {
+				if call.Op != "list" && call.Op != "inspect" {
+					t.Fatalf("call log %v carries a non-read operation", testCallLog(fake.Calls()))
+				}
+			}
+
+			// Same container, URL, state and settings.
+			if leftover := testOnlyLabelled(t, fake); leftover != "seeded-1" {
+				t.Fatalf("labelled container %q, want the reused seeded-1", leftover)
+			}
+			inst, err := state.Load(env.statePath())
+			if err != nil {
+				t.Fatalf("load state: %v", err)
+			}
+			if inst.ContainerID != "seeded-1" || inst.URL != testUrlFor(port) {
+				t.Fatalf("state record %+v, want the unchanged seeded-1 at %s", inst, testUrlFor(port))
+			}
+			testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+			testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+		})
+	}
+}
+
+// Case (M17): a deliberate refresh is `down` then the default `up`. Down stops,
+// removes and deletes the record without touching any image or cache; the next
+// up pulls the selected `:latest` once and creates a new container from that
+// same ref. Red against M16: the cold start's create names the resolved
+// `repo@sha256:…` and a tag/verify pair surrounds it.
+func TestUpDownUpPullsOnceAndCreatesBySelectedRef(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("first up: exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("first up stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+	first := testOnlyLabelled(t, fake)
+	if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != testDefaultImage {
+		t.Fatalf("pulled %v, want exactly the one default pull", pulled)
+	}
+
+	// Down is the deliberate upgrade's first half: it mutates containers and
+	// state, never the image cache or a local alias.
+	afterFirstUp := len(fake.Calls())
+	code, stdout, stderr = testRunDown(t, DownOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("down: exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("down printed to stdout: %q", stdout)
+	}
+	if pulled := fake.Pulled(); len(pulled) != 1 {
+		t.Fatalf("pulled %v after down, want down to touch no image", pulled)
+	}
+	for _, call := range fake.Calls()[afterFirstUp:] {
+		switch call.Op {
+		case "list", "inspect", "stop", "remove":
+		default:
+			t.Fatalf("down ran the %q call, want container and state work only: %v", call.Op, testCallLog(fake.Calls()[afterFirstUp:]))
+		}
+	}
+	if _, err := os.Stat(env.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file %s survived down (stat err %v)", env.statePath(), err)
+	}
+	testNoLabelled(t, fake)
+
+	// The second up is a fresh cold start: one explicit pull of `:latest`,
+	// created from that ref, a new id, the same URL.
+	fake.Publish(port)
+	code, stdout, stderr = testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("second up: exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("second up stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+	if pulled := fake.Pulled(); len(pulled) != 2 || pulled[0] != testDefaultImage || pulled[1] != testDefaultImage {
+		t.Fatalf("pulled %v, want the default once per cold start", pulled)
+	}
+	second := testOnlyLabelled(t, fake)
+	if second == first {
+		t.Fatalf("the second up reused container %s; down then up means a new container", first)
+	}
+	inst, err := state.Load(env.statePath())
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if inst.ContainerID != second || inst.Version != testDefaultImage {
+		t.Fatalf("state record %+v, want container %s at the selected ref %s", inst, second, testDefaultImage)
+	}
+
+	// Both cold starts created from the selected ref, with no digest lookup,
+	// tag or alias anywhere.
+	testWantCreatesBy(t, fake, 2, testDefaultImage)
+	testWantNoImageOperations(t, fake)
+}
+
+// Case (M17): the dated ref M16's default pinned is a different selected label,
+// so a default `up` replaces the healthy container under the existing label
+// rules: exactly one explicit pull of `:latest` before the stop and remove,
+// then a create from `:latest`, with the new label and state version. Red
+// against M16: its create names the resolved digest and registers an alias.
+func TestUpDatedDefaultRecreatesBySelectedRef(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+	testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, testSettingsSHA256())
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: "seeded-1",
+		Backend:     "fake",
+		Version:     testDatedImage,
+		StartedAt:   time.Now().UTC(),
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+
+	code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+
+	// One pull of the selected default, before the mutation, and a create from
+	// the selected ref.
+	if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != testDefaultImage {
+		t.Fatalf("pulled %v, want exactly [%s]", pulled, testDefaultImage)
+	}
+	log := testWantRecreate(t, fake, "seeded-1")
+	testWantOrder(t, log, "pull:"+testDefaultImage, "stop:seeded-1", "remove:seeded-1")
+
+	recreated := testOnlyLabelled(t, fake)
+	container, err := fake.Inspect(context.Background(), recreated)
+	if err != nil {
+		t.Fatalf("inspect the recreated container: %v", err)
+	}
+	if got := container.Labels[testLabelImage]; got != testDefaultImage {
+		t.Fatalf("image label %q, want the selected default %q", got, testDefaultImage)
+	}
+	inst, err := state.Load(env.statePath())
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if inst.Version != testDefaultImage {
+		t.Fatalf("state version %q, want the selected default %q", inst.Version, testDefaultImage)
+	}
+
+	// The replacement is created from the selected ref, with no digest lookup,
+	// tag or alias anywhere.
+	testWantCreatedBy(t, fake, testDefaultImage)
+	testWantNoImageOperations(t, fake)
+}
+
+// Case (M17): an explicitly selected dated tag or immutable digest is passed
+// through untouched. A cold start pulls that ref once and creates, labels and
+// records it; a healthy repeat neither pulls nor mutates, and `:latest` is
+// never touched. Green for the unchanged explicit-ref behavior M16 kept.
+func TestUpExplicitRefsPullOnlyTheSelectedRef(t *testing.T) {
+	cases := []struct {
+		name string
+		ref  string
+	}{
+		{name: "dated tag", ref: testDatedImage},
+		{name: "immutable digest", ref: testImmutableImage},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testStartHealthz(t)
+			port := testPortOf(t, s)
+			fake := &runtime.Fake{}
+			fake.Publish(port)
+
+			code, stdout, stderr := testRunUp(t, UpOptions{Backend: fake, Image: tc.ref})
+			if code != 0 {
+				t.Fatalf("cold start: exit %d, want 0; stderr %q", code, stderr)
+			}
+			if stdout != testUrlFor(port)+"\n" {
+				t.Fatalf("cold start stdout %q, want %q", stdout, testUrlFor(port)+"\n")
+			}
+			if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != tc.ref {
+				t.Fatalf("pulled %v, want exactly the selected ref %q", pulled, tc.ref)
+			}
+			testWantCreatedBy(t, fake, tc.ref)
+
+			created := testOnlyLabelled(t, fake)
+			container, err := fake.Inspect(context.Background(), created)
+			if err != nil {
+				t.Fatalf("inspect the created container: %v", err)
+			}
+			if got := container.Labels[testLabelImage]; got != tc.ref {
+				t.Fatalf("image label %q, want the selected ref %q", got, tc.ref)
+			}
+			inst, err := state.Load(env.statePath())
+			if err != nil {
+				t.Fatalf("load state: %v", err)
+			}
+			if inst.Version != tc.ref {
+				t.Fatalf("state version %q, want the selected ref %q", inst.Version, tc.ref)
+			}
+
+			// The healthy repeat: reads only, no pull, no rewrite.
+			testAgeFile(t, env.statePath())
+			testAgeFile(t, env.settingsPath())
+			beforeState := testCaptureFile(t, env.statePath())
+			beforeSettings := testCaptureFile(t, env.settingsPath())
+			afterColdStart := len(fake.Calls())
+
+			code, stdout, stderr = testRunUp(t, UpOptions{Backend: fake, Image: tc.ref})
+			if code != 0 {
+				t.Fatalf("healthy repeat: exit %d, want 0; stderr %q", code, stderr)
+			}
+			if stdout != testUrlFor(port)+"\n" {
+				t.Fatalf("healthy repeat stdout %q, want %q", stdout, testUrlFor(port)+"\n")
+			}
+			if pulled := fake.Pulled(); len(pulled) != 1 {
+				t.Fatalf("pulled %v after the healthy repeat, want no second pull and never :latest", pulled)
+			}
+			repeatCalls := fake.Calls()[afterColdStart:]
+			if got := testMutations(repeatCalls); len(got) != 0 {
+				t.Fatalf("the healthy repeat mutated: %v", got)
+			}
+			for _, call := range repeatCalls {
+				if call.Op != "list" && call.Op != "inspect" {
+					t.Fatalf("the healthy repeat ran a %s call, want list and inspect only", call.Op)
+				}
+			}
+			testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+			testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+		})
+	}
+}
+
+// Case (M17): a recreate's pull succeeds and the caller's context is cancelled
+// immediately afterwards. The flow must report the cancellation before
+// returning — exit 4 pull_failed, empty stdout — and must not invoke a
+// destructive backend method at all: no stop, remove, create or start attempt
+// reaches the wrapper, whether or not that backend honours the canceled
+// context. The previously running container and both files survive.
+//
+// Red against M16: after the successful pull it invokes Stop and only then
+// reports the context's cancellation (runtime_error).
+func TestUpRecreateCancellationAfterPullSkipsDestructiveCalls(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	fake := &runtime.Fake{}
+	fake.Publish(port)
+	// The settings label disagrees, so the run reaches the recreate path
+	// before any readiness poll: the pull is the recreate's own pull.
+	testSeedBlip(t, fake, "seeded-1", true, port, testDatedImage, strings.Repeat("0", 64))
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: "seeded-1",
+		Backend:     "fake",
+		Version:     testDatedImage,
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	testAgeFile(t, env.statePath())
+	testAgeFile(t, env.settingsPath())
+	beforeState := testCaptureFile(t, env.statePath())
+	beforeSettings := testCaptureFile(t, env.settingsPath())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	backend := &testPullContextBackend{Backend: fake, cancelAfterPull: cancel}
+	var out, errb bytes.Buffer
+	code := Up(ctx, UpOptions{Image: testDatedImage, Backend: backend}, &out, &errb)
+
+	// The fixture's facts, measured before the contract: the recreate's pull
+	// succeeded and the caller's context ended immediately afterwards.
+	if pulled := fake.Pulled(); len(pulled) != 1 || pulled[0] != testDatedImage {
+		t.Fatalf("pulled %v, want the recreate's one successful pull of %s before the cancellation", pulled, testDatedImage)
+	}
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("caller context ended with %v, want the cancellation after the successful pull", ctx.Err())
+	}
+
+	// The essential guarantee: the canceled pull is reported before any
+	// destructive backend method is invoked.
+	if attempts := backend.attemptsSnapshot(); len(attempts) != 0 {
+		t.Fatalf("the canceled pull was followed by backend attempts %v, want no stop, remove, create or start", attempts)
+	}
+	testWantFailure(t, code, out.String(), errb.String(), 4, "pull_failed")
+	testWantNoMutations(t, fake)
+	testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+	testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
+	container, err := fake.Inspect(context.Background(), "seeded-1")
+	if err != nil {
+		t.Fatalf("inspect the seeded container after the cancelled recreate: %v", err)
+	}
+	if !container.Running {
+		t.Fatal("the seeded container is stopped after a cancelled recreate, want it untouched")
+	}
+	if labelled := testOnlyLabelled(t, fake); labelled != "seeded-1" {
+		t.Fatalf("labelled container %q, want the untouched seeded-1", labelled)
+	}
+}
+
+// testNerdctlDigest is the repository target the PATH fixtures report: the
+// digest an M16-style refresh would resolve and create from. The reuse fixture
+// gives it to the running container it reports.
+const testNerdctlDigest = "sha256:0b104e2e1117b0ca83a36f3ac6ecda7d9ee948ccea6ead74750a03e1b856229a"
+
+// testNerdctlMovedDigest is the target the reuse fixture's mutable `:latest`
+// would name if the tag had moved upstream. It differs from the digest the
+// running container was created from; M17 reads neither, so the differing pair
+// is a fixture input, not something the flow compares.
+const testNerdctlMovedDigest = "sha256:5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"
+
+// testShellQuote wraps s in single quotes for /bin/sh; none of the fixture's
+// strings carries a NUL, the one byte a shell string cannot hold.
+func testShellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// testNerdctlOnPath plants one realistic `nerdctl` on an isolated PATH and
+// returns the reader of its argv log. The script answers the measured
+// nerdctl 2.4.2 shapes for the one cold start the case runs: an empty labelled
+// list, pull progress, a create whose first attempt loses its allocated port
+// (the flow's own retry), a container id, start, and the docker-shape inspect
+// of the one container on the healthz port. The image answers serve an
+// M16-style digest refresh too, so the red it measures is the create's image
+// argv, not a fixture refusing a command.
+//
+// ref is the selected ref the case runs with: the inspect answer labels the
+// container with it, the way the real create would. The fixture's other
+// measured facts: the inspect answer's HostPort is the loopback port the
+// test's healthz server listens on, its label set is the flow's own (owner,
+// selected ref, embedded settings digest), and its `.Image` is a repository
+// digest distinct from the selected ref.
+func testNerdctlOnPath(t *testing.T, port int, ref string) func() [][]string {
+	t.Helper()
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "calls")
+	counterPath := filepath.Join(dir, "creates")
+
+	alias := "docker.io/searxng/searxng@" + testNerdctlDigest
+	container := fmt.Sprintf(`{"Id":"ctr-1","Name":%q,"Image":%q,`+
+		`"State":{"Running":true},`+
+		`"Config":{"Labels":{%q:%q,%q:%q,%q:%q}},`+
+		`"NetworkSettings":{"Ports":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":%q}]}}}`,
+		testContainerName(), testNerdctlDigest,
+		testLabelImage, ref,
+		testLabelOwner, testUidLabel(),
+		testLabelSettings, testSettingsSHA256(),
+		strconv.Itoa(port))
+	imageRow := fmt.Sprintf(`{"Name":%q,"Digest":%q}`, alias, testNerdctlDigest)
+	const allocFailure = "time=\"2026-12-05T12:00:00-05:00\" level=fatal msg=\"failed to create container: bind: address already in use\"\n"
+
+	var script strings.Builder
+	script.WriteString("#!/bin/sh\n")
+	script.WriteString("{\n  printf 'BEGIN\\n'\n  for arg in \"$@\"; do printf '%s\\n' \"$arg\"; done\n  printf 'END\\n'\n} >> " + testShellQuote(logPath) + "\n")
+	script.WriteString("case \"$1\" in\n")
+	script.WriteString("  pull) printf 'Pulling %s\\n' \"$2\"; exit 0 ;;\n")
+	script.WriteString("  ps) exit 0 ;;\n")
+	script.WriteString("  image) printf '%s\\n' " + testShellQuote(testNerdctlDigest) + "; exit 0 ;;\n")
+	script.WriteString("  images) printf '%s' " + testShellQuote(imageRow) + "; exit 0 ;;\n")
+	script.WriteString("  tag) exit 0 ;;\n")
+	script.WriteString("  create)\n")
+	script.WriteString("    counter=" + testShellQuote(counterPath) + "\n")
+	script.WriteString("    n=0\n")
+	script.WriteString("    if [ -f \"$counter\" ]; then read -r n < \"$counter\"; fi\n")
+	script.WriteString("    n=$((n + 1))\n")
+	script.WriteString("    printf '%s\\n' \"$n\" > \"$counter\"\n")
+	script.WriteString("    if [ \"$n\" -eq 1 ]; then printf '%s' " + testShellQuote(allocFailure) + " >&2; exit 1; fi\n")
+	script.WriteString("    printf '%s\\n' 'ctr-1'\n")
+	script.WriteString("    exit 0 ;;\n")
+	script.WriteString("  start) exit 0 ;;\n")
+	script.WriteString("  inspect) printf '%s' " + testShellQuote(container) + "; exit 0 ;;\n")
+	script.WriteString("esac\n")
+	script.WriteString("exit 0\n")
+	if err := os.WriteFile(filepath.Join(dir, "nerdctl"), []byte(script.String()), 0o755); err != nil {
+		t.Fatalf("write the fake nerdctl: %v", err)
+	}
+	t.Setenv("PATH", dir)
+	return func() [][]string { return testNerdctlCalls(t, logPath) }
+}
+
+// testNerdctlReuseOnPath plants one `nerdctl` that answers only the read pair
+// a healthy reuse needs and refuses, with a logged argv, every registry,
+// image-management and mutating command. The running container it reports was
+// created from a repository digest (`Config.Image`) while its selected label
+// stays the mutable `:latest`; the fixture's would-be image answers name the
+// moved tag's different digest.
+func testNerdctlReuseOnPath(t *testing.T, port int) (calls func() [][]string, denied func() []string) {
+	t.Helper()
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "calls")
+	deniedPath := filepath.Join(dir, "denied")
+
+	container := fmt.Sprintf(`{"Id":"ctr-1","Name":%q,"Image":%q,`+
+		`"State":{"Running":true},`+
+		`"Config":{"Labels":{%q:%q,%q:%q,%q:%q}},`+
+		`"NetworkSettings":{"Ports":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":%q}]}}}`,
+		testContainerName(), "docker.io/searxng/searxng@"+testNerdctlDigest,
+		testLabelImage, testDefaultImage,
+		testLabelOwner, testUidLabel(),
+		testLabelSettings, testSettingsSHA256(),
+		strconv.Itoa(port))
+	movedRow := fmt.Sprintf(`{"Name":"docker.io/searxng/searxng:latest","Digest":%q}`, testNerdctlMovedDigest)
+
+	var script strings.Builder
+	script.WriteString("#!/bin/sh\n")
+	script.WriteString("{\n  printf 'BEGIN\\n'\n  for arg in \"$@\"; do printf '%s\\n' \"$arg\"; done\n  printf 'END\\n'\n} >> " + testShellQuote(logPath) + "\n")
+	script.WriteString("deny() { printf '%s\\n' \"$*\" >> " + testShellQuote(deniedPath) + "; printf 'denied: %s\\n' \"$1\" >&2; exit 1; }\n")
+	script.WriteString("case \"$1\" in\n")
+	script.WriteString("  ps) printf 'ctr-1\\n'; exit 0 ;;\n")
+	script.WriteString("  inspect) printf '%s' " + testShellQuote(container) + "; exit 0 ;;\n")
+	script.WriteString("  image) printf '%s\\n' " + testShellQuote(testNerdctlMovedDigest) + "; deny \"$@\" ;;\n")
+	script.WriteString("  images) printf '%s\\n' " + testShellQuote(movedRow) + "; deny \"$@\" ;;\n")
+	script.WriteString("  pull|tag|create|start|stop|rm) deny \"$@\" ;;\n")
+	script.WriteString("  *) deny \"$@\" ;;\n")
+	script.WriteString("esac\n")
+	if err := os.WriteFile(filepath.Join(dir, "nerdctl"), []byte(script.String()), 0o755); err != nil {
+		t.Fatalf("write the fake nerdctl: %v", err)
+	}
+	t.Setenv("PATH", dir)
+	return func() [][]string { return testNerdctlCalls(t, logPath) },
+		func() []string { return testNerdctlDenied(t, deniedPath) }
+}
+
+// testNerdctlDenied reads the fake nerdctl's refusal log: one argv per line.
+func testNerdctlDenied(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		t.Fatalf("read the fake nerdctl refusal log: %v", err)
+	}
+	var denied []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if line != "" {
+			denied = append(denied, line)
+		}
+	}
+	return denied
+}
+
+// testNerdctlCalls parses the fake nerdctl's BEGIN/END argv log.
+func testNerdctlCalls(t *testing.T, path string) [][]string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read the fake nerdctl call log: %v", err)
+	}
+	var calls [][]string
+	var current []string
+	inBlock := false
+	for _, line := range strings.Split(string(data), "\n") {
+		switch line {
+		case "BEGIN":
+			inBlock = true
+			current = nil
+		case "END":
+			if inBlock {
+				calls = append(calls, current)
+				inBlock = false
+			}
+		default:
+			if inBlock {
+				current = append(current, line)
+			}
+		}
+	}
+	return calls
+}
+
+// Case (M17), the representative composition: `up` through Detect and the real
+// nerdctl backend, observed as the argv nerdctl received. One explicit `pull`
+// of the fully qualified selected ref, then the create's two attempts (the
+// port retry) both name that same ref as the last argument — no `--pull`, no
+// resolved digest. No tag, image lookup or image listing is ever invoked, and
+// the run still prints only the URL, records the selected ref as the state
+// version and writes the embedded settings.
+//
+// The rows are the implicit default — the pin this case froze — and the two
+// explicit refs threaded through the same real argv: a dated tag and an
+// immutable digest. Both explicit rows must reach Detect and nerdctl byte for
+// byte, with the same one-pull/one-ref/label/state shape as the default; the
+// default row keeps the create's port retry pin untouched.
+//
+// Red against M16: the measured create argv ends with
+// `docker.io/searxng/searxng@sha256:<resolved>` after a tag/verify pair and an
+// image lookup.
+func TestUpDefaultNerdctlPullsOnceAndCreatesBySelectedRef(t *testing.T) {
+	cases := []struct {
+		name  string
+		image string // UpOptions.Image; "" selects the default in `up`
+		ref   string // the selected ref the fixture and assertions carry
+	}{
+		{name: "implicit default", ref: testDefaultImage},
+		{name: "explicit dated tag", image: testDatedImage, ref: testDatedImage},
+		{name: "explicit immutable digest", image: testImmutableImage, ref: testImmutableImage},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testNewInstanceEnv(t)
+			s := testStartHealthz(t)
+			port := testPortOf(t, s)
+			recorded := testNerdctlOnPath(t, port, tc.ref)
+
+			// No Backend: Detect must find the fake nerdctl on PATH.
+			code, stdout, stderr := testRunUp(t, UpOptions{Image: tc.image})
+			if code != 0 {
+				t.Fatalf("exit %d, want 0; stderr %q", code, stderr)
+			}
+			if stdout != testUrlFor(port)+"\n" {
+				t.Fatalf("stdout %q, want only the URL line %q", stdout, testUrlFor(port)+"\n")
+			}
+
+			calls := recorded()
+			if len(calls) == 0 {
+				t.Fatal("the fake nerdctl recorded no invocation")
+			}
+			var pullAt, firstCreateAt, creates, pulls int
+			for i, argv := range calls {
+				if len(argv) == 0 {
+					continue
+				}
+				switch argv[0] {
+				case "pull":
+					pulls++
+					if pullAt == 0 {
+						pullAt = i + 1
+					}
+				case "create":
+					creates++
+					if firstCreateAt == 0 {
+						firstCreateAt = i + 1
+					}
+					if got := argv[len(argv)-1]; got != tc.ref {
+						t.Fatalf("create argv %q ends with image %q, want the selected ref %q", argv, got, tc.ref)
+					}
+					// The create labels the selected ref, the same fact the state
+					// version records.
+					labelled := false
+					for j, arg := range argv {
+						if arg == "-l" && j+1 < len(argv) && argv[j+1] == testLabelImage+"="+tc.ref {
+							labelled = true
+						}
+						if arg == "--pull" || strings.HasPrefix(arg, "--pull=") {
+							t.Fatalf("create argv %q carries %q; M17 has no digest create to pin", argv, arg)
+						}
+					}
+					if !labelled {
+						t.Fatalf("create argv %q carries no %s=%s label", argv, testLabelImage, tc.ref)
+					}
+				}
+			}
+			if pulls != 1 {
+				t.Fatalf("%d pull invocations, want exactly one across the create port retry: %q", pulls, calls)
+			}
+			if got := calls[pullAt-1]; len(got) != 2 || got[0] != "pull" || got[1] != tc.ref {
+				t.Fatalf("pull argv %q, want exactly [pull %s]", got, tc.ref)
+			}
+			if creates != 2 {
+				t.Fatalf("%d create invocations, want the failed attempt and the port retry: %q", creates, calls)
+			}
+			if pullAt > firstCreateAt {
+				t.Fatalf("the pull is at invocation %d, after the first create at %d: %q", pullAt, firstCreateAt, calls)
+			}
+			for _, argv := range calls {
+				if len(argv) == 0 {
+					continue
+				}
+				switch argv[0] {
+				case "tag", "image", "images":
+					t.Fatalf("nerdctl received the image-management command %q; M17 leaves image identity and caching to nerdctl", argv)
+				case "stop", "rm":
+					t.Fatalf("a cold start ran the destructive command %q: %q", argv, calls)
+				}
+			}
+
+			// The run's own record: selected ref in state, embedded settings, URL.
+			inst, err := state.Load(env.statePath())
+			if err != nil {
+				t.Fatalf("load state: %v", err)
+			}
+			if inst.Version != tc.ref {
+				t.Fatalf("state version %q, want the selected ref %q", inst.Version, tc.ref)
+			}
+			if inst.ContainerID != "ctr-1" || inst.URL != testUrlFor(port) {
+				t.Fatalf("state record %+v, want ctr-1 at %s", inst, testUrlFor(port))
+			}
+			settings, err := os.ReadFile(env.settingsPath())
+			if err != nil {
+				t.Fatalf("read the settings file: %v", err)
+			}
+			if !bytes.Equal(settings, testEmbeddedSettings) {
+				t.Fatalf("settings file %q, want the embedded bytes", settings)
+			}
+		})
+	}
+}
+
+// Case (M17), the representative digest-created reuse: a running container
+// M16 created from a repository digest, the mutable `:latest` label still
+// selected, and the tag now naming a different digest. Every registry,
+// image-management and mutating nerdctl command is refused and logged; the run
+// must answer from the local container alone — direct readiness, the same id
+// and URL, byte-identical state and settings. The two differing identities are
+// fixture inputs, not something the flow reads.
+//
+// Red against M16: the guard pass still reaches Pull, which this fixture
+// refuses, so the run exits 4 pull_failed instead of reusing the instance.
+func TestUpDigestCreatedReuseDeniesImageOperationsOnPath(t *testing.T) {
+	env := testNewInstanceEnv(t)
+	s := testStartHealthz(t)
+	port := testPortOf(t, s)
+	callsOf, deniedOf := testNerdctlReuseOnPath(t, port)
+	testWriteState(t, env.statePath(), state.Instance{
+		URL:         testUrlFor(port),
+		ContainerID: "ctr-1",
+		Backend:     "nerdctl",
+		Version:     testDefaultImage,
+		StartedAt:   time.Now().UTC(),
+	})
+	testWriteFile(t, env.settingsPath(), testEmbeddedSettings, 0o644)
+	testAgeFile(t, env.statePath())
+	testAgeFile(t, env.settingsPath())
+	beforeState := testCaptureFile(t, env.statePath())
+	beforeSettings := testCaptureFile(t, env.settingsPath())
+
+	// No Backend: Detect must find the fake nerdctl on PATH.
+	code, stdout, stderr := testRunUp(t, UpOptions{})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; denied %q; stderr %q", code, deniedOf(), stderr)
+	}
+	if stdout != testUrlFor(port)+"\n" {
+		t.Fatalf("stdout %q, want only the URL line %q", stdout, testUrlFor(port)+"\n")
+	}
+
+	// Direct readiness: the managed endpoint was probed, and nothing else was.
+	requests := s.Requests()
+	if len(requests) == 0 {
+		t.Fatal("the healthz server recorded no request: the reuse was not verified directly")
+	}
+	for _, req := range requests {
+		if req.Path != "/healthz" {
+			t.Fatalf("healthz server recorded path %q, want only /healthz", req.Path)
+		}
+	}
+
+	// The logged operations: the read pair, in order, and no refused command.
+	if denied := deniedOf(); len(denied) != 0 {
+		t.Fatalf("the reuse was refused %q; a matching instance needs no engine write", denied)
+	}
+	calls := callsOf()
+	want := [][]string{
+		{"ps", "-a", "--filter", "label=" + testLabelOwner + "=" + testUidLabel(), "-q"},
+		{"inspect", "--format", "{{json .}}", "ctr-1"},
+	}
+	if len(calls) != len(want) {
+		t.Fatalf("nerdctl invocations %q, want exactly %q", calls, want)
+	}
+	for i := range want {
+		if strings.Join(calls[i], "\x00") != strings.Join(want[i], "\x00") {
+			t.Fatalf("nerdctl invocation %d %q, want %q", i, calls[i], want[i])
+		}
+	}
+
+	// Same container id, URL, state and settings bytes.
+	inst, err := state.Load(env.statePath())
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if inst.ContainerID != "ctr-1" || inst.URL != testUrlFor(port) || inst.Version != testDefaultImage {
+		t.Fatalf("state record %+v, want ctr-1 at %s with %s", inst, testUrlFor(port), testDefaultImage)
+	}
+	testWantSameFile(t, "state record", testCaptureFile(t, env.statePath()), beforeState, 0o600)
+	testWantSameFile(t, "settings file", testCaptureFile(t, env.settingsPath()), beforeSettings, 0o644)
 }

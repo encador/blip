@@ -616,6 +616,153 @@ func TestTopLevelVersionWinsOverBadURL(t *testing.T) {
 	}
 }
 
+// The post-word version contract, frozen by job 0328 from architect 0326 task
+// 1: a --version parsed after a command word is an unknown flag — including an
+// assignment such as --version=false — and no fallback reconsiders it; a
+// literal token after `--` is never a flag; the leaf commands keep rejecting
+// it; the top level still prints build info; help still wins over a bad --url,
+// while the one help/version pairing that succeeds keeps both flags at the top
+// level; and a last-wins --url still decides URL validation versus the unknown
+// command. Rows 9-13 re-freeze the five leaf controls beside the rest of the
+// table; their standalone controls (TestSubcommandVersionIsInvalidFlag,
+// TestVersionPrintsBuildInfo, TestTopLevelVersionWinsOverBadURL) stay as they
+// are.
+//
+// Every error is exit 2 with empty stdout and precisely one newline-terminated
+// JSON error line on stderr whose diagnostic identifies what failed; help rows
+// compare byte-for-byte with the canonical spelling's output.
+//
+// Baseline: the original 21-row freeze measured its first eight rows red at
+// its original base — the first seven exited 0 (six with build info, row 7
+// with the instance section) and row 8 exited 2 `unknown_command` — and every
+// later row was green. The three review-edge guards appended after acceptance
+// are green on today's candidate: they pin behaviour that already holds.
+func TestVersionAfterCommandWordIsAnUnknownFlag(t *testing.T) {
+	isolate(t)
+
+	canonicalHelp := runHelp(t, "--help")
+	canonicalInstanceSection := runHelp(t, "instance", "--help")
+	const buildInfo = "blip dev\ncommit dev\ndate dev\n"
+
+	type want int
+	const (
+		wantBuildInfo want = iota
+		wantJSONError
+		wantHelp
+	)
+
+	cases := []struct {
+		args  []string
+		want  want
+		code  string   // wantJSONError: the error code
+		names []string // wantJSONError: markers the diagnostic must carry
+		help  string   // wantHelp: the canonical bytes stdout must equal
+	}{
+		// Red at the original freeze's base: the parser between `instance` and
+		// its subcommand, the instance fallback and the unknown-command parser
+		// still registered --version then.
+		{args: []string{"instance", "--version"}, want: wantJSONError, code: "invalid_flag", names: []string{"--version"}},
+		{args: []string{"instance", "--version", "up"}, want: wantJSONError, code: "invalid_flag", names: []string{"--version"}},
+		{args: []string{"instance", "--version", "down"}, want: wantJSONError, code: "invalid_flag", names: []string{"--version"}},
+		{args: []string{"instance", "typo", "--version"}, want: wantJSONError, code: "invalid_flag", names: []string{"--version"}},
+		{args: []string{"typo", "--version"}, want: wantJSONError, code: "invalid_flag", names: []string{"--version"}},
+		{args: []string{"typo", "--url=garbage", "--version"}, want: wantJSONError, code: "invalid_flag", names: []string{"--version"}},
+		{args: []string{"instance", "--help", "--version", "up"}, want: wantJSONError, code: "invalid_flag", names: []string{"--version"}},
+		{args: []string{"typo", "--version=false"}, want: wantJSONError, code: "invalid_flag", names: []string{"--version"}},
+
+		// Green: the five leaf controls.
+		{args: []string{"search", "--version"}, want: wantJSONError, code: "invalid_flag", names: []string{"--version"}},
+		{args: []string{"read", "--version"}, want: wantJSONError, code: "invalid_flag", names: []string{"--version"}},
+		{args: []string{"doctor", "--version"}, want: wantJSONError, code: "invalid_flag", names: []string{"--version"}},
+		{args: []string{"instance", "up", "--version"}, want: wantJSONError, code: "invalid_flag", names: []string{"--version"}},
+		{args: []string{"instance", "down", "--version"}, want: wantJSONError, code: "invalid_flag", names: []string{"--version"}},
+
+		// Green: a literal token after `--` is not a flag; the unknown word
+		// names the whole two-word command and points at `blip --help`.
+		{args: []string{"typo", "--", "--version"}, want: wantJSONError, code: "unknown_command", names: []string{"typo --version", "blip --help"}},
+
+		// Green: the top level still prints its three build-info lines, with
+		// and without a bad --url in the same parse.
+		{args: []string{"--version"}, want: wantBuildInfo},
+		{args: []string{"--url=garbage", "--version"}, want: wantBuildInfo},
+
+		// Green: help wins over a bad --url wherever it appears and over a
+		// top-level --version; the bytes are the canonical spelling's. A
+		// post-word --version is the invalid flag even with --help before it
+		// (the `instance --help --version up` row above).
+		{args: []string{"--help", "--version"}, want: wantHelp, help: canonicalHelp},
+		{args: []string{"instance", "--url=garbage", "--help", "up"}, want: wantHelp, help: canonicalInstanceSection},
+		{args: []string{"instance", "typo", "--url=garbage", "--help"}, want: wantHelp, help: canonicalHelp},
+
+		// Green: a last-wins --url still decides which stage rejects: the
+		// unknown command survives a bad pre-word URL once a good one follows
+		// it, and a bad post-word URL is the flag error the instance branch
+		// names.
+		{args: []string{"--url=garbage", "typo", "--url=http://ok.example"}, want: wantJSONError, code: "unknown_command", names: []string{"typo"}},
+		{args: []string{"--url=http://ok.example", "instance", "--url=garbage", "up"}, want: wantJSONError, code: "invalid_flag", names: []string{"--url", "garbage"}},
+
+		// Green review edges, added after acceptance: a help flag ahead of a
+		// post-word --version does not rescue it; a literal --version after
+		// `--` names the whole two-word command and points at `blip --help`;
+		// and parent help returns before dispatch, so arguments after it are
+		// never parsed and the canonical instance section is printed.
+		{args: []string{"typo", "--help", "--version"}, want: wantJSONError, code: "invalid_flag", names: []string{"--version"}},
+		{args: []string{"instance", "--", "--version"}, want: wantJSONError, code: "unknown_command", names: []string{"instance --version", "blip --help"}},
+		{args: []string{"instance", "--help", "up", "--version"}, want: wantHelp, help: canonicalInstanceSection},
+	}
+
+	for _, tc := range cases {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			var out, errb bytes.Buffer
+			code := runCLI(t, &out, &errb, tc.args...)
+			switch tc.want {
+			case wantBuildInfo:
+				if code != 0 {
+					t.Fatalf("%v: exit code %d, want 0; stdout %q; stderr %q", tc.args, code, out.String(), errb.String())
+				}
+				if out.String() != buildInfo {
+					t.Fatalf("%v: stdout %q, want the three build-info lines %q", tc.args, out.String(), buildInfo)
+				}
+				if errb.Len() != 0 {
+					t.Fatalf("%v wrote to stderr: %q", tc.args, errb.String())
+				}
+			case wantHelp:
+				if code != 0 {
+					t.Fatalf("%v: exit code %d, want 0; stderr %q", tc.args, code, errb.String())
+				}
+				if errb.Len() != 0 {
+					t.Fatalf("%v wrote to stderr: %q", tc.args, errb.String())
+				}
+				if out.String() != tc.help {
+					t.Fatalf("%v: stdout is not byte-identical to the canonical help (%d bytes, got %d):\n--- got ---\n%s\n--- want ---\n%s",
+						tc.args, len(tc.help), out.Len(), out.String(), tc.help)
+				}
+			case wantJSONError:
+				if code != 2 {
+					t.Fatalf("%v: exit code %d, want 2; stdout %q; stderr %q", tc.args, code, out.String(), errb.String())
+				}
+				if out.Len() != 0 {
+					t.Fatalf("%v wrote to stdout: %q", tc.args, out.String())
+				}
+				raw := errb.String()
+				line, terminated := strings.CutSuffix(raw, "\n")
+				if !terminated || line == "" || strings.Contains(line, "\n") {
+					t.Fatalf("%v stderr must be precisely one newline-terminated JSON error line: %q", tc.args, raw)
+				}
+				errCode, message := decodeErr(t, line)
+				if errCode != tc.code {
+					t.Fatalf("%v: error code %q, want %q (message %q)", tc.args, errCode, tc.code, message)
+				}
+				for _, name := range tc.names {
+					if !strings.Contains(message, name) {
+						t.Fatalf("%v: diagnostic %q does not identify %q", tc.args, message, name)
+					}
+				}
+			}
+		})
+	}
+}
+
 // Case 11 — regression sweep: every help spelling still wins over a bad --url
 // and stays text, at every level. The individual pins keep their own cases
 // (TestHelpIsAlwaysTextWhenPiped, TestHelpWinsOverURLValidation,
@@ -1298,6 +1445,9 @@ Bounding output:
 Exit codes:
 `
 
+// helpGoldenRead carries job 0328's replacement of the --max-chars flag line
+// and of the cap claim beside the view flags (architect 0326 task 1); every
+// other byte is the frozen remainder.
 const helpGoldenRead = `Usage:
   blip read [flags] <url…>
   blip read [flags] -
@@ -1309,7 +1459,7 @@ Output is one JSON array, one object per URL, in input order — whatever the
 count.
 
 Read flags:
-  --max-chars int         whole-payload budget in characters (default 20000; 0 means the default)
+  --max-chars int         character budget per URL (default 20000; 0 means the default)
   --outline               only the heading outline
   --section <id|heading>  one section by id or heading text; repeatable
   --for <query>           rank passages against the query
@@ -1318,7 +1468,9 @@ Read flags:
 
 The view flags --outline, --section, --for and --links are mutually
 exclusive: any two truthy views in one call is exit 2. --max-chars composes
-with each of them, capping the whole output of every view.
+with each of them. The budget is shared by content and the view's arrays
+(outline entries, section metadata and links, as applicable). Omission notices
+do not count against the budget and can put output over it.
 
 Multi-URL semantics: every URL is processed even if some fail. A failed URL
 is an entry pairing its url with an error object whose code and message keys
@@ -1376,3 +1528,66 @@ from the instance state.
 
 Exit codes:
 `
+
+// M17 (architect job 0377 task 1) — the instance section, and every spelling
+// that composes it, states the simplified image contract: the official
+// `docker.io/searxng/searxng:latest` is the default; the selected ref is
+// pulled only before a create or replacement; a healthy instance whose ref and
+// settings are unchanged is reused; and the deliberate upgrade is
+// `blip instance down` then the default `blip instance up`. `--image` still
+// overrides the default and `down` rejects it.
+//
+// The facts live in the section's flags block, the one stretch
+// TestHelpUntouchedRegionsStayByteForByte drops for the instance section, so
+// the rest of the section stays byte-identical and this case is the whole
+// help change. A fact may wrap across lines and the sentence case is prose, so
+// the comparison squashes whitespace and lowercases instead of pinning either.
+// The upgrade fact is one contiguous sentence: the two commands appearing
+// separately elsewhere in the document is not the deliberate sequence.
+//
+// Red against this base: the --image line still promises a pull "on every
+// eligible up" and reuse only when the container matches the pulled digest.
+func TestHelpInstanceDescribesLatestDefaultAndPullOnCreate(t *testing.T) {
+	isolate(t)
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "composed document", args: []string{"--help"}},
+		{name: "instance", args: []string{"instance", "--help"}},
+		{name: "instance up", args: []string{"instance", "up", "--help"}},
+		{name: "instance down", args: []string{"instance", "down", "--help"}},
+	}
+	facts := []string{
+		"--image string",
+		"overrides the default docker.io/searxng/searxng:latest",
+		"pulls the selected ref only before a create or replacement",
+		"reuses a healthy instance whose ref and settings are unchanged",
+		"down rejects",
+		"to upgrade deliberately, run blip instance down then blip instance up",
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			text := runHelp(t, tc.args...)
+			squashed := strings.ToLower(strings.Join(strings.Fields(text), " "))
+			for _, fact := range facts {
+				if !strings.Contains(squashed, fact) {
+					t.Fatalf("%v help does not carry %q:\n%s", tc.args, fact, text)
+				}
+			}
+			for _, stale := range []string{"every eligible up", "pulled digest"} {
+				if strings.Contains(squashed, stale) {
+					t.Fatalf("%v help still carries the superseded M16 wording %q:\n%s", tc.args, stale, text)
+				}
+			}
+		})
+	}
+
+	// The new facts belong to the flags block alone: the section's frozen
+	// remainder is pinned byte-for-byte elsewhere and must not grow them.
+	section := runHelp(t, "instance", "--help")
+	rest := helpWithoutFlagsBlock(t, "instance", section)
+	if strings.Contains(rest, "docker.io/searxng/searxng:latest") {
+		t.Fatalf("the default ref appears outside the instance flags block; the frozen remainder must stay byte-identical:\n%s", rest)
+	}
+}

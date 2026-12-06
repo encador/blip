@@ -109,8 +109,10 @@ Exit codes:
 `
 
 // helpRead is read's section: its usage forms, the output shape, the read
-// flags with the whole-payload cap, the view-exclusion prose, the multi-URL
-// semantics, the redirect rule, read's own bounding line and its exit codes.
+// flags with the per-URL character budget (shared by content and the view's
+// arrays; omission notices sit outside it), the view-exclusion prose, the
+// multi-URL semantics, the redirect rule, read's own bounding line and its
+// exit codes.
 const helpRead = `Usage:
   blip read [flags] <url…>
   blip read [flags] -
@@ -122,7 +124,7 @@ Output is one JSON array, one object per URL, in input order — whatever the
 count.
 
 Read flags:
-  --max-chars int         whole-payload budget in characters (default 20000; 0 means the default)
+  --max-chars int         character budget per URL (default 20000; 0 means the default)
   --outline               only the heading outline
   --section <id|heading>  one section by id or heading text; repeatable
   --for <query>           rank passages against the query
@@ -131,7 +133,9 @@ Read flags:
 
 The view flags --outline, --section, --for and --links are mutually
 exclusive: any two truthy views in one call is exit 2. --max-chars composes
-with each of them, capping the whole output of every view.
+with each of them. The budget is shared by content and the view's arrays
+(outline entries, section metadata and links, as applicable). Omission notices
+do not count against the budget and can put output over it.
 
 Multi-URL semantics: every URL is processed even if some fail. A failed URL
 is an entry pairing its url with an error object whose code and message keys
@@ -192,7 +196,12 @@ down is best-effort: every step is attempted, the first failure is reported
 once, and nothing is printed on stdout.
 
 Flags:
-      --image string    image ref for up (default the pinned build); down rejects it
+      --image string    image ref for up (down rejects); overrides the default
+                        docker.io/searxng/searxng:latest, the official SearXNG
+                        image. up pulls the selected ref only before a create or
+                        replacement and reuses a healthy instance whose ref and
+                        settings are unchanged. To upgrade deliberately, run
+                        blip instance down then blip instance up.
 
 The global --url flag is validated here and not used: the destination comes
 from the instance state.

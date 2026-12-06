@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/spf13/pflag"
 
@@ -31,9 +32,26 @@ type doctorProblem struct {
 	Message string `json:"message"`
 }
 
-// doctorEngine is one engines[] entry: the /config candidate's name and
-// enabled value, the probe's outcome and raw result count, its error (null
-// when ok, never omitted) and the whole request's wall time.
+// doctorNameRunes caps the emitted engines[].name (DESIGN §8): the /config
+// name is the engine's identity for selection, the engines query value and
+// exact unresponsive matching, and only the display value is cut here. No
+// marker, and duplicate display names are intentional: distinct engines can
+// share a prefix.
+const doctorNameRunes = 500
+
+// doctorDisplayName returns name's first doctorNameRunes runes, or name
+// itself when it fits. The cut is by rune, so the result stays valid UTF-8.
+func doctorDisplayName(name string) string {
+	if utf8.RuneCountInString(name) <= doctorNameRunes {
+		return name
+	}
+	return string([]rune(name)[:doctorNameRunes])
+}
+
+// doctorEngine is one engines[] entry: the /config candidate's name (capped
+// for display to doctorNameRunes) and enabled value, the probe's outcome and
+// raw result count, its error (null when ok, never omitted) and the whole
+// request's wall time.
 type doctorEngine struct {
 	Name      string  `json:"name"`
 	Enabled   bool    `json:"enabled"`
@@ -184,9 +202,11 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 				problems = append(problems, doctorProblem{Code: problemCode, Message: preflightErr.Error()})
 			} else {
 				for _, candidate := range selected {
+					// Identity is the full /config name, for the request and for
+					// exact matching; only the emitted name is capped.
 					res := search.Probe(ctx, base, candidate.Name)
 					entry := doctorEngine{
-						Name:      candidate.Name,
+						Name:      doctorDisplayName(candidate.Name),
 						Enabled:   candidate.Enabled,
 						OK:        res.OK,
 						Results:   res.Results,
