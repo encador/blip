@@ -27,6 +27,7 @@ see [DESIGN.md](DESIGN.md) for the current contract.
 | M18 | Managed smoke setup and project check | Go helper for isolated rootless smoke runs, bounded cleanup, and a POSIX shell Go-gate wrapper (job 0385) | done |
 | M19 | Simplify developer workflows | Taskfile for build, test and check; direct live verification on the Blip dev VM (job 0392) | done |
 | M20 | Dev VM install task | Manually update the PATH binary using Go's install directory and best-effort teardown (job 0395) | done |
+| M21 | Managed instance output | Report `up` lifecycle outcomes on stderr and clarify the existing `down` cleanup scope without changing either lifecycle | proposed |
 
 ## Open Issues
 
@@ -35,14 +36,6 @@ link the evidence, and note any constraint a fix must preserve. An entry
 neither schedules work nor authorizes a fix. Move it into milestone scope
 when an approved job takes it on.
 
-- **M16 image digest aliases survive `instance down`.** In runner
-  [0361's disposable namespace](work/0361-latest-searxng-image.runner/log.md),
-  `down` removed the container and state, but a later scoped prune still
-  untagged the exact `searxng/searxng@sha256:…` alias. M17 removes automatic
-  alias creation, not existing cache aliases. [Runner 0378](work/0378-simplify-managed-image.runner/log.md)
-  confirmed the same for an alias inherited from an M16 container. Any
-  cleanup policy must preserve images and aliases used by other workloads.
-  Disk impact has not been measured.
 - **Clarify the scope of `instance down` help.** The
   [M17 tester](work/0384-explore-pull-on-create.tester/log.md) confirmed
   that `instance.json` and the labelled container were removed, while
@@ -59,6 +52,16 @@ when an approved job takes it on.
   a new start. Keep the URL-only stdout for callers, structured errors and
   useful failure details on stderr, and the existing exit codes and lifecycle.
   Identify nerdctl today without adding Docker support in this issue.
+
+### Closed without implementation
+
+- **M16 image digest aliases survive `instance down` — superseded by M17.**
+  [Runner 0361](work/0361-latest-searxng-image.runner/log.md) observed an exact
+  digest alias remaining after `down`, and [runner 0378](work/0378-simplify-managed-image.runner/log.md)
+  confirmed that a legacy alias can still be cached. M17 removed Blip's
+  automatic alias creation and left image identity and caching to nerdctl
+  ([DESIGN §9](DESIGN.md#9-blip-instance-updown)). Retention is therefore
+  not a Blip cleanup defect. Disk impact is unmeasured; no pruning is planned.
 
 ## M1 — Skeleton & configuration
 
