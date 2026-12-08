@@ -25,7 +25,7 @@ see [DESIGN.md](DESIGN.md) for the current contract.
 | M16 | Refresh the default managed image | pull SearXNG `:latest` on each eligible `instance up` and reuse healthy containers only if the pulled digest matches; preserve explicit overrides (DESIGN §9; job 0360) | done |
 | M17 | Simplify managed image pulls | keep SearXNG `:latest`, pull only before create or replacement, and leave image identity and caching to nerdctl (DESIGN §9; job 0377) | done |
 | M18 | Managed smoke setup and project check | Go helper for isolated rootless smoke runs, bounded cleanup, and a POSIX shell Go-gate wrapper (job 0385) | done |
-| M19 | Simplify developer workflows | Taskfile for build, test and check; direct live verification on the Blip dev VM (job 0392) | open |
+| M19 | Simplify developer workflows | Taskfile for build, test and check; direct live verification on the Blip dev VM (job 0392) | done |
 
 ## Open Issues
 
