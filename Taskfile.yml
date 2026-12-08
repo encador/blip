@@ -6,6 +6,30 @@ tasks:
     cmds:
       - go build -o bin/blip .
 
+  install:
+    desc: Install the dev CLI after attempting managed-instance teardown
+    cmds:
+      - task: build
+      - |
+        if ! install_dir=$(go env GOBIN); then
+          printf 'Could not resolve the Go install directory\n' >&2
+          exit 1
+        fi
+        if [ -z "$install_dir" ]; then
+          printf 'Go reported an empty install directory\n' >&2
+          exit 1
+        fi
+        dest="$install_dir/blip"
+        cli=./bin/blip
+        if [ -f "$dest" ] && [ -x "$dest" ]; then
+          cli=$dest
+        fi
+        if ! "$cli" instance down; then
+          printf 'Warning: the old managed instance may still be running\n' >&2
+        fi
+        install -D -T -m 0755 -- ./bin/blip "$dest" &&
+          printf 'Installed blip to %s\n' "$dest"
+
   test:
     desc: Run the uncached Go tests
     cmds:

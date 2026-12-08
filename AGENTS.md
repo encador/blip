@@ -16,7 +16,20 @@ From the repository root, use Task v3 (`task --list`):
 - `task check` runs the same four gate checks in order, stops on failure,
   rejects any vet or formatter output, and never rewrites files.
 
-None of these tasks starts nerdctl or requires a daemon.
+None of those tasks invokes nerdctl or requires a daemon. `task build` alone
+never runs teardown.
+
+- `task install` is a manual dev-VM convenience, not an official install
+  path. It builds `./bin/blip`, attempts `instance down` with the installed
+  CLI (or the candidate if no installed executable exists), and copies the
+  candidate to `$(go env GOBIN)/blip`, the native `go install` destination.
+  It prints the installed path and does not change PATH; add the directory
+  to PATH if needed to run `blip` by name.
+
+Install teardown uses the normal nerdctl configuration and can stop the
+managed instance. It never restarts it. If teardown fails, install shows
+its diagnostic and warns but still attempts the copy. Successful teardown
+leaves the instance stopped; a warning is not proof that it stopped.
 
 Approved live managed-instance checks on the dedicated dev VM use the
 current user's normal rootless nerdctl/containerd configuration and normal
