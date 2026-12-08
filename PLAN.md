@@ -24,6 +24,9 @@ see [DESIGN.md](DESIGN.md) for the current contract.
 | M15 | Managed engine set | seven enabled engines for web, developer lookups and images; keep DuckDuckGo and Brave web enabled regardless of probe or search results (DESIGN §8, §10; job 0354) | done |
 | M16 | Refresh the default managed image | pull SearXNG `:latest` on each eligible `instance up` and reuse healthy containers only if the pulled digest matches; preserve explicit overrides (DESIGN §9; job 0360) | done |
 | M17 | Simplify managed image pulls | keep SearXNG `:latest`, pull only before create or replacement, and leave image identity and caching to nerdctl (DESIGN §9; job 0377) | done |
+| M18 | Managed smoke setup and project check | Go helper for isolated rootless smoke runs, bounded cleanup, and a POSIX shell Go-gate wrapper (job 0385) | done |
+| M19 | Simplify developer workflows | Taskfile for build, test and check; direct live verification on the Blip dev VM (job 0392) | done |
+| M20 | Dev VM install task | Manually update the PATH binary using Go's install directory and best-effort teardown (job 0395) | done |
 
 ## Open Issues
 
@@ -46,12 +49,6 @@ when an approved job takes it on.
   `settings.yml` and nerdctl volume directories remained. Specify what
   "state" and "leftovers" mean without broadening deletion; volume origin
   and disk impact were not measured.
-- **Document network isolation for rootless nerdctl smoke tests.** In
-  [runner 0378](work/0378-simplify-managed-image.runner/log.md), a fresh
-  containerd namespace alone first hit a subnet overlap, then a shared
-  `nerdctl0` bridge collision after changing the subnet. An isolated CNI
-  config with a fresh bridge, unused subnet and separate IPAM directory
-  worked. Keep existing user networks untouched.
 
 ## M1 — Skeleton & configuration
 
@@ -414,3 +411,39 @@ the pull-before-stop guarantee.
 Cases and acceptance: [job 0377](work/0377-simplify-managed-image.architect/job.md).
 Project gate and disposable M16 reuse without image operations followed by
 a real pull, readiness, engine configuration and cleanup.
+
+## M18 — Managed smoke setup and project check
+
+In [runner 0378](work/0378-simplify-managed-image.runner/log.md), a fresh
+containerd namespace alone first hit a subnet overlap, then a shared
+`nerdctl0` bridge collision. Share the working setup with a fresh bridge,
+unused subnet and separate IPAM directory, without touching existing user
+networks. Ship the helper as a Go command and verify bounded cleanup on
+setup failure and interruption. Add `scripts/check` to run the same Go
+checks and fail on formatter hits. No change to Blip's runtime contract.
+
+Cases and acceptance: [job 0385](work/0385-managed-smoke-cleanup.architect/job.md).
+Project gate, controlled helper and wrapper failure cases, and a disposable
+live run of Blip's default SearXNG image from Docker Hub.
+
+## M19 — Simplify developer workflows
+
+Replace M18's helper and shell wrapper with a Task v3 file for building
+`bin/blip`, running uncached tests, and running the non-mutating project
+check. Run approved live managed checks directly against the dev VM's
+normal nerdctl setup and Blip state; these checks may stop an existing
+managed Blip instance. No change to Blip's runtime contract.
+
+Cases and acceptance: [job 0392](work/0392-simplify-dev-workflows.architect/job.md).
+Project gate, Taskfile success and fail-fast checks, and direct live
+readiness, reuse, and teardown with the default Docker Hub image.
+
+## M20 — Dev VM install task
+
+Add a manual `task install` to build Blip, attempt teardown without restarting
+anything, copy the binary to Go's effective native install directory, and
+print the installed path. Teardown failure warns without blocking the update.
+This is a developer convenience, not a distribution path.
+
+Cases and acceptance: [job 0395](work/0395-task-install.architect/job.md).
+Project gate and disposable Taskfile install cases; no live mutation.
