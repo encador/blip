@@ -6,37 +6,28 @@ every milestone close:
     go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1
 
 A task may extend it (a live smoke, a grep, an egress assertion); it
-never replaces it. The tree is expected clean: `go vet` output, any
-`gofmt -l` hit, or a failing package is a failed run. From the repository
-root, `scripts/check` is a convenience wrapper for the same four checks;
-it rejects vet and formatter output and never rewrites files.
+never replaces it. Any vet or formatter output on either stream, or a
+failed command, fails the gate.
 
-For approved live managed-instance checks on rootless nerdctl/containerd,
-reuse the setup helper, once per required acceptance run:
+From the repository root, use Task v3 (`task --list`):
 
-    go build -o /tmp/<job-id>/managed-smoke ./cmd/managed-smoke
-    /tmp/<job-id>/managed-smoke --timeout 240 -- /tmp/<job-id>/scenario.sh /tmp/<job-id>/blip
+- `task build` builds `./bin/blip`.
+- `task test` runs the uncached Go tests.
+- `task check` runs the same four gate checks in order, stops on failure,
+  rejects any vet or formatter output, and never rewrites files.
 
-Build the Linux-only helper once into job scratch and run it directly (not
-via `go run` or a wrapper), so signals, exit status and shim dispatch reach
-the intended binary.
+None of these tasks starts nerdctl or requires a daemon.
 
-The job still specifies the artifact, scenarios, assertions, authorized
-services and run limits. The helper sets up and cleans up a fresh containerd
-namespace, nerdctl data root, CNI bridge/IPAM, and Blip state under `/tmp`;
-it does not run assertions or replace either acceptance gate. The trusted
-scenario inherits the shim on `PATH`, `BLIP_SMOKE_DIR` for scratch and
-`BLIP_SMOKE_TRACE` for a redacted nerdctl call log. Prefix a command with
-`BLIP_SMOKE_READ_ONLY=1` to allow only `ps`/`inspect`, or
-`BLIP_SMOKE_DENY_PULL=1` to inject a pull refusal; attempts are recorded.
-Keep evidence you need outside the disposable directory. Use
-`timeout --foreground` for per-command limits so child processes stay in
-the scenario's group. Do not bypass the shim, detach processes, use
-existing state, or contact unauthorized services; this helper isolates
-resources, not network access. A setup or cleanup failure is not a passing
-smoke. SIGINT and SIGTERM stop the scenario group and let bounded cleanup
-finish. Incomplete cleanup reports the retained scratch path. SIGKILL and
-system crashes are not recoverable by the helper. No rootful fallback.
+Approved live managed-instance checks on the dedicated dev VM use the
+current user's normal rootless nerdctl/containerd configuration and normal
+Blip state. **A live run may take down an existing managed Blip instance.**
+After `task build`, run `./bin/blip instance up` and `./bin/blip instance down`
+directly as the job specifies, and attempt teardown with the same binary
+even if a scenario step fails. No runtime shim, separate namespace or
+state/data root, CNI setup, registry or runtime resource pruning, or rootful
+fallback. Follow the job's required assertions, authorized services and time
+limits. Use `timeout --foreground` for CLI and runtime command bounds, bound
+HTTP requests, and preserve evidence of failed checks or incomplete teardown.
 
 Run `govulncheck ./...` from the repository root for security reviews
 and when changing dependencies or the Go toolchain. Report findings
