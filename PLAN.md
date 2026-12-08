@@ -49,6 +49,16 @@ when an approved job takes it on.
   `settings.yml` and nerdctl volume directories remained. Specify what
   "state" and "leftovers" mean without broadening deletion; volume origin
   and disk impact were not measured.
+- **Make `instance up` output reflect lifecycle changes.** The
+  [managed flow](internal/instance/instance.go) sends pull progress to stderr,
+  and [nerdctl's backend](internal/runtime/nerdctl.go) forwards both pull
+  streams verbatim. Replace that chatter and low-level operation notices with
+  concise starting, started, and failed status. On a successful start or
+  replacement, report the ready address, actual runtime, container ID, and
+  selected image ref (tag or digest) on stderr. A healthy reuse must not claim
+  a new start. Keep the URL-only stdout for callers, structured errors and
+  useful failure details on stderr, and the existing exit codes and lifecycle.
+  Identify nerdctl today without adding Docker support in this issue.
 
 ## M1 — Skeleton & configuration
 
