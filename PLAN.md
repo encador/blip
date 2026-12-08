@@ -26,7 +26,7 @@ see [DESIGN.md](DESIGN.md) for the current contract.
 | M17 | Simplify managed image pulls | keep SearXNG `:latest`, pull only before create or replacement, and leave image identity and caching to nerdctl (DESIGN §9; job 0377) | done |
 | M18 | Managed smoke setup and project check | Go helper for isolated rootless smoke runs, bounded cleanup, and a POSIX shell Go-gate wrapper (job 0385) | done |
 | M19 | Simplify developer workflows | Taskfile for build, test and check; direct live verification on the Blip dev VM (job 0392) | done |
-| M20 | Dev VM install task | Manually update the PATH binary using Go's install directory and best-effort teardown (job 0395) | open |
+| M20 | Dev VM install task | Manually update the PATH binary using Go's install directory and best-effort teardown (job 0395) | done |
 
 ## Open Issues
 
