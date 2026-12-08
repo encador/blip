@@ -25,6 +25,7 @@ see [DESIGN.md](DESIGN.md) for the current contract.
 | M16 | Refresh the default managed image | pull SearXNG `:latest` on each eligible `instance up` and reuse healthy containers only if the pulled digest matches; preserve explicit overrides (DESIGN §9; job 0360) | done |
 | M17 | Simplify managed image pulls | keep SearXNG `:latest`, pull only before create or replacement, and leave image identity and caching to nerdctl (DESIGN §9; job 0377) | done |
 | M18 | Managed smoke setup and project check | Go helper for isolated rootless smoke runs, bounded cleanup, and a POSIX shell Go-gate wrapper (job 0385) | done |
+| M19 | Simplify developer workflows | Taskfile for build, test and check; direct live verification on the Blip dev VM (job 0392) | open |
 
 ## Open Issues
 
@@ -423,3 +424,15 @@ checks and fail on formatter hits. No change to Blip's runtime contract.
 Cases and acceptance: [job 0385](work/0385-managed-smoke-cleanup.architect/job.md).
 Project gate, controlled helper and wrapper failure cases, and a disposable
 live run of Blip's default SearXNG image from Docker Hub.
+
+## M19 — Simplify developer workflows
+
+Replace M18's helper and shell wrapper with a Task v3 file for building
+`bin/blip`, running uncached tests, and running the non-mutating project
+check. Run approved live managed checks directly against the dev VM's
+normal nerdctl setup and Blip state; these checks may stop an existing
+managed Blip instance. No change to Blip's runtime contract.
+
+Cases and acceptance: [job 0392](work/0392-simplify-dev-workflows.architect/job.md).
+Project gate, Taskfile success and fail-fast checks, and direct live
+readiness, reuse, and teardown with the default Docker Hub image.
