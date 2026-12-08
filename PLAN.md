@@ -26,6 +26,7 @@ see [DESIGN.md](DESIGN.md) for the current contract.
 | M17 | Simplify managed image pulls | keep SearXNG `:latest`, pull only before create or replacement, and leave image identity and caching to nerdctl (DESIGN §9; job 0377) | done |
 | M18 | Managed smoke setup and project check | Go helper for isolated rootless smoke runs, bounded cleanup, and a POSIX shell Go-gate wrapper (job 0385) | done |
 | M19 | Simplify developer workflows | Taskfile for build, test and check; direct live verification on the Blip dev VM (job 0392) | done |
+| M20 | Dev VM install task | Manually update the PATH binary using Go's install directory and best-effort teardown (job 0395) | open |
 
 ## Open Issues
 
@@ -436,3 +437,13 @@ managed Blip instance. No change to Blip's runtime contract.
 Cases and acceptance: [job 0392](work/0392-simplify-dev-workflows.architect/job.md).
 Project gate, Taskfile success and fail-fast checks, and direct live
 readiness, reuse, and teardown with the default Docker Hub image.
+
+## M20 — Dev VM install task
+
+Add a manual `task install` to build Blip, attempt teardown without restarting
+anything, copy the binary to Go's effective native install directory, and
+print the installed path. Teardown failure warns without blocking the update.
+This is a developer convenience, not a distribution path.
+
+Cases and acceptance: [job 0395](work/0395-task-install.architect/job.md).
+Project gate and disposable Taskfile install cases; no live mutation.
