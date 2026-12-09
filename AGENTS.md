@@ -1,12 +1,15 @@
 # blip — project instructions for agents
 
-Go project. The acceptance gate, run as written, for every task and
-every milestone close:
+Go project. Run the acceptance gate as written when validating changes to
+implementation, tests, dependencies, the Go toolchain, or build tooling,
+and at every runner task close and milestone close:
 
     go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1
 
-A task may extend it (a live smoke, a grep, an egress assertion); it
-never replaces it. Any vet or formatter output on either stream, or a
+Do not run the gate just to answer questions, plan work, draft or revise an
+unstarted job, or make a standalone docs-only edit. Use targeted checks as
+needed. A task may extend the gate (a live smoke, a grep, an egress assertion)
+but never replaces it. Any vet or formatter output on either stream, or a
 failed command, fails the gate.
 
 From the repository root, use Task v3 (`task --list`):
