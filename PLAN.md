@@ -27,7 +27,7 @@ see [DESIGN.md](DESIGN.md) for the current contract.
 | M18 | Managed smoke setup and project check | Go helper for isolated rootless smoke runs, bounded cleanup, and a POSIX shell Go-gate wrapper (job 0385) | done |
 | M19 | Simplify developer workflows | Taskfile for build, test and check; direct live verification on the Blip dev VM (job 0392) | done |
 | M20 | Dev VM install task | Manually update the PATH binary using Go's install directory and best-effort teardown (job 0395) | done |
-| M21 | Explicit managed instance lifecycle | Explicit teardown and creation; validate managed requests; document `task check` as the gate ([job 0399](work/0399-managed-instance-output.architect/job.md)) | open |
+| M21 | Explicit managed instance lifecycle | Explicit teardown and creation; validate managed requests; document `task check` as the gate ([job 0399](work/0399-managed-instance-output.architect/job.md)) | done |
 
 ## Open Issues
 
@@ -447,9 +447,9 @@ Project gate and disposable Taskfile install cases; no live mutation.
 ## M21 — Explicit managed instance lifecycle
 
 [Architect job 0399](work/0399-managed-instance-output.architect/job.md)
-freezes the approved cases and acceptance. The approved design is in
-`DESIGN.md`; the changes are not delivered until milestone close. M21 takes
-on the teardown scope and M17's retained generated files and volume finding,
+records the approved cases and acceptance. The shipped contract is in
+`DESIGN.md`. M21 addresses teardown scope and M17's retained files and
+volume finding,
 lifecycle output and raw pull chatter, and the duplicated gate invocation:
 
 1. **Managed lifecycle.** Use the account home resolved by UID for the fixed
@@ -467,8 +467,8 @@ lifecycle output and raw pull chatter, and the duplicated gate invocation:
 3. **Acceptance gate.** Document the existing `task check` as the invocation
    without changing the task's checks or when the gate is required.
 
-Run the complete live scenario after Task 2 and again at milestone close,
-using normal rootless dev-VM state. It may stop the existing managed
-instance. The [M17 teardown finding](work/0384-explore-pull-on-create.tester/log.md)
+The complete live scenario passed after Task 2 and at milestone close on
+normal rootless dev-VM state; final teardown left the instance down. The
+[M17 teardown finding](work/0384-explore-pull-on-create.tester/log.md)
 did not establish ownership of historical orphaned volume directories;
 M21 does not delete them.
