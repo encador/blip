@@ -140,7 +140,8 @@ There is no query cache or history.
    identified orphan, exit `4` with the `no_url` hint (set
    `BLIP_SEARXNG_URL` or run `blip instance up`). A missing runtime to
    check for an orphan does not change the hint; a backend query failure
-   is not evidence of an orphan.
+   is not evidence of an orphan. If the account path cannot be resolved,
+   managed clients have no configured URL and do not guess another path.
 
 A passed `--url` must be an HTTP(S) URL with a non-empty host; an empty,
 hostless, port-only, or scheme-less value is exit `2` `invalid_flag` and

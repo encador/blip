@@ -13,16 +13,18 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/encador/blip/internal/config"
+	"github.com/encador/blip/internal/instance"
 	"github.com/encador/blip/internal/search"
 	"github.com/encador/blip/internal/state"
 )
 
 // doctor's problem codes, from DESIGN §8's closed registry.
 const (
-	codeStateInvalid      = "state.invalid"
-	codeConfigUnreadable  = "config.unreadable"
-	codeSettingsFormats   = "settings.formats"
-	codeSearchUnavailable = "search.unavailable"
+	codeStateInvalid       = "state.invalid"
+	codeRuntimeUnavailable = "runtime.unavailable"
+	codeConfigUnreadable   = "config.unreadable"
+	codeSettingsFormats    = "settings.formats"
+	codeSearchUnavailable  = "search.unavailable"
 )
 
 // doctorProblem is one entry of the payload's problems array; code comes from
@@ -137,19 +139,31 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 		return fail(stderr, codeInvalidFlag, fmt.Sprintf("doctor takes no positional arguments: %q", fs.Args()[0]))
 	}
 
-	// The state read precedes the unconfigured decision: an unusable file is
-	// a finding even when nothing else is configured. Its own url's usability
-	// is reported but no longer gates the dial: the dial is the resolved
-	// base's, so a flag- or env-named instance is diagnosed even when the
-	// state file is at fault.
-	instance, problems, _ := readDoctorState()
+	base, source, resolved := config.ResolveOverride(flagURL)
+	var record *state.Instance
+	var check *instance.CheckFailure
+	problems := []doctorProblem{}
+	if resolved {
+		// File findings ride the diagnosis, but never gate a user-managed dial.
+		record, problems = readDoctorState()
+	} else {
+		record, check = instance.CheckManaged(ctx, InstanceBackend)
+		if record != nil && usableHTTPURL(record.URL) {
+			base, source, resolved = record.URL, "state", true
+		} else {
+			record = nil
+		}
+		if check != nil {
+			code := codeStateInvalid
+			if check.ExitCode == exitNoConfig {
+				code = codeRuntimeUnavailable
+			}
+			problems = append(problems, doctorProblem{Code: code, Message: check.Message})
+		}
+	}
 
-	base, source, resolved := config.Resolve(flagURL)
-
-	// Dial only a resolved *and* usable base. When nothing else is resolved,
-	// the base is the state url, so an unusable one still records no request.
 	reachable, dialled := false, false
-	if resolved && usableHTTPURL(base) {
+	if check == nil && resolved && usableHTTPURL(base) {
 		dialled = true
 		reachable = search.Healthz(ctx, base)
 	}
@@ -169,7 +183,7 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 		URL:       urlOut,
 		Source:    sourceOut,
 		Reachable: reachable,
-		Instance:  instance,
+		Instance:  record,
 	}
 
 	// The probe path runs after the shared state read, the resolution and the
@@ -240,6 +254,8 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 	// is exit 5. With no dial, a state finding is exit 5, and anything else is
 	// exit 4.
 	switch {
+	case check != nil:
+		return check.ExitCode
 	case payload.OK:
 		return exitOK
 	case dialled && !reachable:
@@ -291,21 +307,19 @@ func doctorProbeSet(cfg *search.InstanceConfig, named []string, namedSet, all bo
 	return selected, ""
 }
 
-// readDoctorState loads the instance record, distinguishing absence from
-// unusability. It returns the record when it is usable (nil otherwise), the
-// problems the file raises, and whether the file's own url is unusable — the
-// latter informational for callers; the dial is keyed on the resolved base.
-func readDoctorState() (instance *state.Instance, problems []doctorProblem, stateURLUnusable bool) {
-	problems = []doctorProblem{}
+// readDoctorState is the file-only diagnosis for user-managed URLs. It
+// distinguishes absence from unusability without consulting the runtime.
+func readDoctorState() (*state.Instance, []doctorProblem) {
+	problems := []doctorProblem{}
 
 	path, err := state.DefaultPath()
 	if err != nil {
 		// No locatable state path is the same as no state file: not a
 		// finding about a file that does not exist.
-		return nil, problems, false
+		return nil, problems
 	}
 	if _, statErr := os.Stat(path); statErr != nil && os.IsNotExist(statErr) {
-		return nil, problems, false
+		return nil, problems
 	}
 
 	inst, loadErr := state.Load(path)
@@ -313,14 +327,14 @@ func readDoctorState() (instance *state.Instance, problems []doctorProblem, stat
 	case loadErr != nil:
 		// Unreadable, malformed, or without a url.
 		problems = append(problems, doctorProblem{Code: codeStateInvalid, Message: loadErr.Error()})
-		return nil, problems, false
+		return nil, problems
 	case !usableHTTPURL(inst.URL):
 		problems = append(problems, doctorProblem{
 			Code:    codeStateInvalid,
 			Message: fmt.Sprintf("state: %s records a url that is not a usable http(s) URL: %q", path, inst.URL),
 		})
-		return nil, problems, true
+		return nil, problems
 	default:
-		return &inst, problems, false
+		return &inst, problems
 	}
 }

@@ -201,24 +201,105 @@ func (f *flow) invalid(format string, args ...any) *failure {
 	}
 }
 
-// run is §9 step 2: read the state record, list the labelled containers and
-// hand both to the decision table.
-func (f *flow) run() *failure {
+// CheckFailure carries the classification and diagnostic of a managed
+// client refusal; search and doctor render it in their own formats.
+type CheckFailure struct {
+	ExitCode int
+	Code     string
+	Message  string
+}
+
+// CheckManaged verifies recorded state without taking a lock, writing files,
+// or sending HTTP. A nil record and nil failure mean no configured endpoint.
+// On a failed backend check, a readable record is still returned for doctor.
+func CheckManaged(ctx context.Context, backend runtime.Backend) (*state.Instance, *CheckFailure) {
+	inst, fail := checkManaged(ctx, backend)
+	if fail == nil {
+		return inst, nil
+	}
+	return inst, &CheckFailure{fail.exit, fail.code, fail.message}
+}
+
+func checkManaged(ctx context.Context, backend runtime.Backend) (*state.Instance, *failure) {
+	path, err := state.DefaultPath()
+	if err != nil {
+		// No locatable record and no override: keep the unconfigured hint.
+		// Do not guess an alternate state directory.
+		return nil, nil
+	}
+	f := flow{ctx: ctx, backend: backend, owner: strconv.Itoa(os.Getuid()), statePath: path,
+		settingsPath: filepath.Join(filepath.Dir(path), settingsFileName)}
+	inst, err := loadManagedRecord(path)
+	missing := errors.Is(err, fs.ErrNotExist)
+	if err != nil && !missing {
+		return nil, f.invalid("%v", err)
+	}
+	if f.backend == nil {
+		f.backend, err = runtime.Detect()
+		if err != nil {
+			if missing {
+				return nil, nil
+			}
+			return &inst, &failure{exitFailure, codeNoRuntime, err.Error()}
+		}
+	}
+	labelled, fail := f.listLabelled()
+	if missing {
+		if fail == nil && len(labelled) > 0 {
+			return nil, f.invalid("%s", f.orphanReason(labelled))
+		}
+		return nil, nil
+	}
+	if fail != nil {
+		return &inst, fail
+	}
+	_, fail = f.validate(inst, labelled)
+	return &inst, fail
+}
+
+func (f *flow) listLabelled() ([]string, *failure) {
 	labelled, err := f.backend.ListByLabel(f.ctx, ownerLabel, f.owner)
 	if err != nil {
-		return &failure{exitFailure, codeRuntimeError, fmt.Sprintf("list containers labelled %s=%s: %v", ownerLabel, f.owner, err)}
+		return nil, &failure{exitFailure, codeRuntimeError, fmt.Sprintf("list containers labelled %s=%s: %v", ownerLabel, f.owner, err)}
+	}
+	return labelled, nil
+}
+
+func (f *flow) orphanReason(labelled []string) string {
+	return fmt.Sprintf("container %s carries %s=%s but there is no state record", strings.Join(labelled, ", "), ownerLabel, f.owner)
+}
+
+// run is §9 step 2: list the labelled containers and read the state record,
+// then start on a clean slate or verify the recorded instance.
+func (f *flow) run() *failure {
+	labelled, fail := f.listLabelled()
+	if fail != nil {
+		return fail
 	}
 	inst, loadErr := loadManagedRecord(f.statePath)
 	if loadErr != nil {
 		if errors.Is(loadErr, fs.ErrNotExist) {
 			if len(labelled) > 0 {
-				return &failure{exitState, codeAdoptRefused, fmt.Sprintf("container %s carries %s=%s but there is no state record; run 'blip instance down', then 'blip instance up'", strings.Join(labelled, ", "), ownerLabel, f.owner)}
+				fail := f.invalid("%s", f.orphanReason(labelled))
+				fail.code = codeAdoptRefused
+				return fail
 			}
 			return f.coldStart()
 		}
 		return f.invalid("%v", loadErr)
 	}
-	return f.decide(inst, labelled)
+	canonical, fail := f.validate(inst, labelled)
+	if fail != nil {
+		return fail
+	}
+	if !waitReady(f.ctx, inst.URL) {
+		if err := f.ctx.Err(); err != nil {
+			return &failure{exitFailure, codeRuntimeError, fmt.Sprintf("readiness check for %s was interrupted: %v", inst.URL, err)}
+		}
+		return f.invalid("container %s never answered %s/healthz", canonical, inst.URL)
+	}
+	fmt.Fprintf(f.stdout, alreadyFormat, inst.URL, f.backend.Name(), canonical, statusRef(f.image))
+	return nil
 }
 
 // loadManagedRecord distinguishes absent state from a present non-record
@@ -234,77 +315,70 @@ func loadManagedRecord(path string) (state.Instance, error) {
 	return state.Load(path)
 }
 
-// decide is the state-present half of the decision table, in §9's order. A
-// present record is never repaired: any disagreement is a refusal that leaves
-// the container and every managed file untouched.
-func (f *flow) decide(inst state.Instance, labelled []string) *failure {
+// validate is the read-only, structural half of the decision table, in §9's
+// order. Only up sets f.image, to also enforce its selected ref.
+func (f *flow) validate(inst state.Instance, labelled []string) (string, *failure) {
 	if inst.ContainerID == "" || inst.Backend == "" {
-		return f.invalid("%s is incomplete: it records no container_id or backend", f.statePath)
+		return "", f.invalid("%s is incomplete: it records no container_id or backend", f.statePath)
 	}
 	// The recorded backend is compared with the runtime in effect before the
 	// container is resolved: a record written by another runtime describes a
 	// container this one cannot verify.
 	if got := f.backend.Name(); inst.Backend != got {
-		return f.invalid("state records backend %q but the runtime in effect is %q", inst.Backend, got)
+		return "", f.invalid("state records backend %q but the runtime in effect is %q", inst.Backend, got)
 	}
 
 	container, err := f.backend.Inspect(f.ctx, inst.ContainerID)
 	if err != nil {
 		if errors.Is(err, runtime.NotFound) {
 			if len(labelled) > 0 {
-				return f.invalid("state records container %s, which is gone, but %s still carry %s=%s", inst.ContainerID, strings.Join(labelled, ", "), ownerLabel, f.owner)
+				return "", f.invalid("state records container %s, which is gone, but %s still carry %s=%s", inst.ContainerID, strings.Join(labelled, ", "), ownerLabel, f.owner)
 			}
-			return f.invalid("state records container %s, which is gone", inst.ContainerID)
+			return "", f.invalid("state records container %s, which is gone", inst.ContainerID)
 		}
-		return &failure{exitFailure, codeRuntimeError, fmt.Sprintf("inspect container %s: %v", inst.ContainerID, err)}
+		return "", &failure{exitFailure, codeRuntimeError, fmt.Sprintf("inspect container %s: %v", inst.ContainerID, err)}
 	}
 	canonical := container.ID
 	// Both the record and every listed id are compared with the inspected
 	// canonical id, never with each other: two unrelated short ids can share
 	// a prefix, while both legitimately abbreviate the one full id.
 	if !sameContainer(inst.ContainerID, canonical) {
-		return f.invalid("state records container %s but the runtime resolved it to %s", inst.ContainerID, canonical)
+		return "", f.invalid("state records container %s but the runtime resolved it to %s", inst.ContainerID, canonical)
 	}
 	if container.Labels[ownerLabel] != f.owner {
-		return f.invalid("container %s (recorded in %s) does not carry the owner label %s=%s", canonical, f.statePath, ownerLabel, f.owner)
+		return "", f.invalid("container %s (recorded in %s) does not carry the owner label %s=%s", canonical, f.statePath, ownerLabel, f.owner)
 	}
 	if got := container.Labels[settingsLabel]; got != settingsDigest() {
-		return f.invalid("container %s settings digest %q is not the embedded %q", canonical, got, settingsDigest())
+		return "", f.invalid("container %s settings digest %q is not the embedded %q", canonical, got, settingsDigest())
 	}
 	if fail := f.checkSettingsFile(canonical); fail != nil {
-		return fail
+		return "", fail
 	}
 	if got := container.Labels[imageLabel]; got != inst.Version {
-		return f.invalid("container %s image label %q disagrees with the recorded image %q", canonical, got, inst.Version)
+		return "", f.invalid("container %s image label %q disagrees with the recorded image %q", canonical, got, inst.Version)
 	}
-	if got := container.Labels[imageLabel]; got != f.image {
-		return f.invalid("selected image %q differs from the running container's image %q", f.image, got)
+	if got := container.Labels[imageLabel]; f.image != "" && got != f.image {
+		return "", f.invalid("selected image %q differs from the running container's image %q", f.image, got)
+	}
+	if inst.Version == "" {
+		return "", f.invalid("state records no image ref for container %s", canonical)
 	}
 	for _, id := range labelled {
 		if !sameContainer(id, canonical) {
-			return f.invalid("container %s carries %s=%s but is not the recorded %s", id, ownerLabel, f.owner, canonical)
+			return "", f.invalid("container %s carries %s=%s but is not the recorded %s", id, ownerLabel, f.owner, canonical)
 		}
 	}
 	if !container.Running {
-		return f.invalid("container %s is not running", canonical)
+		return "", f.invalid("container %s is not running", canonical)
 	}
 	port := container.HostPort
 	if !validPort(port) {
-		return f.invalid("container %s publishes no valid port %d", canonical, port)
+		return "", f.invalid("container %s publishes no valid port %d", canonical, port)
 	}
 	if inst.URL != managedURL(port) {
-		return f.invalid("state url %q does not agree with the managed endpoint %q of container %s", inst.URL, managedURL(port), canonical)
+		return "", f.invalid("state url %q does not agree with the managed endpoint %q of container %s", inst.URL, managedURL(port), canonical)
 	}
-
-	ready := waitReady(f.ctx, inst.URL)
-	if !ready {
-		if err := f.ctx.Err(); err != nil {
-			return &failure{exitFailure, codeRuntimeError, fmt.Sprintf("readiness check for %s was interrupted: %v", inst.URL, err)}
-		}
-		return f.invalid("container %s never answered %s/healthz", canonical, inst.URL)
-	}
-	fmt.Fprintf(f.stdout, alreadyFormat, inst.URL, f.backend.Name(), canonical, statusRef(f.image))
-	return nil
+	return canonical, nil
 }
 
 // checkSettingsFile requires the on-disk settings bytes to be exactly the

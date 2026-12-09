@@ -24,6 +24,7 @@ func isolate(t *testing.T) {
 	t.Helper()
 	t.Setenv("BLIP_SEARXNG_URL", "")
 	t.Setenv("SEARXNG_URL", "")
+	t.Setenv("PATH", t.TempDir()) // Never detect the dev VM runtime in a CLI fixture.
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	home := t.TempDir()
 	old := state.LookupAccountHome

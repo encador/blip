@@ -44,9 +44,8 @@ func TestSearchWithoutURLExits4WithHint(t *testing.T) {
 	}
 }
 
-// A state file that exists but is malformed must not turn the no-URL hint
-// into a different error: resolution ignores it and stays exit 4.
-func TestSearchWithMalformedStateExits4WithHint(t *testing.T) {
+// A present but malformed managed record is not a clean slate.
+func TestSearchWithMalformedStateExits5WithHint(t *testing.T) {
 	dir := isolateConfigEnv(t)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -57,13 +56,8 @@ func TestSearchWithMalformedStateExits4WithHint(t *testing.T) {
 
 	var out, errb bytes.Buffer
 	code := runCLI(t, &out, &errb, "search", "x")
-	if code != 4 {
-		t.Fatalf("search with malformed state: exit code %d, want 4", code)
-	}
-	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
-	if errCode != "no_url" {
-		t.Fatalf("error code %q, want %q", errCode, "no_url")
-	}
+	message := testCLIWantError(t, code, out.String(), errb.String(), 5, "state_mismatch")
+	wantManagedReset(t, message, "parse")
 }
 
 // Cases pinned by review 0005 for the task 2 diff. The --url validation
@@ -126,7 +120,7 @@ func TestDoctorWithoutURLExits4WithHint(t *testing.T) {
 	}
 }
 
-func TestDirectoryStateExits4WithHint(t *testing.T) {
+func TestDirectoryStateExits5WithHint(t *testing.T) {
 	dir := isolateConfigEnv(t)
 	if err := os.MkdirAll(filepath.Join(dir, "instance.json"), 0o755); err != nil {
 		t.Fatal(err)
@@ -134,16 +128,21 @@ func TestDirectoryStateExits4WithHint(t *testing.T) {
 
 	var out, errb bytes.Buffer
 	code := runCLI(t, &out, &errb, "search", "x")
-	if code != 4 {
-		t.Fatalf("search with directory state: exit code %d, want 4", code)
-	}
-	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
-	if errCode != "no_url" {
-		t.Fatalf("error code %q, want %q", errCode, "no_url")
-	}
+	message := testCLIWantError(t, code, out.String(), errb.String(), 5, "state_mismatch")
+	wantManagedReset(t, message, "not a regular file")
 }
 
 // Cases pinned by review 0007 for the fix-forward diff.
+
+func TestHelpDescribesManagedURLBoundary(t *testing.T) {
+	isolateConfigEnv(t)
+	text := runHelp(t, "--help")
+	for _, want := range []string{"user-managed", "--url", "BLIP_SEARXNG_URL", "SEARXNG_URL", "verify managed state"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("complete help does not say %q", want)
+		}
+	}
+}
 
 func TestPortOnlyURLFlagIsInvalidFlag(t *testing.T) {
 	var out, errb bytes.Buffer

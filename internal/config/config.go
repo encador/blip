@@ -15,15 +15,8 @@ import (
 // malformed or url-less instance record is treated as absent and falls
 // through to not-configured.
 func Resolve(flagURL string) (baseURL, source string, ok bool) {
-	if flagURL != "" {
-		return flagURL, "flag", true
-	}
-	// BLIP_SEARXNG_URL wins over the SEARXNG_URL alias when both are set.
-	if env := os.Getenv("BLIP_SEARXNG_URL"); env != "" {
-		return env, "env", true
-	}
-	if env := os.Getenv("SEARXNG_URL"); env != "" {
-		return env, "env", true
+	if base, source, ok := ResolveOverride(flagURL); ok {
+		return base, source, true
 	}
 	path, err := state.DefaultPath()
 	if err != nil {
@@ -34,4 +27,19 @@ func Resolve(flagURL string) (baseURL, source string, ok bool) {
 		return "", "", false
 	}
 	return inst.URL, "state", true
+}
+
+// ResolveOverride finds a user-managed URL without consulting local state.
+func ResolveOverride(flagURL string) (baseURL, source string, ok bool) {
+	if flagURL != "" {
+		return flagURL, "flag", true
+	}
+	// BLIP_SEARXNG_URL wins over the SEARXNG_URL alias when both are set.
+	if env := os.Getenv("BLIP_SEARXNG_URL"); env != "" {
+		return env, "env", true
+	}
+	if env := os.Getenv("SEARXNG_URL"); env != "" {
+		return env, "env", true
+	}
+	return "", "", false
 }

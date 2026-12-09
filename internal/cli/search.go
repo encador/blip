@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/encador/blip/internal/config"
+	"github.com/encador/blip/internal/instance"
 	"github.com/encador/blip/internal/search"
 )
 
@@ -139,12 +140,19 @@ func runSearch(ctx context.Context, args []string, globalURL string, globalURLSe
 		return fail(stderr, codeInvalidFlag, fmt.Sprintf("query is %d runes, the maximum is %d", utf8.RuneCountInString(query), maxQueryRunes))
 	}
 
-	// Argument errors win over resolution: only now does an unconfigured
-	// instance produce the exit-4 hint.
-	if !requireInstance(stderr, flagURL) {
-		return exitNoConfig
+	// Argument errors win over resolution. A user-managed URL never goes
+	// through the managed check, even when it equals the recorded URL.
+	base, _, override := config.ResolveOverride(flagURL)
+	if !override {
+		record, check := instance.CheckManaged(ctx, InstanceBackend)
+		if check != nil {
+			return failAs(stderr, check.ExitCode, check.Code, check.Message)
+		}
+		if record == nil {
+			return failAs(stderr, exitNoConfig, codeNoURL, msgNoURL)
+		}
+		base = record.URL
 	}
-	base, _, _ := config.Resolve(flagURL)
 
 	env, err := search.Do(ctx, base, search.Params{Query: query, TimeRange: *timeRange, Limit: *limit})
 	if err != nil {

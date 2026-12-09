@@ -21,10 +21,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gofrs/flock"
 
 	"github.com/encador/blip/internal/cli"
 	"github.com/encador/blip/internal/runtime"
@@ -1001,6 +1004,269 @@ func TestInstanceHelpRoutingByteIdentity(t *testing.T) {
 // per-subcommand split, one of the three 5 causes, and nothing saying down
 // never exits 5 — while the --image line ("image ref (default the pinned
 // build)") names no subcommand; so this case fails today for those reasons.
+func wantManagedReset(t *testing.T, message, reason string) {
+	t.Helper()
+	if !strings.Contains(message, reason) || !strings.Contains(message, "run 'blip instance down', then 'blip instance up'") {
+		t.Errorf("diagnostic %q lacks reason %q or ordered refresh hint", message, reason)
+	}
+}
+
+func TestManagedClientBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, reason string
+		exit               int
+	}{
+		{"healthy", "", "", 0},
+		{"healthy locked", "", "", 0},
+		{"stopped", "state_mismatch", "not running", 5},
+		{"missing settings", "state_mismatch", "unreadable", 5},
+		{"changed settings", "state_mismatch", "embedded bytes", 5},
+		{"settings label", "state_mismatch", "settings digest", 5},
+		{"owner", "state_mismatch", "owner label", 5},
+		{"url", "state_mismatch", "managed endpoint", 5},
+		{"image", "state_mismatch", "recorded image", 5},
+		{"no image ref", "state_mismatch", "no image ref", 5},
+		{"backend", "state_mismatch", "runtime in effect", 5},
+		{"stale", "state_mismatch", "is gone", 5},
+		{"extra", "state_mismatch", "not the recorded", 5},
+		{"orphan", "state_mismatch", "no state record", 5},
+		{"missing runtime", "no_runtime", "", 4},
+		{"list failure", "runtime_error", "fixture failure", 4},
+		{"inspect failure", "runtime_error", "fixture failure", 4},
+		{"clean", "no_url", "", 4},
+		{"clean with list failure", "no_url", "", 4},
+		{"account lookup failure", "no_url", "", 4},
+		{"flag", "", "", 0},
+		{"preferred env", "", "", 0},
+		{"alias env", "", "", 0},
+		{"flag without runtime", "", "", 0},
+		{"preferred env without runtime", "", "", 0},
+		{"alias env without runtime", "", "", 0},
+	} {
+		for _, cmd := range []struct{ args, paths []string }{
+			{[]string{"search", "blip-doctor"}, []string{"/search"}},
+			{[]string{"doctor"}, []string{"/healthz"}},
+			{[]string{"doctor", "--probe"}, []string{"/healthz", "/config", "/search", "/search", "/search"}},
+		} {
+			t.Run(tc.name+"/"+strings.Join(cmd.args, " "), func(t *testing.T) {
+				dir := isolateConfigEnv(t)
+				s := startDoctorProbeFake(t)
+				port, err := strconv.Atoi(strings.TrimPrefix(s.URL, "http://127.0.0.1:"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				args := slices.Clone(cmd.args)
+				source := "state"
+				switch strings.TrimSuffix(tc.name, " without runtime") {
+				case "flag":
+					source = "flag"
+					args = append(args, "--url", s.URL)
+					t.Setenv("BLIP_SEARXNG_URL", s.URL+"/loser")
+				case "preferred env":
+					source = "env"
+					t.Setenv("BLIP_SEARXNG_URL", s.URL)
+					t.Setenv("SEARXNG_URL", s.URL+"/loser")
+				case "alias env":
+					source = "env"
+					t.Setenv("SEARXNG_URL", s.URL)
+				}
+				external := source != "state"
+				withoutRuntime := tc.code == "no_runtime" || strings.HasSuffix(tc.name, "without runtime")
+				hasRecord := tc.code != "no_url" && tc.name != "orphan" && !(external && withoutRuntime)
+				const ref = "docker.io/searxng/searxng:fixture"
+				inst := state.Instance{URL: s.URL, ContainerID: "managed", Backend: "fake", Version: ref}
+				labels := testCLIBlipLabels(t)
+				labels[cliLabelImage] = ref
+				fake := &runtime.Fake{}
+				switch tc.name {
+				case "url":
+					inst.URL += "/unexpected"
+				case "backend":
+					inst.Backend = "other"
+				case "owner":
+					labels[cliLabelOwner] = "other"
+				case "image":
+					labels[cliLabelImage] = "other"
+				case "no image ref":
+					inst.Version = ""
+					delete(labels, cliLabelImage)
+				case "settings label":
+					labels[cliLabelSettings] = "other"
+				case "extra":
+					testCLISeedBlip(t, fake, "extra", port)
+				case "list failure", "clean with list failure":
+					fake.Fail("list", errors.New("fixture failure"))
+				case "inspect failure":
+					fake.Fail("inspect", errors.New("fixture failure"))
+				}
+				if !withoutRuntime {
+					testCLIWithBackend(t, fake)
+				}
+				if tc.name != "stale" && (hasRecord || tc.name == "orphan") {
+					fake.Seed(runtime.Container{ID: inst.ContainerID, Running: tc.name != "stopped" && !external, HostPort: port, Labels: labels})
+				}
+				wantRecord := "null"
+				if hasRecord {
+					if err := state.Save(testCLIStatePath(t), inst); err != nil {
+						t.Fatal(err)
+					}
+					data, err := os.ReadFile(testCLIStatePath(t))
+					if err != nil {
+						t.Fatal(err)
+					}
+					wantRecord = string(data)
+					if tc.name != "missing settings" && !external {
+						settings, err := os.ReadFile(filepath.Join("..", "instance", "settings.yml"))
+						if err != nil {
+							t.Fatal(err)
+						}
+						if tc.name == "changed settings" {
+							settings = []byte("changed")
+						}
+						if err := os.WriteFile(testCLISettingsPath(t), settings, 0o644); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if tc.name == "healthy locked" {
+					lock := flock.New(dir, flock.SetFlag(os.O_RDONLY))
+					ok, err := lock.TryLock()
+					if err != nil || !ok {
+						t.Fatalf("lock fixture directory: locked=%t, err=%v", ok, err)
+					}
+					t.Cleanup(func() { _ = lock.Close() })
+				}
+				if tc.name == "account lookup failure" {
+					state.LookupAccountHome = func(string) (string, error) { return "", errors.New("account not found") }
+				}
+				before := managedFiles(t, dir)
+				var out, errb bytes.Buffer
+				got := runCLI(t, &out, &errb, args...)
+				if !slices.Equal(before, managedFiles(t, dir)) {
+					t.Error("client changed managed files")
+				}
+				for _, call := range fake.Calls() {
+					if external || tc.name == "account lookup failure" || (call.Op != "list" && call.Op != "inspect") {
+						t.Errorf("unexpected runtime operation: %s", call.Op)
+					}
+				}
+				var paths []string
+				for _, request := range s.Requests() {
+					paths = append(paths, request.Path)
+				}
+				wantPaths := cmd.paths
+				if tc.exit != 0 {
+					wantPaths = nil
+				}
+				if !slices.Equal(paths, wantPaths) {
+					t.Errorf("HTTP sequence %v, want %v", paths, wantPaths)
+				}
+				if got != tc.exit {
+					t.Fatalf("exit %d, want %d; stdout %s stderr %s", got, tc.exit, &out, &errb)
+				}
+				if tc.code == "no_url" || (args[0] == "search" && got != 0) {
+					message := testCLIWantError(t, got, out.String(), errb.String(), tc.exit, tc.code)
+					if strings.Count(errb.String(), "\n") != 1 {
+						t.Errorf("extra stderr: %q", &errb)
+					}
+					if got == 5 {
+						wantManagedReset(t, message, tc.reason)
+					} else if tc.code == "no_url" && (!strings.Contains(message, "BLIP_SEARXNG_URL") || !strings.Contains(message, "blip instance up")) {
+						t.Errorf("missing clean-slate hint: %q", message)
+					} else if !strings.Contains(message, tc.reason) {
+						t.Errorf("missing runtime reason: %q", message)
+					}
+					return
+				}
+				if errb.Len() != 0 || !json.Valid(out.Bytes()) {
+					t.Fatalf("expected JSON stdout only; stdout %q stderr %q", &out, &errb)
+				}
+				if args[0] == "search" {
+					return
+				}
+				payload := decodeDoctorPayload(t, out.String())
+				if payload.OK != (got == 0) || payload.Reachable != (got == 0) {
+					t.Errorf("unexpected doctor status: %s", &out)
+				}
+				if !hasRecord && !external {
+					if payload.Source != nil || payload.URL != nil {
+						t.Errorf("unexpected URL/source: %s", &out)
+					}
+				} else if payload.Source == nil || *payload.Source != source || payload.URL == nil || *payload.URL != inst.URL {
+					t.Errorf("URL/source lost: %s", &out)
+				}
+				if string(payload.Instance) != wantRecord {
+					t.Errorf("instance = %s, want %s", payload.Instance, wantRecord)
+				}
+				if got != 0 {
+					raw := decodeDoctorRaw(t, out.String())
+					for _, key := range []string{"version", "limiter", "public_instance", "engines"} {
+						if _, present := raw[key]; present {
+							t.Errorf("unexpected probe field %q in refused diagnosis", key)
+						}
+					}
+				}
+				switch got {
+				case 5:
+					wantOneProblem(t, payload, "state.invalid")
+					wantManagedReset(t, payload.Problems[0].Message, tc.reason)
+				case 4:
+					wantOneProblem(t, payload, "runtime.unavailable")
+					if !strings.Contains(payload.Problems[0].Message, tc.reason) {
+						t.Errorf("missing runtime reason: %s", &out)
+					}
+				case 0:
+					if len(payload.Problems) != 0 {
+						t.Errorf("unexpected doctor problems: %s", &out)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSearchFlagIgnoresMalformedState(t *testing.T) {
+	dir := isolateConfigEnv(t)
+	writeDoctorState(t, dir, "garbage")
+	s := startDoctorProbeFake(t)
+	fake := &runtime.Fake{}
+	testCLIWithBackend(t, fake)
+	var out, errb bytes.Buffer
+	if code := runCLI(t, &out, &errb, "search", "--url", s.URL, "blip-doctor"); code != 0 || errb.Len() != 0 || !json.Valid(out.Bytes()) {
+		t.Fatalf("external search: exit %d stdout %q stderr %q", code, &out, &errb)
+	}
+	if requests := s.Requests(); len(requests) != 1 || requests[0].Path != "/search" {
+		t.Fatalf("external search requests: %+v", requests)
+	}
+	if calls := fake.Calls(); len(calls) != 0 {
+		t.Fatalf("user-managed search called the runtime: %+v", calls)
+	}
+}
+
+func managedFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := []string{"directory exists"}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot = append(snapshot, fmt.Sprintf("%s %s %s %s", entry.Name(), info.Mode(), info.ModTime(), data))
+	}
+	return snapshot
+}
+
 func TestInstanceHelpStatesExitCodesPerSubcommand(t *testing.T) {
 	isolate(t)
 	text := runHelp(t, "instance", "--help")

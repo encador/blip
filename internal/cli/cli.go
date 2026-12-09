@@ -10,7 +10,6 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/encador/blip/internal/build"
-	"github.com/encador/blip/internal/config"
 )
 
 // exitOK is a successful run.
@@ -260,16 +259,6 @@ func checkURLFlag(stderr io.Writer, raw string, changed bool) bool {
 		return true
 	}
 	fail(stderr, codeInvalidFlag, fmt.Sprintf("invalid --url %q: want an http or https URL", raw))
-	return false
-}
-
-// requireInstance resolves the instance URL for a command that needs one,
-// writing the exit-4 hint and returning false when nothing is configured.
-func requireInstance(stderr io.Writer, flagURL string) bool {
-	if _, _, ok := config.Resolve(flagURL); ok {
-		return true
-	}
-	failAs(stderr, exitNoConfig, codeNoURL, msgNoURL)
 	return false
 }
 

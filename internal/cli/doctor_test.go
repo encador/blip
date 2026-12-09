@@ -20,6 +20,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/encador/blip/internal/runtime"
+	"github.com/encador/blip/internal/state"
 	"github.com/encador/blip/internal/testutil"
 )
 
@@ -200,14 +202,16 @@ func TestDoctorSourceEnv(t *testing.T) {
 	}
 }
 
-// Case 3 — source state: a five-key file in the isolated XDG dir whose url
-// points at the fake; exit 0, source "state", instance echoing the record
-// with started_at byte-identical to the fixture's.
+// Case 3 — source state: echo the five-key record of a verified managed
+// instance, with started_at byte-identical to the fixture's.
 func TestDoctorSourceState(t *testing.T) {
-	dir := isolateConfigEnv(t)
-	s := testutil.Start(t)
-	s.RespondHealthz(200)
-	writeDoctorState(t, dir, doctorRecord(t, s.URL))
+	isolateConfigEnv(t)
+	s, port := testCLIStartHealthz(t)
+	testCLIWithBackend(t, testCLIHealthyBackend(t, doctorContainerID, port))
+	record, err := os.ReadFile(testCLIStatePath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var out, errb bytes.Buffer
 	code := runCLI(t, &out, &errb, "doctor")
@@ -224,7 +228,7 @@ func TestDoctorSourceState(t *testing.T) {
 	}
 	// The record verbatim: all five keys, started_at byte-identical (the
 	// measured load→marshal round trip).
-	if got, want := string(raw["instance"]), doctorRecord(t, s.URL); got != want {
+	if got, want := string(raw["instance"]), string(record); got != want {
 		t.Fatalf("instance echo:\n got: %s\nwant: %s", got, want)
 	}
 }
@@ -311,10 +315,12 @@ func TestDoctorUnusableStateFile(t *testing.T) {
 // problem, exit 5, and zero requests recorded (no dial). url and source are
 // not pinned.
 func TestDoctorStateURLNotAURL(t *testing.T) {
-	dir := isolateConfigEnv(t)
-	s := testutil.Start(t)
-	s.RespondHealthz(200)
-	writeDoctorState(t, dir, doctorRecord(t, "not a url"))
+	isolateConfigEnv(t)
+	s, port := testCLIStartHealthz(t)
+	testCLIWithBackend(t, testCLIHealthyBackend(t, doctorContainerID, port))
+	if err := state.Save(testCLIStatePath(t), state.Instance{URL: "not a url", Backend: "fake", ContainerID: doctorContainerID, Version: cliDefaultImage}); err != nil {
+		t.Fatal(err)
+	}
 
 	var out, errb bytes.Buffer
 	code := runCLI(t, &out, &errb, "doctor")
@@ -323,6 +329,7 @@ func TestDoctorStateURLNotAURL(t *testing.T) {
 	}
 	payload := decodeDoctorPayload(t, out.String())
 	wantOneProblem(t, payload, "state.invalid")
+	wantNullKey(t, decodeDoctorRaw(t, out.String()), "instance")
 	if requests := s.Requests(); len(requests) != 0 {
 		t.Fatalf("the fake recorded %d requests, want zero (an unusable state url must not dial): %+v", len(requests), requests)
 	}
@@ -519,6 +526,8 @@ func TestDoctorHelpIsItsOwnSection(t *testing.T) {
 // stderr empty, and the fake recorded exactly one request, to /healthz.
 func TestDoctorMalformedStateWithHealthyFlagURL(t *testing.T) {
 	dir := isolateConfigEnv(t)
+	fake := &runtime.Fake{}
+	testCLIWithBackend(t, fake)
 	s := testutil.Start(t)
 	s.RespondHealthz(200)
 	writeDoctorState(t, dir, "garbage")
@@ -550,6 +559,9 @@ func TestDoctorMalformedStateWithHealthyFlagURL(t *testing.T) {
 	}
 	if requests[0].Path != "/healthz" {
 		t.Fatalf("the one request was to %q, want /healthz", requests[0].Path)
+	}
+	if calls := fake.Calls(); len(calls) != 0 {
+		t.Fatalf("user-managed doctor called the runtime: %+v", calls)
 	}
 }
 

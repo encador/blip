@@ -1341,8 +1341,8 @@ func helpFrozenRemainder(t *testing.T, name, text string) string {
 // instance section's exit-code line — every help text stays exactly as it is
 // today. Each golden is that surface's measured text with only its allowed
 // stretches dropped; a byte changed anywhere else reddens the case.
-// Measured at this base: all five goldens match, so the case guards rather
-// than reddens — the fix is what must keep it green.
+// M21 updates only the golden prose for the managed-URL boundary; the
+// rest of the byte-for-byte guard still applies.
 func TestHelpUntouchedRegionsStayByteForByte(t *testing.T) {
 	isolate(t)
 	cases := []struct {
@@ -1366,7 +1366,7 @@ func TestHelpUntouchedRegionsStayByteForByte(t *testing.T) {
 			}
 			got := helpFrozenRemainder(t, tc.name, text)
 			if got != tc.golden {
-				t.Fatalf("%v: the help text changed outside the lines job 0299 allows; measured frozen remainder (%d bytes):\n%s\n--- want (%d bytes) ---\n%s",
+				t.Fatalf("%v: the help text changed outside the tracked mutable regions; measured frozen remainder (%d bytes):\n%s\n--- want (%d bytes) ---\n%s",
 					tc.args, len(got), got, len(tc.golden), tc.golden)
 			}
 		})
@@ -1396,6 +1396,9 @@ Configuration (highest first):
   the --url flag > $BLIP_SEARXNG_URL (alias SEARXNG_URL) > instance.json from
   blip instance up. Nothing configured is exit 4, with a hint naming both
   fixes: pass --url, or run blip instance up.
+  Flag and environment URLs are user-managed, even when they match the
+  recorded URL. Without an override, search and doctor verify managed state
+  before sending requests.
 
 Bounding output:
   Bound work with the tool's own flags — search --limit or search --urls, and
@@ -1420,7 +1423,8 @@ const helpGoldenSearch = `Usage:
   blip search --query - [flags]
 
 Search the SearXNG instance and print the envelope. --urls prints one result
-URL per line instead.
+URL per line instead. Invalid managed state is refused before HTTP (exit 5).
+A URL supplied by flag or environment is user-managed and skips that check.
 
 Flags:
   -n, --limit int          maximum results to show (default 10; applied client-side)
@@ -1495,7 +1499,9 @@ const helpGoldenDoctor = `Usage:
 
 Diagnose the local setup: the resolved instance URL and its source, the
 instance record, and /healthz reachability. Offline and fast by default,
-with no engine traffic.
+with no engine traffic. Invalid managed state is reported before HTTP (exit
+5). A URL supplied by flag or environment is user-managed: doctor reports
+local record findings but does not verify the managed container.
 
 Flags:
       --probe          also read /config and probe engines (online, slower)
