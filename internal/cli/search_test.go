@@ -9,19 +9,31 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/encador/blip/internal/state"
 	"github.com/encador/blip/internal/testutil"
 )
 
-// isolate removes every configuration source: no env URL, no alias, and an
-// empty XDG_STATE_HOME with no instance.json.
+// isolate removes every configuration source and points the account-home seam
+// at a disposable home with no managed state. XDG_STATE_HOME is set to a
+// different directory: the managed path must never come from the environment.
 func isolate(t *testing.T) {
 	t.Helper()
 	t.Setenv("BLIP_SEARXNG_URL", "")
 	t.Setenv("SEARXNG_URL", "")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	home := t.TempDir()
+	old := state.LookupAccountHome
+	state.LookupAccountHome = func(uid string) (string, error) {
+		if uid != strconv.Itoa(os.Getuid()) {
+			return "", fmt.Errorf("test: account lookup asked for uid %q, want %q", uid, strconv.Itoa(os.Getuid()))
+		}
+		return home, nil
+	}
+	t.Cleanup(func() { state.LookupAccountHome = old })
 }
 
 // stdinOf replaces the process stdin with the given content for the
@@ -958,19 +970,7 @@ func TestInstanceSubcommandWithGlobalsBeforeWord(t *testing.T) {
 		// Re-frozen by job 0151: the stub expectation is gone, but the case's
 		// point survives — "instance up" is a known command whatever precedes
 		// the word, so a global flag before it reaches the real flow.
-		testCLIIsolate(t)
-		_, port := testCLIStartHealthz(t)
-		fake := testCLIHealthyBackend(t, "seeded-1", port)
-		testCLIWithBackend(t, fake)
-
-		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "instance", "--url", "http://ok.example", "up")
-		if code != 0 {
-			t.Fatalf("instance --url ok up: exit code %d, want 0 (the real up flow); stderr %q", code, errb.String())
-		}
-		if out.String() != testCLIURL(port)+"\n" {
-			t.Fatalf("instance --url ok up: stdout %q, want the URL line %q", out.String(), testCLIURL(port)+"\n")
-		}
+		testCLIReuseWithArgs(t, "instance", "--url", "http://ok.example", "up")
 	})
 
 	t.Run("bad url before up", func(t *testing.T) {

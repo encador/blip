@@ -53,8 +53,8 @@ Bounding output:
   blip's.
 
 Streams:
-  stdout carries only payloads. stderr carries warnings as plain text lines
-  and errors as a single-line JSON error object of the shape
+  stdout carries command payloads or plain-text lifecycle status. stderr carries
+  warnings as plain text lines and errors as a single-line JSON object of the shape
   {"error":{"code":"…","message":"…"}}.
 
 Exit codes:
@@ -180,28 +180,34 @@ Exit codes:
 `
 
 // helpInstance is the one merged instance section covering up and down: the
-// usage forms, up's URL-line/stdout rule, down's best-effort rule, the flags
-// and the exit codes. `instance --help`, `instance up --help` and
-// `instance down --help` all print it.
+// usage forms, the explicit lifecycle, the fixed managed directory and
+// directory lock, down's scoped best-effort cleanup, the flags and the exit
+// codes. `instance --help`, `instance up --help` and `instance down --help`
+// all print it.
 const helpInstance = `Usage:
   blip instance up [flags]
   blip instance down [flags]
 
-Start — or verify — the local instance and print its URL. up prints only the
-URL line to stdout and writes progress and warnings to stderr, so
-SEARXNG_URL=$(blip instance up) works.
+Start the managed SearXNG instance or report it already running, and print
+lifecycle status on stdout. up creates only from a clean instance state and
+never replaces a running container; refresh deliberately with down then up.
+Errors and warnings go to stderr; no bare URL is printed.
 
-Stop and remove the local instance, delete its state and sweep leftovers.
-down is best-effort: every step is attempted, the first failure is reported
-once, and nothing is printed on stdout.
+Stop and remove the managed instance's owned containers, generated state and
+settings, and their anonymous volumes. down is best-effort: every safe step
+is attempted, the first failure is reported once, and nothing is printed on
+stdout when it fails. The image cache and the state directory are retained.
+
+Managed files live in ~/.local/state/blip/, resolved from the account of the
+UID in the ownership label; the directory is the lock and is never replaced.
+up and down fail immediately with exit 4 when it is locked.
 
 Flags:
-      --image string    image ref for up (down rejects); overrides the default
-                        docker.io/searxng/searxng:latest, the official SearXNG
-                        image. up pulls the selected ref only before a create or
-                        replacement and reuses a healthy instance whose ref and
-                        settings are unchanged. To upgrade deliberately, run
-                        blip instance down then blip instance up.
+      --image string    image ref for up; down rejects the flag. Overrides the
+                        default docker.io/searxng/searxng:latest, the official
+                        SearXNG image. up reuses a healthy running instance and
+                        never replaces it; refresh deliberately with down then
+                        up.
 
 The global --url flag is validated here and not used: the destination comes
 from the instance state.

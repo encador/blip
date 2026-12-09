@@ -446,9 +446,9 @@ func TestNerdctlStartStopRemove(t *testing.T) {
 			want:   []string{"stop", "-t", "2", "cid"},
 		},
 		{
-			name:   "rm",
+			name:   "rm --volumes",
 			invoke: func(b runtime.Backend) error { return b.Remove(ctx, "cid") },
-			want:   []string{"rm", "cid"},
+			want:   []string{"rm", "--volumes", "cid"},
 		},
 	}
 
@@ -794,4 +794,40 @@ func TestNerdctlPullNilProgress(t *testing.T) {
 			t.Fatalf("argv %q, want [pull %s]", argv, imageRef)
 		}
 	})
+}
+
+// Remove uses per-container `rm --volumes`, not a volume prune. nerdctl can
+// report an anonymous-volume cleanup warning while the container removal
+// itself exits zero; that warning is an error the caller must surface, not a
+// clean success.
+func TestNerdctlRemoveAnonymousVolumeWarning(t *testing.T) {
+	const warning = `time="2026-12-08T12:00:00-05:00" level=warning msg="failed to remove anonymous volumes [vol-1]"` + "\n"
+	fake := startFakeNerdctl(t, nerdctlStep{stderr: "unrelated backend progress\n" + warning, exit: 0})
+	backend := fake.backend(t)
+
+	err := backend.Remove(context.Background(), "cid")
+	var volumeWarning *runtime.VolumeWarningError
+	if !errors.As(err, &volumeWarning) {
+		t.Fatalf("Remove returned %T (%v), want a distinguishable anonymous-volume warning", err, err)
+	}
+	if !strings.Contains(err.Error(), "anonymous volume") || strings.Contains(err.Error(), "unrelated backend progress") {
+		t.Fatalf("Remove error %q, want only the anonymous-volume cleanup diagnostic", err)
+	}
+	want := []string{"rm", "--volumes", "cid"}
+	if argv := fake.single(t); !reflect.DeepEqual(argv, want) {
+		t.Fatalf("argv %q, want %q", argv, want)
+	}
+}
+
+// A clean `rm --volumes` with no warning is still nil.
+func TestNerdctlRemoveVolumesSuccess(t *testing.T) {
+	fake := startFakeNerdctl(t)
+	backend := fake.backend(t)
+	if err := backend.Remove(context.Background(), "cid"); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	want := []string{"rm", "--volumes", "cid"}
+	if argv := fake.single(t); !reflect.DeepEqual(argv, want) {
+		t.Fatalf("argv %q, want %q", argv, want)
+	}
 }

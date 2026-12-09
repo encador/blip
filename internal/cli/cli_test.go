@@ -412,9 +412,9 @@ func TestCompleteHelpCarriesEachSectionVerbatim(t *testing.T) {
 	}
 }
 
-// Case 5 — `blip --help` with nothing configured (no env, no alias, an empty
-// XDG_STATE_HOME with no state file): exit 0, the document printed. Help dials
-// nothing and needs no configuration.
+// Case 5 — `blip --help` with nothing configured (no env, no alias, a
+// disposable account-home fixture with no managed state): exit 0, the document
+// printed. Help dials nothing and needs no configuration.
 func TestHelpNeedsNothingConfigured(t *testing.T) {
 	isolate(t)
 
@@ -1404,8 +1404,8 @@ Bounding output:
   blip's.
 
 Streams:
-  stdout carries only payloads. stderr carries warnings as plain text lines
-  and errors as a single-line JSON error object of the shape
+  stdout carries command payloads or plain-text lifecycle status. stderr carries
+  warnings as plain text lines and errors as a single-line JSON object of the shape
   {"error":{"code":"…","message":"…"}}.
 
 Exit codes:
@@ -1513,13 +1513,19 @@ const helpGoldenInstance = `Usage:
   blip instance up [flags]
   blip instance down [flags]
 
-Start — or verify — the local instance and print its URL. up prints only the
-URL line to stdout and writes progress and warnings to stderr, so
-SEARXNG_URL=$(blip instance up) works.
+Start the managed SearXNG instance or report it already running, and print
+lifecycle status on stdout. up creates only from a clean instance state and
+never replaces a running container; refresh deliberately with down then up.
+Errors and warnings go to stderr; no bare URL is printed.
 
-Stop and remove the local instance, delete its state and sweep leftovers.
-down is best-effort: every step is attempted, the first failure is reported
-once, and nothing is printed on stdout.
+Stop and remove the managed instance's owned containers, generated state and
+settings, and their anonymous volumes. down is best-effort: every safe step
+is attempted, the first failure is reported once, and nothing is printed on
+stdout when it fails. The image cache and the state directory are retained.
+
+Managed files live in ~/.local/state/blip/, resolved from the account of the
+UID in the ownership label; the directory is the lock and is never replaced.
+up and down fail immediately with exit 4 when it is locked.
 
 Flags:
 
@@ -1529,25 +1535,12 @@ from the instance state.
 Exit codes:
 `
 
-// M17 (architect job 0377 task 1) — the instance section, and every spelling
-// that composes it, states the simplified image contract: the official
-// `docker.io/searxng/searxng:latest` is the default; the selected ref is
-// pulled only before a create or replacement; a healthy instance whose ref and
-// settings are unchanged is reused; and the deliberate upgrade is
-// `blip instance down` then the default `blip instance up`. `--image` still
-// overrides the default and `down` rejects it.
-//
-// The facts live in the section's flags block, the one stretch
-// TestHelpUntouchedRegionsStayByteForByte drops for the instance section, so
-// the rest of the section stays byte-identical and this case is the whole
-// help change. A fact may wrap across lines and the sentence case is prose, so
-// the comparison squashes whitespace and lowercases instead of pinning either.
-// The upgrade fact is one contiguous sentence: the two commands appearing
-// separately elsewhere in the document is not the deliberate sequence.
-//
-// Red against this base: the --image line still promises a pull "on every
-// eligible up" and reuse only when the container matches the pulled digest.
-func TestHelpInstanceDescribesLatestDefaultAndPullOnCreate(t *testing.T) {
+// M21 (architect job 0399 task 1): the instance section states the explicit
+// lifecycle contract: a cold create or verified reuse, no silent replacement,
+// plain-text status on stdout, the fixed account-home path and directory lock,
+// scoped down cleanup, and the deliberate `down` then `up` refresh. The old
+// bare-URL substitution example and replacement promise are gone.
+func TestHelpInstanceDescribesExplicitLifecycle(t *testing.T) {
 	isolate(t)
 	cases := []struct {
 		name string
@@ -1561,10 +1554,15 @@ func TestHelpInstanceDescribesLatestDefaultAndPullOnCreate(t *testing.T) {
 	facts := []string{
 		"--image string",
 		"overrides the default docker.io/searxng/searxng:latest",
-		"pulls the selected ref only before a create or replacement",
-		"reuses a healthy instance whose ref and settings are unchanged",
+		"creates only from a clean instance state",
+		"never replaces a running container",
+		"refresh deliberately with down then up",
+		"lifecycle status on stdout",
+		"~/.local/state/blip/",
+		"the directory is the lock",
+		"anonymous volumes",
+		"image cache and the state directory are retained",
 		"down rejects",
-		"to upgrade deliberately, run blip instance down then blip instance up",
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1575,19 +1573,17 @@ func TestHelpInstanceDescribesLatestDefaultAndPullOnCreate(t *testing.T) {
 					t.Fatalf("%v help does not carry %q:\n%s", tc.args, fact, text)
 				}
 			}
-			for _, stale := range []string{"every eligible up", "pulled digest"} {
+			for _, stale := range []string{"searxng_url=$(blip instance up)", "prints only the url line", "replacement"} {
 				if strings.Contains(squashed, stale) {
-					t.Fatalf("%v help still carries the superseded M16 wording %q:\n%s", tc.args, stale, text)
+					t.Fatalf("%v help still carries the superseded lifecycle wording %q:\n%s", tc.args, stale, text)
 				}
 			}
 		})
 	}
 
-	// The new facts belong to the flags block alone: the section's frozen
-	// remainder is pinned byte-for-byte elsewhere and must not grow them.
 	section := runHelp(t, "instance", "--help")
 	rest := helpWithoutFlagsBlock(t, "instance", section)
 	if strings.Contains(rest, "docker.io/searxng/searxng:latest") {
-		t.Fatalf("the default ref appears outside the instance flags block; the frozen remainder must stay byte-identical:\n%s", rest)
+		t.Fatalf("the default ref appears outside the instance flags block:\n%s", rest)
 	}
 }

@@ -1,6 +1,7 @@
 // Package instance implements `blip instance up` (DESIGN §9–§10): the
-// blocking instance lock, the embedded settings file, the state/container
-// decision table and the cold-start sequence. Down lands in the next task.
+// fail-fast managed-directory lock, the embedded settings file, the
+// state/container decision table and the cold-start sequence. Down lives in
+// down.go and shares the lock, the paths and the failure shape.
 package instance
 
 import (
@@ -69,16 +70,18 @@ const (
 	settingsFileName = "settings.yml"
 	settingsTarget   = "/etc/searxng/settings.yml"
 	secretVariable   = "SEARXNG_SECRET"
-	lockFileName     = "instance.lock"
+)
+
+// The normal lifecycle status: one plain-text line each, always on stdout.
+const (
+	startingFormat = "Starting managed SearXNG (image %s)\n"
+	startedFormat  = "Managed SearXNG is running: url=%s backend=%s container=%s image=%s\n"
+	alreadyFormat  = "Managed SearXNG is already running: url=%s backend=%s container=%s image=%s\n"
+	downFormat     = "Managed SearXNG is down; image cache retained\n"
 )
 
 // stopTimeout is §9's stop timeout, everywhere.
 const stopTimeout = 5
-
-// lockRetryInterval is how often a parked command retries the instance flock.
-// The wait itself has no deadline: it ends when the lock frees or the caller's
-// context does.
-const lockRetryInterval = 100 * time.Millisecond
 
 // cleanupDeadline bounds the detached post-failure cleanup: §9's 5 s stop
 // budget plus a remove margin, so a wedged engine call cannot park a failed
@@ -105,16 +108,20 @@ type UpOptions struct {
 	Backend runtime.Backend
 }
 
-// Up starts — or verifies — the local instance and returns the process exit
-// code. On success it prints only the URL line to stdout; pull progress and
-// one plain-text notice per mutation go to stderr.
+// Up verifies the recorded managed instance or creates one from a clean
+// state, returning the process exit code. Normal lifecycle status goes to
+// stdout; stderr carries only one JSON error plus relevant warnings.
 func Up(ctx context.Context, opts UpOptions, stdout, stderr io.Writer) int {
 	image := opts.Image
 	if image == "" {
 		image = defaultImage
 	}
 
-	lock, err := acquireLock(ctx)
+	statePath, err := state.DefaultPath()
+	if err != nil {
+		return failAs(stderr, exitFailure, codeRuntimeError, err.Error())
+	}
+	lock, err := acquireLock(filepath.Dir(statePath))
 	if err != nil {
 		return failAs(stderr, exitFailure, codeRuntimeError, err.Error())
 	}
@@ -128,26 +135,20 @@ func Up(ctx context.Context, opts UpOptions, stdout, stderr io.Writer) int {
 		}
 	}
 
-	statePath, err := state.DefaultPath()
-	if err != nil {
-		return failAs(stderr, exitFailure, codeRuntimeError, err.Error())
-	}
-	owner := strconv.Itoa(os.Getuid())
 	f := &flow{
 		ctx:          ctx,
 		backend:      backend,
 		image:        image,
-		owner:        owner,
+		owner:        strconv.Itoa(os.Getuid()),
 		statePath:    statePath,
 		settingsPath: filepath.Join(filepath.Dir(statePath), settingsFileName),
 		stdout:       stdout,
-		stderr:       stderr,
 	}
 	if fail := f.run(); fail != nil {
-		if f.recordedGone {
-			f.deleteState()
-		}
 		code := fail.render(stderr)
+		if f.volumeWarning != "" {
+			fmt.Fprintf(stderr, "blip: %s\n", f.volumeWarning)
+		}
 		if f.leftover != "" {
 			// The cleanup runs before the failure is rendered, so its own
 			// naming line follows the error object rather than preceding it.
@@ -168,15 +169,12 @@ type flow struct {
 	statePath    string
 	settingsPath string
 	stdout       io.Writer
-	stderr       io.Writer
 	// leftover names the container a failed cleanup could not remove; it is
 	// rendered after the error object, once the failure is decided.
 	leftover string
-	// recordedGone reports that the flow confirmed the recorded container is
-	// gone (it removed it, or found it already gone with no labelled
-	// leftovers and committed to the cold start). A failure after that point
-	// deletes the state record: no record outlives its container.
-	recordedGone bool
+	// volumeWarning carries a successful container removal whose anonymous
+	// volumes nerdctl could not delete; it is rendered after the error object.
+	volumeWarning string
 }
 
 // failure is one rendered error: the exit code, the registry code and the
@@ -193,6 +191,16 @@ func (f *failure) render(stderr io.Writer) int {
 	return failAs(stderr, f.exit, f.code, f.message)
 }
 
+// invalid is a confirmed unusable state: exit 5 state_mismatch with the
+// deliberate refresh instruction.
+func (f *flow) invalid(format string, args ...any) *failure {
+	return &failure{
+		exit:    exitState,
+		code:    codeStateMismatch,
+		message: fmt.Sprintf(format, args...) + "; run 'blip instance down', then 'blip instance up'",
+	}
+}
+
 // run is §9 step 2: read the state record, list the labelled containers and
 // hand both to the decision table.
 func (f *flow) run() *failure {
@@ -200,7 +208,7 @@ func (f *flow) run() *failure {
 	if err != nil {
 		return &failure{exitFailure, codeRuntimeError, fmt.Sprintf("list containers labelled %s=%s: %v", ownerLabel, f.owner, err)}
 	}
-	inst, loadErr := state.Load(f.statePath)
+	inst, loadErr := loadManagedRecord(f.statePath)
 	if loadErr != nil {
 		if errors.Is(loadErr, fs.ErrNotExist) {
 			if len(labelled) > 0 {
@@ -208,76 +216,107 @@ func (f *flow) run() *failure {
 			}
 			return f.coldStart()
 		}
-		return &failure{exitState, codeStateMismatch, fmt.Sprintf("%v (run 'blip instance down' to clear it)", loadErr)}
+		return f.invalid("%v", loadErr)
 	}
 	return f.decide(inst, labelled)
 }
 
-// decide is the state-present half of the decision table, in §9's order.
+// loadManagedRecord distinguishes absent state from a present non-record
+// (including a dangling link) and never opens a special file as a record.
+func loadManagedRecord(path string) (state.Instance, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return state.Instance{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return state.Instance{}, fmt.Errorf("state record %s is not a regular file", path)
+	}
+	return state.Load(path)
+}
+
+// decide is the state-present half of the decision table, in §9's order. A
+// present record is never repaired: any disagreement is a refusal that leaves
+// the container and every managed file untouched.
 func (f *flow) decide(inst state.Instance, labelled []string) *failure {
 	if inst.ContainerID == "" || inst.Backend == "" {
-		return &failure{exitState, codeStateMismatch, fmt.Sprintf("%s is incomplete: it records no container_id or backend", f.statePath)}
+		return f.invalid("%s is incomplete: it records no container_id or backend", f.statePath)
 	}
 	// The recorded backend is compared with the runtime in effect before the
 	// container is resolved: a record written by another runtime describes a
-	// container this one cannot verify or safely recreate.
+	// container this one cannot verify.
 	if got := f.backend.Name(); inst.Backend != got {
-		return &failure{exitState, codeStateMismatch, fmt.Sprintf("state records backend %q but the runtime in effect is %q; run 'blip instance down' to clear it", inst.Backend, got)}
+		return f.invalid("state records backend %q but the runtime in effect is %q", inst.Backend, got)
 	}
 
 	container, err := f.backend.Inspect(f.ctx, inst.ContainerID)
-	if err != nil && !errors.Is(err, runtime.NotFound) {
+	if err != nil {
+		if errors.Is(err, runtime.NotFound) {
+			if len(labelled) > 0 {
+				return f.invalid("state records container %s, which is gone, but %s still carry %s=%s", inst.ContainerID, strings.Join(labelled, ", "), ownerLabel, f.owner)
+			}
+			return f.invalid("state records container %s, which is gone", inst.ContainerID)
+		}
 		return &failure{exitFailure, codeRuntimeError, fmt.Sprintf("inspect container %s: %v", inst.ContainerID, err)}
 	}
-	if errors.Is(err, runtime.NotFound) {
-		if len(labelled) > 0 {
-			return &failure{exitState, codeStateMismatch, fmt.Sprintf("state records container %s, which is gone, but %s still carry %s=%s; run 'blip instance down'", inst.ContainerID, strings.Join(labelled, ", "), ownerLabel, f.owner)}
-		}
-		// Stale state: the recorded container is gone and nothing else
-		// carries the label, so a cold start is safe. From here on a failure
-		// must not leave the record naming the gone container behind.
-		f.recordedGone = true
-		return f.coldStart()
+	canonical := container.ID
+	// Both the record and every listed id are compared with the inspected
+	// canonical id, never with each other: two unrelated short ids can share
+	// a prefix, while both legitimately abbreviate the one full id.
+	if !sameContainer(inst.ContainerID, canonical) {
+		return f.invalid("state records container %s but the runtime resolved it to %s", inst.ContainerID, canonical)
 	}
-
 	if container.Labels[ownerLabel] != f.owner {
-		return &failure{exitState, codeStateMismatch, fmt.Sprintf("container %s (recorded in %s) does not carry %s=%s", container.ID, f.statePath, ownerLabel, f.owner)}
+		return f.invalid("container %s (recorded in %s) does not carry the owner label %s=%s", canonical, f.statePath, ownerLabel, f.owner)
 	}
-	port := container.HostPort
-	// The endpoint is compared only while the container runs: a real daemon
-	// reports no published port for a stopped container, and a stopped one is
-	// recreated below regardless of the url its state record names. A running
-	// record must name the exact managed endpoint — scheme, loopback host and
-	// published port, no other component — because that is the one address
-	// readiness verifies and success returns; the comparison comes before any
-	// probe, pull or mutation, so a disagreement changes nothing.
-	if container.Running && (inst.URL != managedURL(port) || !validPort(port)) {
-		if validPort(port) {
-			return &failure{exitState, codeStateMismatch, fmt.Sprintf("state url %q does not agree with the managed endpoint %q of container %s; run 'blip instance down' to clear it", inst.URL, managedURL(port), container.ID)}
-		}
-		return &failure{exitState, codeStateMismatch, fmt.Sprintf("state url %q does not agree with a managed endpoint: container %s publishes no valid port %d; run 'blip instance down' to clear it", inst.URL, container.ID, port)}
-	}
-	for _, id := range labelled {
-		if !sameContainer(id, inst.ContainerID) {
-			return &failure{exitState, codeStateMismatch, fmt.Sprintf("container %s carries %s=%s but is not the recorded %s; run 'blip instance down'", id, ownerLabel, f.owner, inst.ContainerID)}
-		}
-	}
-
-	// The labels are compared before the healthy short-circuit: a new binary
-	// recreates, there is no --recreate flag.
 	if got := container.Labels[settingsLabel]; got != settingsDigest() {
-		return f.recreate(container, fmt.Sprintf("the settings digest %q is not the embedded %q", got, settingsDigest()))
+		return f.invalid("container %s settings digest %q is not the embedded %q", canonical, got, settingsDigest())
+	}
+	if fail := f.checkSettingsFile(canonical); fail != nil {
+		return fail
+	}
+	if got := container.Labels[imageLabel]; got != inst.Version {
+		return f.invalid("container %s image label %q disagrees with the recorded image %q", canonical, got, inst.Version)
 	}
 	if got := container.Labels[imageLabel]; got != f.image {
-		return f.recreate(container, fmt.Sprintf("the image %q is not the image in effect %q", got, f.image))
+		return f.invalid("selected image %q differs from the running container's image %q", f.image, got)
+	}
+	for _, id := range labelled {
+		if !sameContainer(id, canonical) {
+			return f.invalid("container %s carries %s=%s but is not the recorded %s", id, ownerLabel, f.owner, canonical)
+		}
 	}
 	if !container.Running {
-		return f.recreate(container, "the container is not running")
+		return f.invalid("container %s is not running", canonical)
 	}
-	if !waitReady(f.ctx, managedURL(port)) {
-		return f.recreate(container, "the container never answered /healthz")
+	port := container.HostPort
+	if !validPort(port) {
+		return f.invalid("container %s publishes no valid port %d", canonical, port)
 	}
-	fmt.Fprintln(f.stdout, inst.URL)
+	if inst.URL != managedURL(port) {
+		return f.invalid("state url %q does not agree with the managed endpoint %q of container %s", inst.URL, managedURL(port), canonical)
+	}
+
+	ready := waitReady(f.ctx, inst.URL)
+	if !ready {
+		if err := f.ctx.Err(); err != nil {
+			return &failure{exitFailure, codeRuntimeError, fmt.Sprintf("readiness check for %s was interrupted: %v", inst.URL, err)}
+		}
+		return f.invalid("container %s never answered %s/healthz", canonical, inst.URL)
+	}
+	fmt.Fprintf(f.stdout, alreadyFormat, inst.URL, f.backend.Name(), canonical, statusRef(f.image))
+	return nil
+}
+
+// checkSettingsFile requires the on-disk settings bytes to be exactly the
+// embedded ones. It only reads: reuse never repairs a managed file.
+func (f *flow) checkSettingsFile(id string) *failure {
+	disk, err := os.ReadFile(f.settingsPath)
+	if err != nil {
+		return f.invalid("container %s settings file %s is unreadable: %v", id, f.settingsPath, err)
+	}
+	if !bytes.Equal(disk, settingsBytes) {
+		return f.invalid("container %s settings file %s does not match the embedded bytes", id, f.settingsPath)
+	}
 	return nil
 }
 
@@ -286,8 +325,7 @@ func (f *flow) decide(inst state.Instance, labelled []string) *failure {
 // 2026-11-26 closing smoke: `nerdctl ps -a --filter label=… -q` lists
 // 12-character short ids while the state record carries the full 64-character
 // one, and nerdctl's CLI accepts either form for the same container. An empty
-// id is a prefix of everything, so it matches only itself: a genuinely
-// different container — short or long — still mismatches.
+// id is a prefix of everything, so it matches only itself.
 func sameContainer(a, b string) bool {
 	if a == "" || b == "" {
 		return a == b
@@ -295,60 +333,20 @@ func sameContainer(a, b string) bool {
 	return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
 }
 
-// recreate is §9's mutation path. The pull comes first, whatever the reason:
-// it is the one step that can fail outside the machine, so it may never follow
-// the stop and remove that destroy a healthy container. A failed pull leaves
-// the container and its state record exactly as they were.
-func (f *flow) recreate(container runtime.Container, reason string) *failure {
-	fmt.Fprintf(f.stderr, "blip: recreating container %s: %s\n", container.ID, reason)
-	if fail := f.pull(); fail != nil {
-		return fail
-	}
-	if fail := f.stopAndRemove(container.ID); fail != nil {
-		return fail
-	}
-	// The recorded container is gone from here on: a failure below must not
-	// leave a state record naming it.
-	f.recordedGone = true
-	return f.coldStartAfterPull()
+// statusRef escapes line breaks for display only; the exact ref still goes
+// to the runtime, which is responsible for rejecting an invalid image ref.
+func statusRef(ref string) string {
+	ref = strings.ReplaceAll(ref, "\n", `\n`)
+	return strings.ReplaceAll(ref, "\r", `\r`)
 }
 
-// stopAndRemove stops with §9's 5 s timeout and removes the container. An
-// already-gone container is not a failure.
-func (f *flow) stopAndRemove(id string) *failure {
-	if err := f.backend.Stop(f.ctx, id, stopTimeout); err != nil {
-		if !errors.Is(err, runtime.NotFound) {
-			return &failure{exitFailure, codeRuntimeError, fmt.Sprintf("stop container %s: %v", id, err)}
-		}
-	} else {
-		fmt.Fprintf(f.stderr, "blip: stopped container %s\n", id)
-	}
-	if err := f.backend.Remove(f.ctx, id); err != nil {
-		if !errors.Is(err, runtime.NotFound) {
-			return &failure{exitFailure, codeRuntimeError, fmt.Sprintf("remove container %s: %v", id, err)}
-		}
-	} else {
-		fmt.Fprintf(f.stderr, "blip: removed container %s\n", id)
-	}
-	return nil
-}
-
-// coldStart is §9 step 3: settings, pull, create, start, wait, state, URL.
+// coldStart is §9 step 3: status, settings, pull, create, start, wait, state.
 func (f *flow) coldStart() *failure {
+	fmt.Fprintf(f.stdout, startingFormat, statusRef(f.image))
 	if fail := f.writeSettingsOrFail(); fail != nil {
 		return fail
 	}
 	if fail := f.pull(); fail != nil {
-		return fail
-	}
-	return f.createStartWait()
-}
-
-// coldStartAfterPull is the rest of the cold start when the image has already
-// been pulled in this run: the recreate path pulls before it destroys
-// anything, so the image is verified and must not be pulled twice.
-func (f *flow) coldStartAfterPull() *failure {
-	if fail := f.writeSettingsOrFail(); fail != nil {
 		return fail
 	}
 	return f.createStartWait()
@@ -363,13 +361,12 @@ func (f *flow) writeSettingsOrFail() *failure {
 	return nil
 }
 
-// pull fetches the selected ref, once per run, forwarding progress to stderr. A
+// pull fetches the selected ref, once per run. Its chatter is discarded:
+// stdout carries lifecycle status and stderr only errors and warnings. A
 // failure — including a backend that answers nil after the caller's context
-// ended — is exit 4 pull_failed and happens before any mutation. The flow never
-// proceeds past an unsuccessful or canceled pull: a canceled caller must not be
-// followed by the stop and remove that destroy a healthy container.
+// ended — is exit 4 pull_failed and happens before any mutation.
 func (f *flow) pull() *failure {
-	if err := f.backend.Pull(f.ctx, f.image, f.stderr); err != nil {
+	if err := f.backend.Pull(f.ctx, f.image, io.Discard); err != nil {
 		return &failure{exitFailure, codePullFailed, fmt.Sprintf("pull %s: %v", f.image, err)}
 	}
 	if err := f.ctx.Err(); err != nil {
@@ -379,7 +376,8 @@ func (f *flow) pull() *failure {
 }
 
 // createStartWait is the cold start's mutation half: a fresh secret, create,
-// start, the read-back inspect, readiness, the state record and the URL line.
+// start, the read-back inspect, readiness, the state record and the started
+// summary.
 func (f *flow) createStartWait() *failure {
 	secret, err := newSecret()
 	if err != nil {
@@ -399,12 +397,10 @@ func (f *flow) createStartWait() *failure {
 		BindSource: f.settingsPath,
 		BindTarget: settingsTarget,
 	}
-	fmt.Fprintf(f.stderr, "blip: creating container %s\n", spec.Name)
 	id, err := f.backend.Create(f.ctx, spec)
 	if err != nil {
 		return &failure{exitFailure, codeStartFailed, fmt.Sprintf("create container %s: %v", spec.Name, err)}
 	}
-	fmt.Fprintf(f.stderr, "blip: starting container %s\n", id)
 	if err := f.backend.Start(f.ctx, id); err != nil {
 		// A container a failed start may have left running is stopped before
 		// it is removed, or a real daemon answers the remove with a 409 and
@@ -427,8 +423,10 @@ func (f *flow) createStartWait() *failure {
 	}
 	baseURL := managedURL(container.HostPort)
 	if !waitReady(f.ctx, baseURL) {
-		// A failed up leaves no container.
 		f.cleanup(id)
+		if err := f.ctx.Err(); err != nil {
+			return &failure{exitFailure, codeStartFailed, fmt.Sprintf("readiness check for %s was interrupted: %v", baseURL, err)}
+		}
 		return &failure{exitFailure, codeStartFailed, fmt.Sprintf("container %s never answered %s/healthz", id, baseURL)}
 	}
 
@@ -443,7 +441,7 @@ func (f *flow) createStartWait() *failure {
 		f.cleanup(id)
 		return &failure{exitState, codeSettingsWrite, fmt.Sprintf("write %s: %v", f.statePath, err)}
 	}
-	fmt.Fprintln(f.stdout, inst.URL)
+	fmt.Fprintf(f.stdout, startedFormat, inst.URL, inst.Backend, inst.ContainerID, statusRef(inst.Version))
 	return nil
 }
 
@@ -464,29 +462,31 @@ func (f *flow) cleanupCtx() (context.Context, context.CancelFunc) {
 // leave a labelled container the next up refuses as adopt_refused. A stop of a
 // never-started container is harmless.
 //
-// The remove decides whether anything is left behind, so a leftover is named
-// only when that remove fails for a reason other than NotFound: a remove that
-// succeeded, or that found the container already gone, means none survived,
-// whatever the stop did.
+// The remove decides whether anything is left behind. A zero-exit
+// anonymous-volume warning means the container itself is gone but cleanup was
+// incomplete, so it is reported as its own warning rather than as a leftover.
 func (f *flow) cleanup(id string) {
 	ctx, cancel := f.cleanupCtx()
 	defer cancel()
-	if err := f.backend.Stop(ctx, id, stopTimeout); err == nil {
-		fmt.Fprintf(f.stderr, "blip: stopped container %s\n", id)
-	}
-	if err := f.backend.Remove(ctx, id); err != nil {
-		if !errors.Is(err, runtime.NotFound) {
-			f.leftover = id
-		}
+	_ = f.backend.Stop(ctx, id, stopTimeout)
+	err := f.backend.Remove(ctx, id)
+	if err == nil {
 		return
 	}
-	fmt.Fprintf(f.stderr, "blip: removed container %s\n", id)
-	f.leftover = ""
+	var warning *runtime.VolumeWarningError
+	if errors.As(err, &warning) {
+		f.volumeWarning = fmt.Sprintf("container %s was removed but its anonymous volumes were not: %s", id, warning.Detail)
+		f.leftover = ""
+		return
+	}
+	if !errors.Is(err, runtime.NotFound) {
+		f.leftover = id
+	}
 }
 
 // writeSettings writes the embedded bytes to the settings path only when the
-// file differs; the directory is 0700 and the file 0644. The caller has
-// already stopped and removed any running container.
+// file differs; the directory is 0700 and the file 0644. It runs only on the
+// cold-start path, after any unusable record has already been refused.
 func (f *flow) writeSettings() error {
 	disk, err := os.ReadFile(f.settingsPath)
 	if err == nil && bytes.Equal(disk, settingsBytes) {
@@ -606,52 +606,27 @@ func managedURL(port int) string {
 // validPort reports whether port is one a container can publish.
 func validPort(port int) bool { return port >= 1 && port <= 65535 }
 
-// acquireLock takes the instance lock: $XDG_RUNTIME_DIR/blip/ then
-// $TMPDIR/blip-<uid>/ then /tmp/blip-<uid>/, holding it until the returned
-// lock is unlocked. There is no timeout — flock releases on process death, so
-// no stale-lock case exists — but the wait honours the caller's context: a
-// parked command retries every lockRetryInterval and returns as soon as that
-// context ends, so SIGINT/SIGTERM interrupts it.
-func acquireLock(ctx context.Context) (*flock.Flock, error) {
-	uid := strconv.Itoa(os.Getuid())
-	var dirs []string
-	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
-		dirs = append(dirs, filepath.Join(dir, "blip"))
+// acquireLock creates the managed state directory at 0700 if needed and takes
+// one nonblocking exclusive lock on the directory itself, opened read-only
+// with no create flag. The directory is the lock target: no instance.lock file
+// is ever created. A held lock returns immediately; there is no polling or
+// waiting. The caller holds the directory in place and unlocks after its last
+// managed operation.
+func acquireLock(dir string) (*flock.Flock, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("instance: create managed state directory %s: %w", dir, err)
 	}
-	if dir := os.Getenv("TMPDIR"); dir != "" {
-		dirs = append(dirs, filepath.Join(dir, "blip-"+uid))
+	lock := flock.New(dir, flock.SetFlag(os.O_RDONLY))
+	ok, err := lock.TryLock()
+	if err != nil {
+		_ = lock.Close()
+		return nil, fmt.Errorf("instance: lock managed state directory %s: %w", dir, err)
 	}
-	dirs = append(dirs, filepath.Join("/tmp", "blip-"+uid))
-
-	for _, dir := range dirs {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			continue
-		}
-		lock := flock.New(filepath.Join(dir, lockFileName))
-		ok, err := lock.TryLockContext(ctx, lockRetryInterval)
-		if err != nil {
-			// A dead caller context ends the whole acquisition: there is no
-			// point in trying the next directory.
-			if ctx.Err() != nil {
-				return nil, fmt.Errorf("instance: waiting for %s at %s was interrupted: %v; nothing was changed", lockFileName, lock.Path(), ctx.Err())
-			}
-			continue
-		}
-		if ok {
-			return lock, nil
-		}
+	if !ok {
+		_ = lock.Close()
+		return nil, fmt.Errorf("instance: managed state directory %s is locked by another blip instance command; nothing was changed", dir)
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("instance: waiting for %s was interrupted: %v; nothing was changed", lockFileName, err)
-	}
-	return nil, fmt.Errorf("instance: cannot acquire %s under any of %s", lockFileName, strings.Join(dirs, ", "))
-}
-
-// deleteState removes a state record whose container the flow confirmed gone.
-// It is best-effort: the flow is already returning a failure, and that failure
-// — not a record cleanup — is the message the caller needs.
-func (f *flow) deleteState() {
-	_ = os.Remove(f.statePath)
+	return lock, nil
 }
 
 // errorPayload is the §3 stderr object: {"error":{"code":"…","message":"…"}}.

@@ -1,15 +1,14 @@
 package cli_test
 
-// `blip instance up|down`'s CLI surface (DESIGN §3–§5, §9), frozen by job
-// 0151 from architect job 0123 task 4. The instance branch still exits
-// through the M1 stub: these cases are red until the writer lands
-// `internal/cli/instance.go`, the `InstanceBackend` injection seam and the
-// real branch in `cli.Run`.
+// `blip instance up|down`'s CLI surface (DESIGN §3–§5, §9) under M21: the
+// explicit lifecycle, plain-text status on stdout, and the fixed account-home
+// managed directory. The flag/help/routing pins survive from the earlier
+// surface jobs; the flow pins carry the M21 outcomes.
 //
-// Every flow case injects `cli.InstanceBackend` with a runtime.Fake; the one
-// `no_runtime` case deliberately leaves it nil and strips PATH, so nerdctl
-// detection finds nothing on every machine. No case may reach the machine's
-// own runtimes.
+// Every flow case injects `cli.InstanceBackend` with a runtime.Fake and isolates
+// the account-home seam; the one `no_runtime` case deliberately leaves the
+// backend nil and strips PATH, so nerdctl detection finds nothing on every
+// machine. No case may reach the machine's own managed files or runtimes.
 
 import (
 	"bytes"
@@ -49,17 +48,19 @@ func testCLIUID() string { return strconv.Itoa(os.Getuid()) }
 // testCLIContainerName is DESIGN §3.1's container name for this user.
 func testCLIContainerName() string { return "blip-searxng-" + testCLIUID() }
 
-// testCLIURL is the URL line `up` prints for a published loopback port.
+// testCLIURL is the ready URL the lifecycle summaries name for a published
+// loopback port.
 func testCLIURL(port int) string { return fmt.Sprintf("http://127.0.0.1:%d", port) }
 
-// testCLIStatePath is the isolated instance record path.
+// testCLIStatePath is the isolated instance record path: the account-home
+// fixture plus the fixed managed location, never an environment-selected path.
 func testCLIStatePath(t *testing.T) string {
 	t.Helper()
-	home := os.Getenv("XDG_STATE_HOME")
-	if home == "" {
-		t.Fatal("XDG_STATE_HOME is not isolated")
+	path, err := state.DefaultPath()
+	if err != nil {
+		t.Fatalf("resolve the isolated state path: %v", err)
 	}
-	return filepath.Join(home, "blip", "instance.json")
+	return path
 }
 
 // testCLISettingsPath is the isolated settings file path.
@@ -160,7 +161,31 @@ func testCLIHealthyBackend(t *testing.T, id string, port int) *runtime.Fake {
 	fake := &runtime.Fake{}
 	testCLISeedBlip(t, fake, id, port)
 	testCLIWriteState(t, id, port)
+	data, err := os.ReadFile(filepath.Join("..", "instance", "settings.yml"))
+	if err != nil {
+		t.Fatalf("read the embedded settings file: %v", err)
+	}
+	if err := os.WriteFile(testCLISettingsPath(t), data, 0o644); err != nil {
+		t.Fatalf("write managed settings: %v", err)
+	}
 	return fake
+}
+
+// testCLIReuseWithArgs runs a healthy fixed-path fixture through CLI routing.
+func testCLIReuseWithArgs(t *testing.T, args ...string) {
+	t.Helper()
+	testCLIIsolate(t)
+	_, port := testCLIStartHealthz(t)
+	testCLIWithBackend(t, testCLIHealthyBackend(t, "seeded-1", port))
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, args...)
+	if code != 0 || errb.Len() != 0 {
+		t.Fatalf("%v: exit %d, want 0; stderr %q, want empty", args, code, errb.String())
+	}
+	if want := "Managed SearXNG is already running: url=" + testCLIURL(port) + " backend=fake container=seeded-1 image=" + cliDefaultImage + "\n"; out.String() != want {
+		t.Fatalf("%v: stdout %q, want the already-running summary %q", args, out.String(), want)
+	}
 }
 
 // testCLIStderrError decodes the single JSON error object on stderr, wherever
@@ -203,6 +228,24 @@ func testCLIWantError(t *testing.T, got int, stdout, stderr string, exit int, co
 	}
 	if stdout != "" {
 		t.Fatalf("a failed instance command printed to stdout: %q", stdout)
+	}
+	gotCode, message := testCLIStderrError(t, stderr)
+	if gotCode != code {
+		t.Fatalf("error code %q, want %q; stderr %q", gotCode, code, stderr)
+	}
+	return message
+}
+
+// testCLIWantColdError asserts a failed cold start through the CLI: the
+// starting line is the only stdout and the single error object carries code.
+func testCLIWantColdError(t *testing.T, got int, stdout, stderr string, exit int, code string) string {
+	t.Helper()
+	if got != exit {
+		t.Fatalf("exit %d, want %d; stdout %q; stderr %q", got, exit, stdout, stderr)
+	}
+	want := "Starting managed SearXNG (image " + cliDefaultImage + ")\n"
+	if stdout != want {
+		t.Fatalf("stdout %q, want only the starting line %q", stdout, want)
 	}
 	gotCode, message := testCLIStderrError(t, stderr)
 	if gotCode != code {
@@ -371,7 +414,7 @@ func TestInstanceHelpPrintsOneMergedSection(t *testing.T) {
 		if !strings.Contains(text, "--image") {
 			t.Fatalf("%s --help does not carry the merged section's --image flag: %q", tc.name, text)
 		}
-		if !strings.Contains(text, "Stop and remove the local instance") {
+		if !strings.Contains(text, "Stop and remove the managed instance") {
 			t.Fatalf("%s --help does not carry the down sentence: %q", tc.name, text)
 		}
 		for _, other := range []string{"--limit", "--max-chars", "--probe"} {
@@ -529,35 +572,11 @@ func TestInstanceURLFlag(t *testing.T) {
 	})
 
 	t.Run("up ignores a good pre-word url", func(t *testing.T) {
-		testCLIIsolate(t)
-		_, port := testCLIStartHealthz(t)
-		fake := testCLIHealthyBackend(t, "seeded-1", port)
-		testCLIWithBackend(t, fake)
-
-		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "--url", "http://ok.example", "instance", "up")
-		if code != 0 {
-			t.Fatalf("exit %d, want 0; stderr %q", code, errb.String())
-		}
-		if out.String() != testCLIURL(port)+"\n" {
-			t.Fatalf("stdout %q, want the URL line %q", out.String(), testCLIURL(port)+"\n")
-		}
+		testCLIReuseWithArgs(t, "--url", "http://ok.example", "instance", "up")
 	})
 
 	t.Run("up ignores a good post-word url", func(t *testing.T) {
-		testCLIIsolate(t)
-		_, port := testCLIStartHealthz(t)
-		fake := testCLIHealthyBackend(t, "seeded-1", port)
-		testCLIWithBackend(t, fake)
-
-		var out, errb bytes.Buffer
-		code := runCLI(t, &out, &errb, "instance", "up", "--url", "http://ok.example")
-		if code != 0 {
-			t.Fatalf("exit %d, want 0; stderr %q", code, errb.String())
-		}
-		if out.String() != testCLIURL(port)+"\n" {
-			t.Fatalf("stdout %q, want the URL line %q", out.String(), testCLIURL(port)+"\n")
-		}
+		testCLIReuseWithArgs(t, "instance", "up", "--url", "http://ok.example")
 	})
 
 	t.Run("down validates a bad pre-word url", func(t *testing.T) {
@@ -594,8 +613,8 @@ func TestInstanceURLFlag(t *testing.T) {
 			if code != 0 {
 				t.Fatalf("%v: exit %d, want 0; stderr %q", args, code, errb.String())
 			}
-			if out.Len() != 0 {
-				t.Fatalf("%v printed to stdout: %q", args, out.String())
+			if want := "Managed SearXNG is down; image cache retained\n"; out.String() != want {
+				t.Fatalf("%v stdout %q, want the down summary %q", args, out.String(), want)
 			}
 		}
 	})
@@ -659,7 +678,7 @@ func TestInstanceErrorRegistry(t *testing.T) {
 
 		var out, errb bytes.Buffer
 		code := runCLI(t, &out, &errb, "instance", "up")
-		testCLIWantError(t, code, out.String(), errb.String(), 4, "pull_failed")
+		testCLIWantColdError(t, code, out.String(), errb.String(), 4, "pull_failed")
 	})
 
 	t.Run("start_failed", func(t *testing.T) {
@@ -670,7 +689,7 @@ func TestInstanceErrorRegistry(t *testing.T) {
 
 		var out, errb bytes.Buffer
 		code := runCLI(t, &out, &errb, "instance", "up")
-		testCLIWantError(t, code, out.String(), errb.String(), 4, "start_failed")
+		testCLIWantColdError(t, code, out.String(), errb.String(), 4, "start_failed")
 	})
 
 	t.Run("runtime_error", func(t *testing.T) {
@@ -729,13 +748,12 @@ func TestInstanceErrorRegistry(t *testing.T) {
 
 		var out, errb bytes.Buffer
 		code := runCLI(t, &out, &errb, "instance", "up")
-		testCLIWantError(t, code, out.String(), errb.String(), 5, "settings_write")
+		testCLIWantColdError(t, code, out.String(), errb.String(), 5, "settings_write")
 	})
 }
 
 // TestInstanceUpCLISuccess: up through the CLI with the fake runtime and a
-// testutil healthz — the URL line alone on stdout, pull progress and mutation
-// lines plain text on stderr.
+// testutil healthz — starting and started lines on stdout, empty stderr.
 func TestInstanceUpCLISuccess(t *testing.T) {
 	testCLIIsolate(t)
 	_, port := testCLIStartHealthz(t)
@@ -748,28 +766,22 @@ func TestInstanceUpCLISuccess(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, errb.String())
 	}
-	if out.String() != testCLIURL(port)+"\n" {
-		t.Fatalf("stdout %q, want only the URL line %q", out.String(), testCLIURL(port)+"\n")
+	inst, err := state.Load(testCLIStatePath(t))
+	if err != nil {
+		t.Fatalf("load state: %v", err)
 	}
-
-	stderr := errb.String()
-	if !strings.Contains(stderr, "Pulling "+cliDefaultImage+"\n") {
-		t.Fatalf("stderr %q lacks the fake pull progress line", stderr)
+	want := "Starting managed SearXNG (image " + cliDefaultImage + ")\n" +
+		"Managed SearXNG is running: url=" + testCLIURL(port) + " backend=fake container=" + inst.ContainerID + " image=" + cliDefaultImage + "\n"
+	if out.String() != want {
+		t.Fatalf("stdout %q, want starting then started %q", out.String(), want)
 	}
-	if !strings.Contains(stderr, "blip: creating container "+testCLIContainerName()+"\n") {
-		t.Fatalf("stderr %q lacks the plain-text create line", stderr)
-	}
-	if !strings.Contains(stderr, "blip: starting container ") {
-		t.Fatalf("stderr %q lacks the plain-text start line", stderr)
-	}
-	for _, line := range strings.Split(strings.TrimSuffix(stderr, "\n"), "\n") {
-		if strings.HasPrefix(line, "{") {
-			t.Fatalf("a successful up wrote a JSON line to stderr: %q", stderr)
-		}
+	if errb.Len() != 0 {
+		t.Fatalf("successful up wrote to stderr: %q", errb.String())
 	}
 }
 
-// TestInstanceDownCLISuccess: down through the CLI exits 0 with empty stdout.
+// TestInstanceDownCLISuccess: down through the CLI prints one summary on
+// stdout and leaves the managed directory empty but in place.
 func TestInstanceDownCLISuccess(t *testing.T) {
 	testCLIIsolate(t)
 	fake := &runtime.Fake{}
@@ -782,11 +794,17 @@ func TestInstanceDownCLISuccess(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d, want 0; stderr %q", code, errb.String())
 	}
-	if out.Len() != 0 {
-		t.Fatalf("down printed to stdout: %q", out.String())
+	if want := "Managed SearXNG is down; image cache retained\n"; out.String() != want {
+		t.Fatalf("stdout %q, want the down summary %q", out.String(), want)
+	}
+	if errb.Len() != 0 {
+		t.Fatalf("successful down wrote to stderr: %q", errb.String())
 	}
 	if _, err := os.Stat(testCLIStatePath(t)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("state file %s still exists (stat err %v)", testCLIStatePath(t), err)
+	}
+	if _, err := os.Stat(filepath.Dir(testCLIStatePath(t))); err != nil {
+		t.Fatalf("down removed the managed directory: %v", err)
 	}
 	ids, err := fake.ListByLabel(context.Background(), cliLabelOwner, testCLIUID())
 	if err != nil {
@@ -797,50 +815,47 @@ func TestInstanceDownCLISuccess(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Task 8 of architect job 0221 (DESIGN §9, revised 2026-11-28): the stale
-// record a failed up must delete, and the --url help text on both commands.
-// ---------------------------------------------------------------------------
-
-// Case 2, the CLI composition: a failed up whose recorded container is gone
-// deletes instance.json, and search in the same isolated environment — no
-// BLIP_SEARXNG_URL — then answers the honest exit-4 no_url hint instead of
-// dialling the dead URL the stale record named.
-func TestInstanceFailedUpLeavesSearchUnconfigured(t *testing.T) {
+// A stale record is a Task 1 refusal: exit 5 state_mismatch, the record kept
+// byte-for-byte, no runtime mutation and no HTTP. Search is unchanged in Task 1
+// and still resolves the readable record; Task 2 adds its managed validation.
+func TestInstanceStaleStateRefusedAndKept(t *testing.T) {
 	testCLIIsolate(t)
-	// The stale record: the backend does not know the id it names, so the
-	// failed up must not leave it behind.
-	if err := state.Save(testCLIStatePath(t), state.Instance{
+	path := testCLIStatePath(t)
+	record := state.Instance{
 		URL:         "http://127.0.0.1:1",
 		ContainerID: "gone-1",
 		Backend:     "fake",
 		Version:     cliDefaultImage,
 		StartedAt:   time.Now().UTC(),
-	}); err != nil {
+	}
+	if err := state.Save(path, record); err != nil {
 		t.Fatalf("write the stale state record: %v", err)
 	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read the stale record: %v", err)
+	}
+	_, port := testCLIStartHealthz(t)
 	fake := &runtime.Fake{}
-	fake.Fail("pull", errors.New("registry unreachable"))
+	fake.Publish(port)
 	testCLIWithBackend(t, fake)
 
 	var out, errb bytes.Buffer
 	code := runCLI(t, &out, &errb, "instance", "up")
-	testCLIWantError(t, code, out.String(), errb.String(), 4, "pull_failed")
-
-	if _, err := os.Stat(testCLIStatePath(t)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("state file %s survived a failed up whose recorded container is gone (stat err %v); search would resolve its dead URL", testCLIStatePath(t), err)
-	}
-
-	// No BLIP_SEARXNG_URL (isolate scrubbed it) and no record: nothing is
-	// configured, so search must say so rather than dial a dead URL.
-	var searchOut, searchErr bytes.Buffer
-	searchCode := runCLI(t, &searchOut, &searchErr, "search", "test", "query")
-	message := testCLIWantError(t, searchCode, searchOut.String(), searchErr.String(), 4, "no_url")
-	for _, want := range []string{"no SearXNG instance configured", "BLIP_SEARXNG_URL", "blip instance up"} {
+	message := testCLIWantError(t, code, out.String(), errb.String(), 5, "state_mismatch")
+	for _, want := range []string{"blip instance down", "blip instance up"} {
 		if !strings.Contains(message, want) {
-			t.Fatalf("no_url message %q does not carry the hint's %q", message, want)
+			t.Fatalf("state_mismatch message %q does not carry %q", message, want)
 		}
 	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("the refused up removed the state record: %v", err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("the refused up rewrote the record: %q, want %q", after, before)
+	}
+	testCLIWantNoMutations(t, fake)
 }
 
 // Case 6: both commands' help text describes --url as validated and not used
@@ -884,41 +899,38 @@ func TestInstanceURLFlagHelpSaysValidatedNotUsed(t *testing.T) {
 	}
 }
 
-// The instance section's facts, frozen by job 0295 (task 2 of
-// work/0287-agent-help.architect/job.md): `up` prints only the URL line to
-// stdout (the `SEARXNG_URL=$(blip instance up)` substitution), progress and
-// warnings on stderr; `down` is best-effort and prints nothing on stdout;
-// `--image`; and the exit codes. One row per fact; see helpFactCase.
-// Measured at this base: the --image row is already carried by the merged
-// section task 1 moved in (green, regression pin); the up/stdout, down and
-// exit-code rows redden — the section never names the streams, the
-// substitution form, best-effort down, or its exit codes.
+// The instance section's M21 facts: explicit refresh (`down` then `up`),
+// plain-text lifecycle status on stdout with warnings/errors on stderr, the
+// fixed account-home state path, the directory lock and the cleanup scope. No
+// bare-URL substitution example survives.
 func TestInstanceHelpContent(t *testing.T) {
 	isolate(t)
 	args := []string{"instance", "--help"}
 	runHelpFactCases(t, []helpFactCase{
 		{
-			name: "up prints only the URL line",
-			args: args,
-			want: []string{"stdout", "stderr", "warnings"},
-			wantAny: [][]string{
-				{"SEARXNG_URL=$(blip instance up)", "SEARXNG_URL=$(blip instance", "$(blip instance up)"},
-				{"progress", "status lines"},
-			},
+			name:    "lifecycle status streams",
+			args:    args,
+			want:    []string{"stdout", "stderr", "warnings", "status"},
+			regexps: []string{`(?i)lifecycle status[^.]{0,120}stdout`},
 		},
 		{
-			// Tightened by job 0298 from review 0297: "best-effort" alone used
-			// to satisfy this row, and "stdout" could come from up's URL-line
-			// sentence. The regexp keeps down, best-effort and the
-			// nothing-on-stdout fact in one sentence: it cannot cross a period,
-			// and down's usage line reaches up's stdout only across the period
-			// after "print its URL.". Deleting "and nothing is printed on
-			// stdout" reddens the row.
-			name: "down is best-effort",
+			name:    "explicit refresh",
+			args:    args,
+			want:    []string{"down", "up"},
+			regexps: []string{`(?i)refresh[^.]{0,120}down[^.]{0,120}up`},
+		},
+		{
+			name: "fixed managed path",
 			args: args,
-			want: []string{"down", "stdout"},
-			regexps: []string{
-				`(?i)down[^.]{0,240}best-effort[^.]{0,240}((nothing|no output)[^.]{0,120}stdout|stdout[^.]{0,120}(nothing|no output))`,
+			want: []string{"~/.local/state/blip/"},
+		},
+		{
+			name: "directory lock and cleanup scope",
+			args: args,
+			want: []string{"lock", "image cache"},
+			wantAny: [][]string{
+				{"anonymous volumes", "volumes"},
+				{"settings.yml", "generated state", "generated files"},
 			},
 		},
 		{
@@ -932,6 +944,9 @@ func TestInstanceHelpContent(t *testing.T) {
 			codes: []string{"0", "4", "5"},
 		},
 	})
+	if text := runHelp(t, args...); strings.Contains(text, "SEARXNG_URL=$(blip instance up)") {
+		t.Fatalf("instance help still carries the removed URL-only substitution example: %q", text)
+	}
 }
 
 // TestInstanceHelpRoutingByteIdentity pins the pre-word --help routing for the

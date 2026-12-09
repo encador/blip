@@ -1,8 +1,9 @@
-// `blip instance down` (DESIGN §9): the universal cleaner. It holds the same
-// blocking instance lock as `up`, reads the state record best-effort, stops
-// and removes the container it names, deletes the record and then always
-// sweeps every container carrying the owner label, so a crashed run leaves
-// nothing behind. "Already gone" is success at every step.
+// `blip instance down` (DESIGN §9): the attributable cleaner. It holds the
+// same fail-fast directory lock as `up`, removes only current-user
+// Blip-labelled containers with `rm --volumes`, deletes Blip-generated files
+// and keeps the locked directory itself. "Already gone" is success at every
+// step; the first real failure is reported once after every safe step was
+// attempted.
 
 package instance
 
@@ -13,7 +14,9 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/encador/blip/internal/runtime"
 	"github.com/encador/blip/internal/state"
@@ -25,114 +28,162 @@ type DownOptions struct {
 	Backend runtime.Backend
 }
 
-// Down stops and removes the local instance, deletes its state record and
-// sweeps labelled leftovers, returning the process exit code. stdout stays
-// empty; one plain-text line per mutation goes to stderr, in `up`'s wording.
+// Down stops and removes the managed instance's owned containers, removes
+// Blip-generated state files and emits one plain-text summary on complete
+// success. On failure stdout stays empty and stderr carries the first failure
+// once. The managed directory remains in place with its inode untouched.
 func Down(ctx context.Context, opts DownOptions, stdout, stderr io.Writer) int {
-	lock, err := acquireLock(ctx)
+	statePath, err := state.DefaultPath()
+	if err != nil {
+		return failAs(stderr, exitFailure, codeRuntimeError, err.Error())
+	}
+	lock, err := acquireLock(filepath.Dir(statePath))
 	if err != nil {
 		return failAs(stderr, exitFailure, codeRuntimeError, err.Error())
 	}
 	defer func() { _ = lock.Unlock() }()
 
 	backend := opts.Backend
+	var detectErr error
 	if backend == nil {
-		backend, err = runtime.Detect()
-		if err != nil {
-			return failAs(stderr, exitFailure, codeNoRuntime, err.Error())
-		}
+		backend, detectErr = runtime.Detect()
 	}
 
-	statePath, err := state.DefaultPath()
-	if err != nil {
-		return failAs(stderr, exitFailure, codeRuntimeError, err.Error())
-	}
-
-	f := &downFlow{flow: &flow{
+	f := downFlow{
 		ctx:       ctx,
 		backend:   backend,
 		owner:     strconv.Itoa(os.Getuid()),
 		statePath: statePath,
-		stderr:    stderr,
-	}}
-	return f.run()
+	}
+	if detectErr != nil {
+		f.first = &failure{exitFailure, codeNoRuntime, detectErr.Error()}
+	} else {
+		f.removeContainers()
+	}
+	// File cleanup is safe even when runtime operations fail or never ran.
+	f.removeGeneratedFiles()
+
+	if f.first != nil {
+		code := f.first.render(stderr)
+		for _, warning := range f.laterWarnings {
+			fmt.Fprintf(stderr, "blip: %s\n", warning)
+		}
+		return code
+	}
+	fmt.Fprint(stdout, downFormat)
+	return exitOK
 }
 
-// downFlow is one Down run. It embeds Up's flow for the shared backend, owner,
-// state path and stderr, and uses only the fields the cleaner needs.
 type downFlow struct {
-	*flow
+	ctx           context.Context
+	backend       runtime.Backend
+	owner         string
+	statePath     string
+	first         *failure
+	laterWarnings []string
 }
 
-// stopAndRemoveBestEffort is §9's stop-then-remove for one container, with
-// down's best-effort contract: a failed stop does not skip the remove, and the
-// first failure is returned only after both were attempted. The 5 s timeout,
-// the NotFound tolerance and the plain-text action lines are the ones
-// f.stopAndRemove uses; Up's helper itself is left untouched, because its call
-// sites abort the whole flow rather than sweeping on.
-func (f *downFlow) stopAndRemoveBestEffort(id string) *failure {
-	var first *failure
-	if err := f.backend.Stop(f.ctx, id, stopTimeout); err != nil {
-		if !errors.Is(err, runtime.NotFound) {
-			first = &failure{exitFailure, codeRuntimeError, fmt.Sprintf("stop container %s: %v", id, err)}
-		}
-	} else {
-		fmt.Fprintf(f.stderr, "blip: stopped container %s\n", id)
+func (f *downFlow) remember(format string, args ...any) {
+	if f.first == nil {
+		f.first = &failure{exitFailure, codeRuntimeError, fmt.Sprintf(format, args...)}
 	}
-	if err := f.backend.Remove(f.ctx, id); err != nil {
-		if !errors.Is(err, runtime.NotFound) && first == nil {
-			first = &failure{exitFailure, codeRuntimeError, fmt.Sprintf("remove container %s: %v", id, err)}
-		}
-	} else {
-		fmt.Fprintf(f.stderr, "blip: removed container %s\n", id)
-	}
-	return first
 }
 
-// run is §9's down sequence: the recorded container, the state file, then the
-// label sweep. The state read is best-effort and "already gone" is success
-// everywhere, because down is the cleaner of last resort.
-//
-// Every step is attempted even when an earlier one fails: a failure on the
-// recorded container must not strand its record or the labelled leftovers, and
-// a failure on one labelled container must not skip the rest. The first
-// failure is remembered and reported once, after everything has been tried.
-func (f *downFlow) run() int {
-	var first *failure
-
-	// A malformed, incomplete or unreadable record must not stop the cleanup
-	// it exists to describe: every read or parse error is ignored here.
-	if inst, err := state.Load(f.statePath); err == nil && inst.ContainerID != "" {
-		if fail := f.stopAndRemoveBestEffort(inst.ContainerID); fail != nil && first == nil {
-			first = fail
-		}
+func (f *downFlow) removeContainers() {
+	// The recorded container is an independent cleanup opportunity even if
+	// listing fails. The record suggests an ID but never confers ownership.
+	attempted := make(map[string]bool)
+	if inst, err := loadManagedRecord(f.statePath); err == nil && inst.ContainerID != "" {
+		f.removeOwned(inst.ContainerID, attempted)
 	}
-
-	// The record goes regardless of what the read found; an already-absent
-	// file is not a failure, any other remove failure is.
-	if err := os.Remove(f.statePath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		if first == nil {
-			first = &failure{exitFailure, codeRuntimeError, fmt.Sprintf("remove %s: %v", f.statePath, err)}
-		}
-	}
-
-	// The sweep always runs, even without a record: a crashed run may have
-	// left a labelled container behind, and that is what the label is for.
 	labelled, err := f.backend.ListByLabel(f.ctx, ownerLabel, f.owner)
 	if err != nil {
-		if first == nil {
-			first = &failure{exitFailure, codeRuntimeError, fmt.Sprintf("list containers labelled %s=%s: %v", ownerLabel, f.owner, err)}
-		}
-	} else {
-		for _, id := range labelled {
-			if fail := f.stopAndRemoveBestEffort(id); fail != nil && first == nil {
-				first = fail
-			}
-		}
+		f.remember("list containers labelled %s=%s: %v", ownerLabel, f.owner, err)
+		return
 	}
+	for _, id := range labelled {
+		f.removeOwned(id, attempted)
+	}
+}
 
-	if first != nil {
-		return first.render(f.stderr)
+func (f *downFlow) removeOwned(id string, attempted map[string]bool) {
+	// Inspect to verify ownership and resolve short IDs before mutation.
+	container, err := f.backend.Inspect(f.ctx, id)
+	if err != nil {
+		if !errors.Is(err, runtime.NotFound) {
+			f.remember("inspect container %s: %v", id, err)
+		}
+		return
 	}
-	return exitOK
+	if container.Labels[ownerLabel] != f.owner {
+		return
+	}
+	if container.ID == "" || !sameContainer(id, container.ID) {
+		f.remember("cannot verify container %s: runtime returned ID %q", id, container.ID)
+		return
+	}
+	id = container.ID
+	if attempted[id] {
+		return
+	}
+	attempted[id] = true
+	if err := f.backend.Stop(f.ctx, id, stopTimeout); err != nil && !errors.Is(err, runtime.NotFound) {
+		f.remember("stop container %s: %v", id, err)
+	}
+	if err := f.backend.Remove(f.ctx, id); err != nil && !errors.Is(err, runtime.NotFound) {
+		var warning *runtime.VolumeWarningError
+		if errors.As(err, &warning) {
+			message := fmt.Sprintf("container %s was removed but its anonymous volumes were not: %s", id, warning.Detail)
+			if f.first == nil {
+				f.remember("%s", message)
+			} else {
+				f.laterWarnings = append(f.laterWarnings, message)
+			}
+			return
+		}
+		f.remember("remove container %s: %v", id, err)
+	}
+}
+
+// removeGeneratedFiles deletes instance.json, settings.yml and stale atomic
+// save temporaries matching the state package's `.instance-<digits>.json`
+// names. Unrelated files stay, the directory stays, and every removal is
+// attempted even after an earlier one failed.
+func (f *downFlow) removeGeneratedFiles() {
+	remove := func(path string) {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			f.remember("remove %s: %v", path, err)
+		}
+	}
+	dir := filepath.Dir(f.statePath)
+	remove(f.statePath)
+	remove(filepath.Join(dir, settingsFileName))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		f.remember("read %s: %v", dir, err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && generatedStateTemp(entry.Name()) {
+			remove(filepath.Join(dir, entry.Name()))
+		}
+	}
+}
+
+// generatedStateTemp reports whether name is one of state.Save's atomic
+// temporaries: `.instance-<digits>.json`. A look-alike such as
+// `.instance-ab.json` is unrelated and stays.
+func generatedStateTemp(name string) bool {
+	if !strings.HasPrefix(name, ".instance-") || !strings.HasSuffix(name, ".json") {
+		return false
+	}
+	digits := strings.TrimSuffix(strings.TrimPrefix(name, ".instance-"), ".json")
+	if digits == "" {
+		return false
+	}
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }

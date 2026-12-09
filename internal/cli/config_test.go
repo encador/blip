@@ -8,15 +8,13 @@ import (
 	"testing"
 )
 
-// isolateConfigEnv clears the instance-URL environment variables and points
-// XDG_STATE_HOME at a per-test directory with no instance.json.
+// isolateConfigEnv clears the instance-URL environment variables and returns
+// the disposable managed directory: the account-home fixture's fixed
+// ~/.local/state/blip, never an environment-selected path.
 func isolateConfigEnv(t *testing.T) string {
 	t.Helper()
-	t.Setenv("BLIP_SEARXNG_URL", "")
-	t.Setenv("SEARXNG_URL", "")
-	dir := t.TempDir()
-	t.Setenv("XDG_STATE_HOME", dir)
-	return dir
+	isolate(t)
+	return filepath.Dir(testCLIStatePath(t))
 }
 
 // TestSearchWithoutURLExits4WithHint pins the durable M1 wiring: a command
@@ -50,10 +48,10 @@ func TestSearchWithoutURLExits4WithHint(t *testing.T) {
 // into a different error: resolution ignores it and stays exit 4.
 func TestSearchWithMalformedStateExits4WithHint(t *testing.T) {
 	dir := isolateConfigEnv(t)
-	if err := os.MkdirAll(filepath.Join(dir, "blip"), 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "blip", "instance.json"), []byte("garbage"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "instance.json"), []byte("garbage"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -130,7 +128,7 @@ func TestDoctorWithoutURLExits4WithHint(t *testing.T) {
 
 func TestDirectoryStateExits4WithHint(t *testing.T) {
 	dir := isolateConfigEnv(t)
-	if err := os.MkdirAll(filepath.Join(dir, "blip", "instance.json"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "instance.json"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 

@@ -2,8 +2,10 @@ package state_test
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -180,5 +182,60 @@ func TestSaveCreatesParentDirectories(t *testing.T) {
 	}
 	if _, err := state.Load(path); err != nil {
 		t.Fatalf("Load after Save: %v", err)
+	}
+}
+
+// DefaultPath is the fixed account-home location for the current UID. The
+// environment variables that used to select it are decoys here: HOME and every
+// XDG/TMP variable name a different directory, and the account-home seam is the
+// only source.
+func TestDefaultPathUsesAccountHome(t *testing.T) {
+	home := t.TempDir()
+	other := t.TempDir()
+	for _, name := range []string{"HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TMPDIR"} {
+		t.Setenv(name, other)
+	}
+	old := state.LookupAccountHome
+	state.LookupAccountHome = func(uid string) (string, error) {
+		if uid != strconv.Itoa(os.Getuid()) {
+			t.Fatalf("account lookup uid %q, want %q", uid, strconv.Itoa(os.Getuid()))
+		}
+		return home, nil
+	}
+	t.Cleanup(func() { state.LookupAccountHome = old })
+
+	path, err := state.DefaultPath()
+	if err != nil {
+		t.Fatalf("DefaultPath: %v", err)
+	}
+	want := filepath.Join(home, ".local", "state", "blip", "instance.json")
+	if path != want {
+		t.Fatalf("DefaultPath %q, want %q", path, want)
+	}
+	if strings.Contains(path, other) {
+		t.Fatalf("DefaultPath %q selected an environment directory", path)
+	}
+}
+
+// An account lookup failure is an error; there is no environment fallback and
+// no guessed home.
+func TestDefaultPathAccountLookupFailure(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	old := state.LookupAccountHome
+	state.LookupAccountHome = func(string) (string, error) {
+		return "", errors.New("account lookup failed")
+	}
+	t.Cleanup(func() { state.LookupAccountHome = old })
+
+	path, err := state.DefaultPath()
+	if err == nil {
+		t.Fatalf("DefaultPath returned %q with nil error, want an account-lookup error", path)
+	}
+	if !strings.Contains(err.Error(), "account lookup failed") {
+		t.Fatalf("DefaultPath error %q does not carry the lookup failure", err)
+	}
+	if path != "" {
+		t.Fatalf("DefaultPath returned environment path %q after a lookup failure", path)
 	}
 }

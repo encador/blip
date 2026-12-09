@@ -641,7 +641,9 @@ SELinux (see DECISIONS, 2026-11-27).
 **State directory and lock.** Resolve the home of the OS account for the
 UID used in `com.blip.searxng`. Do not take it from `HOME`, `XDG_STATE_HOME`,
 `XDG_RUNTIME_DIR`, or `TMPDIR`, and do not fall back on account lookup failure.
-There is no automatic migration or cleanup of old paths. Both lifecycle
+The Linux managed build uses the local `/etc/passwd` account entry and
+requires an absolute home; an NSS-only account without a local entry is
+unresolved. There is no automatic migration or cleanup of old paths. Both lifecycle
 commands create the directory at 0700 if needed and hold a nonblocking
 exclusive flock on the directory itself through the last managed operation.
 Open the lock target read-only without creating a file; never create a

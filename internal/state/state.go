@@ -1,15 +1,18 @@
 package state
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 )
 
 // Instance is the on-disk record written by `blip instance up`
-// ($XDG_STATE_HOME/blip/instance.json).
+// (~/.local/state/blip/instance.json, from the account home).
 type Instance struct {
 	URL         string    `json:"url"`
 	ContainerID string    `json:"container_id"`
@@ -70,16 +73,50 @@ func Save(path string, inst Instance) error {
 	return nil
 }
 
-// DefaultPath returns the instance record path:
-// $XDG_STATE_HOME/blip/instance.json, falling back to
-// ~/.local/state/blip/instance.json when XDG_STATE_HOME is unset.
-func DefaultPath() (string, error) {
-	if dir := os.Getenv("XDG_STATE_HOME"); dir != "" {
-		return filepath.Join(dir, "blip", "instance.json"), nil
-	}
-	home, err := os.UserHomeDir()
+// LookupAccountHome returns the home directory of the OS account named by
+// uid. It is a variable so tests can point the managed path at a disposable
+// account-home fixture; production always resolves the account of the same
+// UID the ownership label records.
+var LookupAccountHome = lookupAccountHome
+
+// lookupAccountHome reads the Linux local account database directly. In the
+// project's cgo-disabled build, os/user.LookupId can synthesize a current
+// account from $USER and $HOME after a failed database lookup.
+func lookupAccountHome(uid string) (string, error) {
+	f, err := os.Open("/etc/passwd")
 	if err != nil {
-		return "", fmt.Errorf("state: locate home directory: %w", err)
+		return "", err
+	}
+	defer f.Close()
+	s := bufio.NewScanner(f)
+	for s.Scan() {
+		line := s.Text()
+		if strings.HasPrefix(line, "#") || strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-") {
+			continue
+		}
+		fields := strings.SplitN(line, ":", 7)
+		if len(fields) != 7 || fields[2] != uid {
+			continue
+		}
+		if !filepath.IsAbs(fields[5]) {
+			return "", fmt.Errorf("state: account %s has no absolute home directory", uid)
+		}
+		return fields[5], nil
+	}
+	if err := s.Err(); err != nil {
+		return "", err
+	}
+	return "", fmt.Errorf("state: account %s not found in /etc/passwd", uid)
+}
+
+// DefaultPath returns the instance record path:
+// ~/.local/state/blip/instance.json, where home comes from the OS account for
+// the current UID. There is no environment-selected fallback: a lookup
+// failure is an error, not a guessed path.
+func DefaultPath() (string, error) {
+	home, err := LookupAccountHome(strconv.Itoa(os.Getuid()))
+	if err != nil {
+		return "", fmt.Errorf("state: locate account home: %w", err)
 	}
 	return filepath.Join(home, ".local", "state", "blip", "instance.json"), nil
 }

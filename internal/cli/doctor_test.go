@@ -63,14 +63,14 @@ func doctorRecord(t *testing.T, url string) string {
 		`","started_at":` + doctorStartedAt + `}`
 }
 
-// writeDoctorState writes body at <dir>/blip/instance.json, the path the
-// isolated XDG_STATE_HOME makes state.DefaultPath return.
+// writeDoctorState writes body at <dir>/instance.json, where dir is the
+// isolated account-home fixture's fixed managed directory.
 func writeDoctorState(t *testing.T, dir, body string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Join(dir, "blip"), 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("create state dir: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "blip", "instance.json"), []byte(body), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "instance.json"), []byte(body), 0o600); err != nil {
 		t.Fatalf("write state file: %v", err)
 	}
 }

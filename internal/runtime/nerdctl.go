@@ -172,12 +172,47 @@ func (b *nerdctlBackend) Stop(ctx context.Context, id string, seconds int) error
 	return notFoundError("stop "+id, result, err)
 }
 
-// Remove deletes the container. A missing container wraps NotFound, so the
-// caller's already-gone-tolerance is errors.Is(NotFound) rather than string
-// matching; the caller decides whether that is success for `down`.
+// VolumeWarningError is nerdctl's zero-exit report that the container went
+// but its anonymous volumes did not. Remove returns it as an error so no
+// caller can mistake the incomplete cleanup for a clean success; its type lets
+// `down` avoid repeating a warning it already reported as the first failure.
+type VolumeWarningError struct {
+	Op     string
+	Detail string
+}
+
+// Error renders the warning as an ordinary runtime error line.
+func (e *VolumeWarningError) Error() string {
+	return fmt.Sprintf("runtime: nerdctl %s: %s", e.Op, e.Detail)
+}
+
+// Remove deletes the container and its associated anonymous volumes with
+// per-container `rm --volumes` (never a volume prune). A missing container
+// wraps NotFound, so the caller's already-gone-tolerance is
+// errors.Is(NotFound) rather than string matching; the caller decides whether
+// that is success for `down`. A zero-exit warning that the anonymous-volume
+// removal failed is VolumeWarningError, not success.
 func (b *nerdctlBackend) Remove(ctx context.Context, id string) error {
-	result, err := invokeNerdctl(ctx, "rm "+id, "rm", id)
-	return notFoundError("rm "+id, result, err)
+	result, err := invokeNerdctl(ctx, "rm "+id, "rm", "--volumes", id)
+	if err != nil {
+		return notFoundError("rm "+id, result, err)
+	}
+	if detail := anonymousVolumeWarning(result.stderr); detail != "" {
+		return &VolumeWarningError{Op: "rm " + id, Detail: detail}
+	}
+	return nil
+}
+
+// anonymousVolumeWarning keeps only nerdctl's volume-cleanup diagnostic,
+// not unrelated output from a successful container removal.
+func anonymousVolumeWarning(stderr string) string {
+	var warnings []string
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.Contains(strings.ToLower(line), "failed to remove anonymous volume") {
+			warnings = append(warnings, strings.TrimSpace(line))
+		}
+	}
+	return strings.Join(warnings, "; ")
 }
 
 // nerdctlResult is one invocation's captured answer. exitCode is -1 when the
