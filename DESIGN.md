@@ -25,8 +25,9 @@ deferred rather than rejected.
 ## 1. Platform scope
 
 - v1's contract — tests and acceptance — targets **Linux**.
-- `search`, `read` and `doctor` are pure Go with no platform-specific
-  behaviour and are expected to work on macOS/Windows without being gated.
+- `read` and user-managed `search` and `doctor` are pure Go and are expected
+  to work on macOS/Windows without being gated. Managed `search` and `doctor`
+  use the managed runtime's read-only validation (§9).
 - `instance up|down` is **Linux-only in v1**; container-runtime detection on
   Windows is untested and deferred (§13).
 
@@ -35,7 +36,7 @@ deferred rather than rejected.
 ```
 agent ──exec──> blip (one short-lived process)
                   │
-                  ├─ config: --url | BLIP_SEARXNG_URL | instance.json
+                  ├─ config: --url | env | validated managed state
                   └─ HTTP/1.1 + JSON ──> SearXNG
                                          (user's instance, or 127.0.0.1:<port>)
 ```
@@ -47,8 +48,8 @@ agent ──exec──> blip (one short-lived process)
 | `internal/search` | SearXNG client: `/search`, `/config`, `/healthz`; param mapping, response verification, sanitising |
 | `internal/read` | one-shot page fetch + extraction; document model and views; no store |
 | `internal/runtime` | the nerdctl container backend, detection, fake for tests |
-| `internal/instance` | `up`/`down`: settings provisioning, port, readiness, labels, lock |
-| `internal/config` | precedence: flag → env → state → error |
+| `internal/instance` | managed lifecycle and read-only state/container validation |
+| `internal/config` | URL precedence and override source |
 | `internal/state` | `instance.json` read/write (atomic, 0600) |
 | `internal/egress` | `http.Client` whose dialer enforces the host allowlist for that call |
 | `internal/build` | version/commit/date from ldflags |
@@ -94,14 +95,13 @@ returns a payload, stdout carries it as a single-line JSON value,
 regardless of whether stdout is a terminal or a pipe. Exceptions,
 always text, never JSON:
 
-- `instance up` prints **only the URL line** to stdout (progress and
-  warnings are text on stderr), so `SEARXNG_URL=$(blip instance up)`
-  works;
+- `instance up` and `instance down` print normal lifecycle status to stdout
+  (§9), not a bare URL or a script mode;
 - `--urls` always prints one URL per line;
 - `--help`/`--version` are always text.
 
-stdout carries only the payload. stderr carries hints, warnings and
-errors — errors always as a single-line object of the shape
+stdout carries only the payload or the specified text output. stderr carries
+hints, warnings and errors — errors always as a single-line object of the shape
 `{"error":{"code":"…","message":"…"}}`, warnings always as plain
 text lines; the mode does not exist. CLI-level error codes in v1:
 `unknown_command` (the message names the word and suggests
@@ -115,17 +115,18 @@ defaults — and is always text.
 
 Nothing ever prompts.
 
-Only `instance up` and `instance down` mutate anything (the container,
-`instance.json` and `settings.yml`). `search` and `read` are pure request/response: no cache, no
-history, nothing to purge.
+Only `instance up` and `instance down` mutate managed resources. `search`,
+`doctor` and `read` do not create or change managed files or containers.
+There is no query cache or history.
 
 ### 3.1 Names
 
 | thing | value |
 |---|---|
-| state file | `$XDG_STATE_HOME/blip/instance.json` — `{url, container_id, backend, version, started_at}`; `version` is the selected image ref, also carried by `com.blip.image` |
-| locks | `$XDG_RUNTIME_DIR/blip/instance.lock` (fallback `$TMPDIR/blip-$UID/`) |
-| settings file | `$XDG_STATE_HOME/blip/settings.yml` — embedded bytes, written by blip, never parsed |
+| managed directory | `~/.local/state/blip/` — home from the OS account of the UID in the ownership label, not from environment variables |
+| state file | `instance.json` in the managed directory — `{url, container_id, backend, version, started_at}`; `version` is the selected image ref, also carried by `com.blip.image` |
+| lock | nonblocking exclusive `flock` on the managed directory itself; no lockfile |
+| settings file | `settings.yml` in the managed directory — embedded bytes, written by blip, never parsed |
 | container | name `blip-searxng-<uid>`; labels `com.blip.searxng=<uid>`, `com.blip.settings-sha256`, `com.blip.image` |
 | env | `BLIP_SEARXNG_URL` (accepted alias: `SEARXNG_URL`) |
 
@@ -134,17 +135,19 @@ history, nothing to purge.
 1. `--url` flag
 2. `BLIP_SEARXNG_URL` env (alias `SEARXNG_URL`; when both are set,
    `BLIP_SEARXNG_URL` wins)
-3. `instance.json` from a previous `blip instance up`
-4. exit `4`, with a hint naming both fixes (set `BLIP_SEARXNG_URL`, or run
-   `blip instance up`)
+3. Managed state from a previous `blip instance up`, validated per §9
+4. When there is neither an override nor a record nor a positively
+   identified orphan, exit `4` with the `no_url` hint (set
+   `BLIP_SEARXNG_URL` or run `blip instance up`). A missing runtime to
+   check for an orphan does not change the hint; a backend query failure
+   is not evidence of an orphan.
 
-A `--url` that was passed — even empty — must parse as an http(s) URL with
-a non-empty host; anything else (empty, hostless, port-only, scheme-less)
-is exit 2 `invalid_flag`. A bad passed `--url` never falls through to env
-or state: a silent destination change is the one behaviour blip must not
-have. An unreadable or malformed `instance.json` is ignored for resolution
-(the exit-4 hint stands); surfacing state inconsistencies is `doctor`'s
-job (§8).
+A passed `--url` must be an HTTP(S) URL with a non-empty host; an empty,
+hostless, port-only, or scheme-less value is exit `2` `invalid_flag` and
+never falls through. Flag and env URLs are user-managed by source, even
+when their text matches the saved URL. They bypass container and settings
+validation and do not cause managed writes. Doctor retains its file-only
+state diagnostic on that route (§8). `read` is independent.
 
 ## 5. Exit codes
 
@@ -153,7 +156,7 @@ job (§8).
 | 0 | success (for multi-URL `read`: at least one URL produced content) |
 | 2 | bad arguments: bad flag or value, query ≥ 500 chars, blocked target, combined `read` view flags, `!!` external bang |
 | 3 | no results / no extractable content (distinct from failure) |
-| 4 | target unavailable: instance unreachable, no URL configured, container failed to start, fetch failed |
+| 4 | target or runtime unavailable: no URL configured, instance unreachable, runtime/lock failure, container failed to start, fetch failed |
 | 5 | upstream or policy error: search returned HTTP 403, response too large, blocked redirect, unsupported media type, settings write failure, state inconsistency |
 | 7 | multi-URL `read` in which no URL produced content (per-URL codes are in the JSON) |
 
@@ -196,6 +199,13 @@ token with a `!` or `:` prefix, that bang was not consumed and was searched as
 literal text. Those tokens are reported in `unknown_bangs` and on stderr — a
 warning, not an error, because a literal `!important` in a CSS query is
 legitimate.
+
+After argument validation, a managed search uses §9's read-only structural
+check. Confirmed invalid state returns exit `5` `state_mismatch` with the
+reason and `blip instance down` then `blip instance up` recovery hint. If the
+runtime cannot verify a present record, return exit `4` (`no_runtime` or
+`runtime_error`). Both return one JSON error on stderr, no payload and no
+SearXNG request. A valid managed search adds no readiness HTTP request.
 
 One `GET <base>/search?q=<query>&format=json[&time_range=…]` per invocation;
 the query is forwarded verbatim apart from percent-encoding. Timeouts: dial
@@ -497,8 +507,9 @@ blip doctor [--probe] [--engines a,b] [--all-engines]
 **Default (no engine probes):** report the resolved URL **and its source**
 (`flag|env|state`) and the `instance.json` contents (five keys: `url`,
 `container_id`, `backend`, `version`, `started_at`; no port field). If the
-resolved URL is usable, request `/healthz` to check reachability. There is
-no engine traffic.
+resolved URL is usable, request `/healthz` to check reachability. On the
+managed route this requires passing §9's structural validation first;
+there is no extra readiness request. There is no engine traffic.
 
 **The findings are the payload** (pinned 2026-11-25, DECISIONS): doctor
 writes its single-line JSON diagnosis to stdout, including unreachable
@@ -511,20 +522,24 @@ the shared `no_url` hint on stderr.
 `ok` is `reachable ∧ problems empty ∧ (with --probe) every probed engine
 ok`. Exit: `0` healthy; `4` if an attempted reachability check failed — it
 wins over problems, and the payload carries both; `5` for problems or a
-failed engine otherwise; `2` for argument errors. M15's live acceptance
+failed engine otherwise, except `runtime.unavailable` on an unverified
+managed record is exit `4`; `2` for argument errors. M15's live acceptance
 budget is ≤ 25 s for a named probe of the five core managed engines below.
 A default probe still checks all seven enabled engines and can exit `5`
 if DuckDuckGo or Brave fails. For comparison, M8's previous 11-engine set
 took 4–9 s in its live measurements (2026-11-27, DECISIONS).
 
 **Problems carry call-level findings, from a closed registry** (pinned
-2026-11-25, DECISIONS): `state.invalid` — the state file exists but
-is unusable (unreadable, malformed, no url, or a url that is not a usable
-http(s) URL — v1's whole definition; container-vs-state checks are M6's);
-the state url's usability is a finding, never a dial gate: the dial
-answers the resolved base whenever that base is usable, and with the
-state url itself as the resolved base an unusable one records no request
-(pinned 2026-11-25, DECISIONS);
+2026-11-25, DECISIONS): `state.invalid` — on the managed route, confirmed
+invalid state under §9, including an orphan; return `ok:false`,
+`reachable:false`, the reason and the `down` then `up` hint, exit `5`.
+`runtime.unavailable` — a present managed record cannot be verified due to
+missing runtime or failed runtime operations; return `ok:false`,
+`reachable:false`, exit `4`. Neither makes requests even with `--probe`,
+and both preserve any usable record and resolved URL/source. For flag or
+env URLs, `state.invalid` remains a file-only finding (unreadable,
+malformed, no URL, or unusable HTTP(S) URL); it does not gate the dial and
+there is no managed-runtime finding on that route.
 `config.unreadable` — with `--probe`, `/config` is not a usable
 response: non-2xx, undecodable, or without `engines` as a non-null
 array (the probe candidates — the M2 `results`-key precedent, pinned
@@ -623,110 +638,91 @@ kept nerdctl, the only runtime that passed live checks. Podman's socket
 was off by default, and its settings bind mount was unreadable under
 SELinux (see DECISIONS, 2026-11-27).
 
-`up` is synchronous and single-run. It reuses a healthy instance when the
-selected image ref and settings labels match. A mutable tag moving upstream
-is not a reason to replace a healthy instance.
+**State directory and lock.** Resolve the home of the OS account for the
+UID used in `com.blip.searxng`. Do not take it from `HOME`, `XDG_STATE_HOME`,
+`XDG_RUNTIME_DIR`, or `TMPDIR`, and do not fall back on account lookup failure.
+There is no automatic migration or cleanup of old paths. Both lifecycle
+commands create the directory at 0700 if needed and hold a nonblocking
+exclusive flock on the directory itself through the last managed operation.
+Open the lock target read-only without creating a file; never create a
+lockfile, remove or replace the directory. Contention fails immediately with
+exit `4` `runtime_error` naming the contention, empty stdout, no progress,
+runtime operations or managed file writes. Other lock failures are also exit
+`4`. Managed requests use the same path but do not create or lock it.
 
-1. `flock` `instance.lock`.
-2. Detect the runtime (below), read `instance.json`, resolve the container:
-   - no state file, no labelled container → cold start;
-   - no state file but a labelled container exists → exit `5`: `up` never
-     adopts a container whose provenance it cannot verify (run `down`, which
-     sweeps the label, then `up`);
-   - state and container disagree (the recorded backend is not the
-     runtime in effect — 2026-11-28, DECISIONS; recorded backend cannot inspect the
-     recorded id; id resolves to a container without our label; a labelled
-     container is not the recorded id) → exit `5`;
-   - for a **running** recorded container, the recorded URL must exactly
-     equal `http://127.0.0.1:<published-port>` with a valid port (1–65535)
-     and no other components. A disagreement → exit `5` `state_mismatch`
-     identifying the URL disagreement, with empty stdout and no probe,
-     pull, settings change, state repair, or container mutation. A stopped
-     container may report no port; skip the URL comparison and recreate
-     under the same backend, owner and label rules;
-   - state present, container gone, no labelled container → cold start;
-   - labels `com.blip.settings-sha256` or `com.blip.image` differ from the
-     embedded settings or selected ref, or the container is not running
-     or fails readiness → pull the selected ref first, stop, remove, then
-     continue cold start without issuing another pull. There is no
-     `--recreate`. A failed `up` that has already removed the recorded
-     container deletes `instance.json`;
-   - labels match and the canonical endpoint returns a direct `/healthz`
-     2xx → exit `0` and print that canonical URL without pulling or
-     rewriting state or settings. This includes an M16 container created
-     by digest whose selected ref label matches.
-3. Cold start: choose an ephemeral loopback port; provision the embedded
-   settings file at 0644 before create (§10); if not already pulled,
-   pull the selected ref even if it is cached (progress to stderr).
-   Create from that ref with a fresh `SEARXNG_SECRET`, start, and wait
-   for a direct `/healthz` 2xx on the published loopback endpoint. Only
-   then write `instance.json` and print the canonical URL. nerdctl owns
-   image identity and caching: Blip does not resolve digests or create
-   image aliases.
+**Structural validation.** Cold creation is eligible only with no state
+record and no container labelled for this UID. A present record must be
+usable, match the detected backend and the recorded container's ID (allowing
+nerdctl short IDs) and owner, and have no additional or mismatched labelled
+containers. A record pointing to a gone or stopped container is invalid.
+The running container must publish the recorded exact URL
+`http://127.0.0.1:<published-port>`, with a port in 1–65535 and no other
+components. Its settings label must match the embedded hash, the on-disk
+`settings.yml` must match the embedded bytes, and the image label must
+match the saved image ref. A labelled container without a record is an
+orphan, never adopted.
 
-Pull failure is exit `4` `pull_failed`: no URL, no fallback to a cached
-image, and no mutation of an existing container, its settings or its
-state record. The previous dated default differs from `:latest` and is
-replaced on a successful default `up`. To deliberately refresh a healthy
-instance, run `blip instance down` followed by `blip instance up`.
+`up` also checks the selected ref against the record. The default is
+`docker.io/searxng/searxng:latest`; `--image` accepts a nonempty exact ref
+(tag or digest), and an empty value is `invalid_flag` (2). On a structurally
+valid running instance, verify direct readiness and report already running,
+without pull, mutation or file rewrite. Non-cancellation readiness failure
+is invalid state. All confirmed invalid state fails with exit `5`
+(`adopt_refused` for an orphan; otherwise `state_mismatch`), naming the
+reason and telling the caller to run `blip instance down` then
+`blip instance up`. No probing on structural refusal and no replacement,
+pull, restart or repair on refusal. Runtime or cancellation failures are
+exit `4`.
 
-Containers are **single-run**: no restart policy, no `--rm`/AutoRemove
-(nerdctl rootless rejects `-d --rm` anyway). A stopped container is finished;
-it is removed and recreated. Errors are the runtime's own, in the foreground.
+Managed `search` and `doctor` use the structural check without comparing
+to a default or selected image and without an extra readiness poll.
+The check runs before SearXNG HTTP, not under a lock held across HTTP.
+Without a record, a read-only label lookup when available distinguishes
+an orphan from a clean slate. With a present record, missing runtime or
+operation failure leaves the state unverified and blocks HTTP (§§6, 8).
 
-`down`: stop (`-t 5`), remove, delete `instance.json`, and always sweep
-labelled containers left by a crashed run; "already gone" is success.
-Down is **best-effort end to end**: every step is attempted, the first
-failure reported once after everything has been tried — one backend
-hiccup never strands the state record or a leftover behind it.
-Exit `0`; `4` no runtime / backend failure.
+**Cold start.** Emit a starting line, provision settings at 0644, pull the
+exact selected ref (even if cached), create a single-run container with a
+fresh secret and loopback port, start it, verify readiness, save the state
+record, then emit the started summary. M17's pull-on-create rule and
+nerdctl's image identity and caching still apply: no digest resolution,
+aliases, fallback after pull failure, or refresh check on reuse. No restart
+policy or `--rm`. The deliberate refresh is `down` then `up`.
 
-**Error codes, outputs and pins** (added 2026-11-26, DECISIONS;
-`no_runtime` narrowed 2026-11-27): the
-instance commands speak the §3 stderr object with a closed registry —
-`no_runtime` (exit 4: detection found no nerdctl in PATH; the message
-names nerdctl and suggests `--url`), `pull_failed` (4),
-`start_failed` (4: create or start error, or the readiness ceiling),
-`runtime_error` (4: a backend operation failing mid-flow — list,
-inspect, stop, remove), `adopt_refused` (5), `state_mismatch` (5: every
-state/container disagreement, plus an unreadable, malformed or incomplete
-state file on `up` — blip never silently overwrites a state file it
-cannot read; `down` ignores state readability, deletes the file and
-sweeps by label regardless), `settings_write` (5) — covering any state-home write failure, the
-settings file **or** `instance.json` itself; the message names the
-path. Exit map per §5:
-`up` 0/2/4/5, `down` 0/2/4. stdout on success: `up` prints **only the
-URL line**, `down` prints nothing; stderr: pull progress forwarded
-verbatim, one plain-text line per mutation action, errors the
-single-line JSON object as ever.
+Readiness uses the egress client with the rule `{127.0.0.1}` (§11.3) and
+`GET /healthz` at the canonical endpoint. Only a direct 2xx is ready;
+redirects are never followed. The dial timeout is 1 s, the attempt timeout
+2 s, the poll interval 200 ms, and the ceiling 30 s; honour caller
+cancellation. After a failed cold start, attempt stop and removal of only
+the new container, on a detached bounded cleanup context even on
+cancellation; warn after the error if cleanup is incomplete.
 
-Pins, same date (the runtime-flag pins withdrawn 2026-11-27; the lock
-pin revised 2026-11-28): the
-lock is a **blocking** `flock` held by both commands for the whole flow,
-acquired context-aware — no timeout, flock releases on process death, so
-no stale-lock case exists, and a parked `up`/`down` exits promptly when the
-caller's context is cancelled (SIGINT/SIGTERM included; 2026-11-28,
-DECISIONS) — so a second `up` serialises and then
-re-runs the decision table; `--image` takes any non-empty ref and
-an empty one is `invalid_flag` 2. The default is the official
-`docker.io/searxng/searxng:latest`. Default and explicit refs follow the
-same pull-on-create rules. The `com.blip.image` label and state `version`
-retain the selected ref. The stop timeout is
-5 s everywhere (recreate and `down`); the readiness poll goes through
-the egress client with the rule `{127.0.0.1}` (§11.3 — it is a blip
-call) and issues `GET /healthz` at the canonical loopback endpoint.
-Only a direct 2xx is ready; redirects are never followed (even on the
-same origin) and count as failed attempts, not terminal errors.
-The dial timeout is 1 s, the attempt timeout 2 s, the poll interval
-200 ms, and the ceiling 30 s; the caller's context is always honoured.
-On readiness failure after create the new container is stopped and
-removed: a failed start leaves no new container —
-best-effort: the reported failure still wins, the stop/remove is
-attempted even on a wedged path, and a cleanup that itself fails names
-the leftover on stderr after the error object; the detached cleanup
-carries its own deadline (2026-11-28, DECISIONS).
-Doctor is unchanged: container-vs-state checks are `up`'s decision
-table (DECISIONS 2026-11-25 stands).
+**Teardown.** Under the same lock, stop (`-t 5`) and remove all
+current-user Blip-labelled containers, running or stopped, recorded or
+unrecorded. A record alone is not deletion authority: verify ownership
+before mutating a recorded ID, and always attempt the label sweep even
+after record or recorded-operation failure. Already gone is tolerated.
+Use nerdctl's per-container `rm --volumes` for teardown and cold-start
+cleanup; preserve named volumes and images, and do not force-remove, prune
+or delete old orphaned volumes of unknown ownership. An anonymous-volume
+cleanup warning means incomplete cleanup even if nerdctl returns zero.
+Remove `instance.json`, `settings.yml`, and stale atomic-save temporaries
+named `.instance-<digits>.json`; retain the directory and unrelated files.
+Attempt all safe steps, including file cleanup with a missing runtime.
+Report the first failure once; retain a later anonymous-volume warning
+when it is not already in the error.
+
+**Output and errors.** All normal lifecycle text is single-line status on
+stdout, regardless of capture. Only cold `up` emits a starting line, which
+may precede a failure; only successful `up` emits a started or already-running
+summary with the ready URL, backend, container ID and image ref. No bare
+URL. Successful `down` emits one outcome, including when already down;
+failed `down` has empty stdout. No raw pull chatter or per-operation
+notices. stderr holds one §3 JSON error on failure plus relevant warnings.
+Lifecycle error registry: `no_runtime`, `pull_failed`, `start_failed`,
+`runtime_error` (exit 4); `adopt_refused`, `state_mismatch`,
+`settings_write` (exit 5). `settings_write` covers settings provisioning
+and recording failures and names the path. Usage errors stay exit 2.
 
 Runtime detection:
 
@@ -797,17 +793,13 @@ yields 403), so a file is unavoidable. `secret_key` does map: the file carries
 no secret and stays byte-identical across installs; `instance up` passes
 `SEARXNG_SECRET=<random>` in the container environment at create time.
 
-The file is owned by blip: written from the embedded bytes when absent or
-when the bytes differ from disk, hand edits overwritten on the next create,
-never parsed by blip (`doctor --probe` checks `format=json` by request, not
-by reading the file). Provision mode 0644 before create even if the bytes
-already match. For matching bytes, change only the mode if needed, without
-rewriting or replacing the file or changing its mtime. Provisioning failure
-is exit 5 `settings_write`, before create. The hash of the embedded bytes is
-stored in the container label `com.blip.settings-sha256`, which `instance up`
-compares **before** the healthy short-circuit. A healthy idempotent `up`
-leaves settings alone; on recreate the order is pull → stop/remove →
-provision → create, so no settings change occurs under the running container.
+Blip provisions the file from embedded bytes on cold creation and never
+parses it (`doctor --probe` tests `format=json` by request). Ensure 0644
+before create, correcting mode alone when bytes already match. A write
+failure is exit 5 `settings_write`. Validation compares the embedded hash
+label and checks the on-disk bytes; missing or modified settings on a
+recorded instance require `down` then `up`. Refusal and healthy reuse do
+not rewrite settings.
 
 ## 11. Egress and privacy invariants
 
@@ -837,11 +829,9 @@ provision → create, so no settings change occurs under the running container.
    user's machine, no instance in front of it; no cookies; `Referer` only on
    same-origin hops; nothing fetched that the caller did not name, save an
    in-domain redirect hop.
-7. **Nothing is recorded.** The only files blip creates are `instance.json`,
-   `settings.yml` and the lock file
-   `$XDG_RUNTIME_DIR/blip/instance.lock` (plus its directory; 2026-11-28,
-   DECISIONS) — the first two only via `instance up`, none holding query
-   data.
+7. **No query data is recorded.** Only lifecycle commands create managed
+   files or directories: the account state directory, `instance.json`
+   and its atomic-save temporary files, and `settings.yml`. No lockfile.
 
 **Fingerprint** (2026-11-27, DECISIONS): read requests are Chrome-shaped
 at the header layer and nothing blip-specific remains on the wire (§7);
@@ -877,7 +867,7 @@ Direct modules:
 | `codeberg.org/readeck/go-readability/v2` | root | main-content extraction; `Article.Node` is the document model (the go-shiori fork is deprecated upstream) |
 | `github.com/JohannesKaufmann/html-to-markdown/v2` | root, converter, plugins | HTML → markdown, incl. `ConvertNode` for section subtrees |
 | `github.com/spf13/pflag` | `pflag` | flags after positionals, repeatable `--section`, `-n`/`--limit` pairs |
-| `github.com/gofrs/flock` | `flock` | crash-safe `instance.lock`, Unix and Windows |
+| `github.com/gofrs/flock` | `flock` | crash-safe managed directory lock |
 
 Rejected, with reasons: Docker client libraries (19–21 modules incl.
 OpenTelemetry for eight endpoints — and since 2026-11-27 there is no

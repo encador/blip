@@ -27,7 +27,7 @@ see [DESIGN.md](DESIGN.md) for the current contract.
 | M18 | Managed smoke setup and project check | Go helper for isolated rootless smoke runs, bounded cleanup, and a POSIX shell Go-gate wrapper (job 0385) | done |
 | M19 | Simplify developer workflows | Taskfile for build, test and check; direct live verification on the Blip dev VM (job 0392) | done |
 | M20 | Dev VM install task | Manually update the PATH binary using Go's install directory and best-effort teardown (job 0395) | done |
-| M21 | Explicit managed instance lifecycle | Clean up Blip-owned instance resources on `down` but keep cached images; create or report healthy reuse on `up`, never replace silently; reject invalid managed state before requests while leaving flag/env URLs user-managed | proposed |
+| M21 | Explicit managed instance lifecycle | Explicit teardown and creation; validate managed requests; document `task check` as the gate ([job 0399](work/0399-managed-instance-output.architect/job.md)) | open |
 
 ## Open Issues
 
@@ -35,23 +35,6 @@ Confirmed issues not yet assigned to a milestone. Record what was observed,
 link the evidence, and note any constraint a fix must preserve. An entry
 neither schedules work nor authorizes a fix. Move it into milestone scope
 when an approved job takes it on.
-
-- **Clarify the scope of `instance down` help.** The
-  [M17 tester](work/0384-explore-pull-on-create.tester/log.md) confirmed
-  that `instance.json` and the labelled container were removed, while
-  `settings.yml` and nerdctl volume directories remained. Specify what
-  "state" and "leftovers" mean without broadening deletion; volume origin
-  and disk impact were not measured.
-- **Make `instance up` output reflect lifecycle changes.** The
-  [managed flow](internal/instance/instance.go) sends pull progress to stderr,
-  and [nerdctl's backend](internal/runtime/nerdctl.go) forwards both pull
-  streams verbatim. Replace that chatter and low-level operation notices with
-  concise starting, started, and failed status. On a successful start or
-  replacement, report the ready address, actual runtime, container ID, and
-  selected image ref (tag or digest) on stderr. A healthy reuse must not claim
-  a new start. Keep the URL-only stdout for callers, structured errors and
-  useful failure details on stderr, and the existing exit codes and lifecycle.
-  Identify nerdctl today without adding Docker support in this issue.
 
 ### Closed without implementation
 
@@ -460,3 +443,32 @@ This is a developer convenience, not a distribution path.
 
 Cases and acceptance: [job 0395](work/0395-task-install.architect/job.md).
 Project gate and disposable Taskfile install cases; no live mutation.
+
+## M21 — Explicit managed instance lifecycle
+
+[Architect job 0399](work/0399-managed-instance-output.architect/job.md)
+freezes the approved cases and acceptance. The approved design is in
+`DESIGN.md`; the changes are not delivered until milestone close. M21 takes
+on the teardown scope and M17's retained generated files and volume finding,
+lifecycle output and raw pull chatter, and the duplicated gate invocation:
+
+1. **Managed lifecycle.** Use the account home resolved by UID for the fixed
+   `~/.local/state/blip/` directory. `up` and `down` lock that directory
+   directly and fail immediately on contention, with no lockfile. `down`
+   removes owned containers, their attributable anonymous volumes, and
+   generated state files; it keeps the directory and the image cache. `up`
+   creates from a clean slate or reports a healthy running instance, without
+   automatic replacement. Normal lifecycle text goes to stdout regardless of
+   capture; structured errors and warnings go to stderr. No bare URL payload.
+2. **Managed clients.** `search` and `doctor` reject invalid managed state
+   before HTTP and give the explicit `down` then `up` recovery hint. Flag/env
+   URLs are user-managed even if equal to a recorded URL; don't apply managed
+   validation or write local files on that route.
+3. **Acceptance gate.** Document the existing `task check` as the invocation
+   without changing the task's checks or when the gate is required.
+
+Run the complete live scenario after Task 2 and again at milestone close,
+using normal rootless dev-VM state. It may stop the existing managed
+instance. The [M17 teardown finding](work/0384-explore-pull-on-create.tester/log.md)
+did not establish ownership of historical orphaned volume directories;
+M21 does not delete them.
