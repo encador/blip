@@ -27,7 +27,7 @@ see [DESIGN.md](DESIGN.md) for the current contract.
 | M18 | Managed smoke setup and project check | Go helper for isolated rootless smoke runs, bounded cleanup, and a POSIX shell Go-gate wrapper (job 0385) | done |
 | M19 | Simplify developer workflows | Taskfile for build, test and check; direct live verification on the Blip dev VM (job 0392) | done |
 | M20 | Dev VM install task | Manually update the PATH binary using Go's install directory and best-effort teardown (job 0395) | done |
-| M21 | Managed instance output | Report `up` lifecycle outcomes on stderr and clarify the existing `down` cleanup scope without changing either lifecycle | proposed |
+| M21 | Explicit managed instance lifecycle | Clean up Blip-owned instance resources on `down` but keep cached images; create or report healthy reuse on `up`, never replace silently; reject invalid managed state before requests while leaving flag/env URLs user-managed | proposed |
 
 ## Open Issues
 
