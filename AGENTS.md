@@ -1,23 +1,23 @@
 # blip — project instructions for agents
 
-Go project. Run the acceptance gate as written when validating changes to
-implementation, tests, dependencies, the Go toolchain, or build tooling,
-and at every runner task close and milestone close:
-
-    go build ./... && go vet ./... && gofmt -l . && go test ./... -count=1
+Go project. From the repository root, run `task check` as the acceptance gate
+when validating changes to implementation, tests, dependencies, the Go
+toolchain, or build tooling, and at every runner task close and milestone
+close. In newly drafted jobs, cite `task check` rather than copying its
+underlying Go commands.
 
 Do not run the gate just to answer questions, plan work, draft or revise an
 unstarted job, or make a standalone docs-only edit. Use targeted checks as
 needed. A task may extend the gate (a live smoke, a grep, an egress assertion)
-but never replaces it. Any vet or formatter output on either stream, or a
-failed command, fails the gate.
+but never replaces it.
 
 From the repository root, use Task v3 (`task --list`):
 
 - `task build` builds `./bin/blip`.
 - `task test` runs the uncached Go tests.
-- `task check` runs the same four gate checks in order, stops on failure,
-  rejects any vet or formatter output, and never rewrites files.
+- `task check` runs build, vet, a formatter check, and uncached tests in that
+  order. It stops on failure, rejects any vet or formatter output on either
+  stream, and never rewrites files.
 
 None of those tasks invokes nerdctl or requires a daemon. `task build` alone
 never runs teardown.
