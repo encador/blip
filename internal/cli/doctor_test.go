@@ -1686,3 +1686,214 @@ func TestDoctorProbeVerbatimWhitespaceEngineName(t *testing.T) {
 	}
 	wantDoctorIdentityRows(t, raw["engines"], name, []doctorIdentityRow{{ok: true}})
 }
+
+// Task 2 case 4: doctor reports the installed proxy source from the existing
+// instance record, offline and online, without reading the original pool file
+// or consulting the search environment.
+func TestDoctorReportsRecordedProxySource(t *testing.T) {
+	for _, kind := range []string{"file", "url"} {
+		t.Run(kind, func(t *testing.T) {
+			fx := testCLIProxyStart(t)
+			var wantSource string
+			if kind == "file" {
+				pool := testCLIProxyWritePool(t, filepath.Join(t.TempDir(), "pool.txt"), testCLIProxyURL, testCLIProxyURL2)
+				var upOut, upErr bytes.Buffer
+				if code := runCLI(t, &upOut, &upErr, "instance", "up", "--proxies", pool); code != 0 {
+					t.Fatalf("proxied up: exit %d, want 0; stderr %q", code, upErr.String())
+				}
+				wantSource = testCLIProxyAbsClean(t, pool)
+				if err := os.Remove(pool); err != nil {
+					t.Fatalf("remove the original pool: %v", err)
+				}
+				t.Setenv("BLIP_SEARCH_PROXIES", filepath.Join(t.TempDir(), "missing.txt"))
+			} else {
+				var upOut, upErr bytes.Buffer
+				if code := runCLI(t, &upOut, &upErr, "instance", "up", "--proxy", testCLIProxyURL); code != 0 {
+					t.Fatalf("proxied up: exit %d, want 0; stderr %q", code, upErr.String())
+				}
+				wantSource = testCLIProxyURL
+				t.Setenv("BLIP_SEARCH_PROXY", "http://different.example:1080")
+			}
+			stateBefore, err := os.ReadFile(testCLIStatePath(t))
+			if err != nil {
+				t.Fatalf("read state: %v", err)
+			}
+			settingsBefore, err := os.ReadFile(testCLISettingsPath(t))
+			if err != nil {
+				t.Fatalf("read settings: %v", err)
+			}
+			fx.server.RespondConfig(doctorProbeVersion, doctorProbeLimiter, doctorProbePublic, doctorProbeConfigEngines())
+			fx.server.RespondSearch("blip-doctor", testutil.Fill(doctorProbeResults), nil)
+
+			for _, args := range [][]string{
+				{"doctor"},
+				{"doctor", "--probe"},
+			} {
+				callsBefore := len(fx.fake.Calls())
+				var out, errb bytes.Buffer
+				if code := runCLI(t, &out, &errb, args...); code != 0 || errb.Len() != 0 {
+					t.Fatalf("%v: exit %d, stdout %q, stderr %q; want exit 0 and empty stderr", args, code, out.String(), errb.String())
+				}
+				raw := decodeDoctorRaw(t, out.String())
+				for _, top := range []string{"proxy_file", "proxy_url"} {
+					if _, present := raw[top]; present {
+						t.Fatalf("%v carries a top-level %s: %s", args, top, out.String())
+					}
+				}
+				instanceRaw, present := raw["instance"]
+				if !present || string(bytes.TrimSpace(instanceRaw)) == "null" {
+					t.Fatalf("%v payload has no instance record: %s", args, out.String())
+				}
+				var instance map[string]json.RawMessage
+				if err := json.Unmarshal(instanceRaw, &instance); err != nil {
+					t.Fatalf("%v instance is not an object: %v", args, err)
+				}
+				got, present := testCLIProxyStateString(t, instance, "proxy_"+kind)
+				if !present || got != wantSource {
+					t.Fatalf("%v instance proxy_%s = %q (present %t), want %q; payload %s", args, kind, got, present, wantSource, out.String())
+				}
+				other := "proxy_url"
+				if kind == "url" {
+					other = "proxy_file"
+				}
+				if _, present := instance[other]; present {
+					t.Fatalf("%v instance carries %s as well: %s", args, other, out.String())
+				}
+				testCLIProxyWantUnchanged(t, stateBefore, settingsBefore)
+				testCLIProxyWantReadOnlySince(t, fx.fake, callsBefore)
+			}
+		})
+	}
+}
+
+// Task 2 case 4: search and doctor validate the installed state independently
+// and refuse every drift before HTTP. The settings bytes and the digest label
+// are tampered separately, and the recorded file path and single URL are
+// edited in the record alone.
+func TestManagedProxyDriftRefusedBeforeHTTP(t *testing.T) {
+	fileStart := func(t *testing.T, fx *testCLIProxyInstance, dir string) string {
+		pool := testCLIProxyWritePool(t, filepath.Join(dir, "pool.txt"), testCLIProxyURL, testCLIProxyURL2)
+		var out, errb bytes.Buffer
+		if code := runCLI(t, &out, &errb, "instance", "up", "--proxies", pool); code != 0 {
+			t.Fatalf("proxied file up: exit %d, want 0; stderr %q", code, errb.String())
+		}
+		return pool
+	}
+	urlStart := func(t *testing.T, fx *testCLIProxyInstance, dir string) string {
+		var out, errb bytes.Buffer
+		if code := runCLI(t, &out, &errb, "instance", "up", "--proxy", testCLIProxyURL); code != 0 {
+			t.Fatalf("proxied URL up: exit %d, want 0; stderr %q", code, errb.String())
+		}
+		return ""
+	}
+
+	cases := []struct {
+		name   string
+		start  func(t *testing.T, fx *testCLIProxyInstance, dir string) string
+		tamper func(t *testing.T, fx *testCLIProxyInstance, dir string)
+	}{
+		{
+			name:  "applied settings bytes",
+			start: fileStart,
+			tamper: func(t *testing.T, fx *testCLIProxyInstance, dir string) {
+				data, err := os.ReadFile(testCLISettingsPath(t))
+				if err != nil {
+					t.Fatalf("read settings: %v", err)
+				}
+				data = append(data, []byte("\n# tampered\n")...)
+				if err := os.WriteFile(testCLISettingsPath(t), data, 0o644); err != nil {
+					t.Fatalf("tamper settings: %v", err)
+				}
+				testCLIProxyReseedSettingsDigest(t, fx.fake, data)
+			},
+		},
+		{
+			name:  "settings digest label",
+			start: fileStart,
+			tamper: func(t *testing.T, fx *testCLIProxyInstance, dir string) {
+				testCLIProxyReseedLabel(t, fx.fake, cliLabelSettings, "not-the-installed-digest")
+			},
+		},
+		{
+			name:  "recorded proxy_file",
+			start: fileStart,
+			tamper: func(t *testing.T, fx *testCLIProxyInstance, dir string) {
+				testCLIProxyEditState(t, func(raw map[string]json.RawMessage) {
+					other, err := json.Marshal(filepath.Join(dir, "other.txt"))
+					if err != nil {
+						t.Fatalf("encode other proxy_file: %v", err)
+					}
+					raw["proxy_file"] = other
+				})
+			},
+		},
+		{
+			name:  "recorded proxy_url",
+			start: urlStart,
+			tamper: func(t *testing.T, fx *testCLIProxyInstance, dir string) {
+				testCLIProxyEditState(t, func(raw map[string]json.RawMessage) {
+					other, err := json.Marshal(testCLIProxyURL4)
+					if err != nil {
+						t.Fatalf("encode other proxy_url: %v", err)
+					}
+					raw["proxy_url"] = other
+				})
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := testCLIProxyStart(t)
+			dir := t.TempDir()
+			tc.start(t, fx, dir)
+			tc.tamper(t, fx, dir)
+			fx.server.RespondConfig(doctorProbeVersion, doctorProbeLimiter, doctorProbePublic, doctorProbeConfigEngines())
+			fx.server.RespondSearch("blip-doctor", testutil.Fill(doctorProbeResults), nil)
+
+			stateAfter, err := os.ReadFile(testCLIStatePath(t))
+			if err != nil {
+				t.Fatalf("read tampered state: %v", err)
+			}
+			settingsAfter, err := os.ReadFile(testCLISettingsPath(t))
+			if err != nil {
+				t.Fatalf("read tampered settings: %v", err)
+			}
+			callsBefore := len(fx.fake.Calls())
+			requestsBefore := len(fx.server.Requests())
+			pullsBefore := len(fx.fake.Pulled())
+
+			commands := []struct {
+				name   string
+				args   []string
+				search bool
+			}{
+				{name: "search", args: []string{"search", "nerdctl"}, search: true},
+				{name: "doctor", args: []string{"doctor"}},
+				{name: "doctor --probe", args: []string{"doctor", "--probe"}},
+			}
+			for _, command := range commands {
+				var out, errb bytes.Buffer
+				code := runCLI(t, &out, &errb, command.args...)
+				if command.search {
+					message := testCLIWantError(t, code, out.String(), errb.String(), 5, "state_mismatch")
+					testCLIProxyWantRefreshHint(t, message)
+				} else {
+					if code != 5 {
+						t.Fatalf("%v: exit %d, want 5; stdout %q; stderr %q", command.args, code, out.String(), errb.String())
+					}
+					payload := decodeDoctorPayload(t, out.String())
+					wantOneProblem(t, payload, "state.invalid")
+				}
+				if got := len(fx.server.Requests()); got != requestsBefore {
+					t.Fatalf("%v sent %d requests after drift, want none", command.args, got-requestsBefore)
+				}
+				testCLIProxyWantReadOnlySince(t, fx.fake, callsBefore)
+				if got := len(fx.fake.Pulled()); got != pullsBefore {
+					t.Fatalf("%v pulled %d images after drift, want none", command.args, got-pullsBefore)
+				}
+				testCLIProxyWantUnchanged(t, stateAfter, settingsAfter)
+			}
+		})
+	}
+}

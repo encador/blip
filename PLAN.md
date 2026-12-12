@@ -38,6 +38,15 @@ link the evidence, and note any constraint a fix must preserve. An entry
 neither schedules work nor authorizes a fix. Move it into milestone scope
 when an approved job takes it on.
 
+- **GO-2026-7051 is reachable in existing hostname normalization.**
+  [Runner 0416](work/0416-managed-search-proxies.runner/log.md) reproduced
+  `govulncheck ./...` exit 3 before and after Task 2: `golang.org/x/net`
+  v0.63.0 through `internal/egress`'s `normaliseHost` → `idna.Profile.ToASCII`.
+  The advisory describes excessive CPU on long invalid labels and lists
+  v0.64.0 as fixed. Proxy endpoint validation adds no IDNA conversion.
+  A dependency fix must preserve existing Unicode/punycode and site-rule
+  behavior and pass the gate and vulnerability scan.
+
 ## M1 — Skeleton & configuration
 
 `main.go` → `internal/cli` dispatch for all four commands (stubs for the

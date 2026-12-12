@@ -1330,6 +1330,15 @@ func helpFrozenRemainder(t *testing.T, name, text string) string {
 	}
 	if name == "instance" || name == "instance up" || name == "instance down" {
 		frozen = helpWithoutFlagsBlock(t, name, frozen)
+		// M22 adds one proxy paragraph. Its contents are pinned separately
+		// by TestInstanceProxyHelp; the rest of the golden stays unchanged.
+		if start := strings.Index(frozen, "\nProxy input for up ("); start >= 0 {
+			end := strings.Index(frozen[start:], "\n\n")
+			if end < 0 {
+				t.Fatalf("%s: missing end of the proxy help paragraph", name)
+			}
+			frozen = frozen[:start] + frozen[start+end+1:]
+		}
 	}
 	return frozen
 }

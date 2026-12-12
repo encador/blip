@@ -162,8 +162,8 @@ A pool is a regular plain-text file up to 1 MiB with one endpoint per line.
 Trim surrounding whitespace, skip blank lines, keep entry order and
 spelling after trimming, and require at least one entry. No comments,
 sections or stdin. Endpoints (including a trimmed single URL) are
-unauthenticated `socks5://` or `socks5h://` URLs with a hostname or IP and
-explicit numeric port 1–65535. No userinfo, path, query, fragment, or
+unauthenticated `socks5://` or `socks5h://` URLs with an ASCII DNS hostname
+(including IDNA A-labels) or an IP and explicit numeric port 1–65535. No userinfo, path, query, fragment, or
 internal whitespace/control characters. Invalid selected input is exit
 `2` `invalid_flag`: name the source and bad entry's line number where
 applicable, without echoing invalid endpoint text.

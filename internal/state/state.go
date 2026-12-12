@@ -19,6 +19,8 @@ type Instance struct {
 	Backend     string    `json:"backend"`
 	Version     string    `json:"version"`
 	StartedAt   time.Time `json:"started_at"`
+	ProxyFile   string    `json:"proxy_file,omitempty"`
+	ProxyURL    string    `json:"proxy_url,omitempty"`
 }
 
 // Load reads the instance record from path. Any unreadable, malformed or

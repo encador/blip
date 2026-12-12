@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/encador/blip/internal/instance"
+	"github.com/encador/blip/internal/proxyconfig"
 	"github.com/encador/blip/internal/runtime"
 )
 
@@ -26,6 +27,8 @@ func runInstanceUp(ctx context.Context, args []string, globalURL string, globalU
 	fs.SetOutput(io.Discard)
 	fs.SortFlags = false
 	image := fs.String("image", "", "image ref")
+	proxy := fs.String("proxy", "", "SOCKS5 proxy URL")
+	proxies := fs.String("proxies", "", "SOCKS5 proxy pool file")
 	url := fs.String("url", "", "instance URL")
 	help := fs.Bool("help", false, "show help")
 	if err := fs.Parse(args); err != nil {
@@ -60,9 +63,20 @@ func runInstanceUp(ctx context.Context, args []string, globalURL string, globalU
 		return fail(stderr, codeInvalidFlag, `invalid --image "": want a non-empty image ref`)
 	}
 
+	if !fs.Changed("proxy") {
+		proxy = nil
+	}
+	if !fs.Changed("proxies") {
+		proxies = nil
+	}
+	source, err := proxyconfig.Select(proxies, proxy, "BLIP_SEARCH_PROXIES", "BLIP_SEARCH_PROXY")
+	if err != nil {
+		return fail(stderr, codeInvalidFlag, err.Error())
+	}
 	return instance.Up(ctx, instance.UpOptions{
 		Image:   *image,
 		Backend: InstanceBackend,
+		Proxy:   source,
 	}, stdout, stderr)
 }
 

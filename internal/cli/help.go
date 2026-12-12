@@ -212,12 +212,26 @@ Flags:
                         SearXNG image. up reuses a healthy running instance and
                         never replaces it; refresh deliberately with down then
                         up.
+      --proxy URL       one unauthenticated socks5:// or socks5h:// endpoint
+      --proxies FILE    a pool of those endpoints, in file order
+
+Proxy input for up (precedence, highest first):
+  --proxies FILE > --proxy URL > $BLIP_SEARCH_PROXIES > $BLIP_SEARCH_PROXY.
+  Blank environment values are unset. A pool is a regular text file up to
+  1 MiB, one endpoint per line with an explicit port (1–65535). Use ASCII
+  DNS names or IP literals. Surrounding whitespace and blank lines are
+  ignored; no comments, sections or stdin.
+  No input on cold creation means direct. SearXNG rotates the installed pool
+  per outbound engine request. up reports the installed source, not pool
+  contents. No input or the same source reuses it without rereading the file.
+  To apply file edits, switch sources or clear the proxy, run down then up.
+  down rejects the proxy flags and ignores the proxy environment settings.
 
 The global --url flag is validated here and not used: the destination comes
 from the instance state.
 
 Exit codes:
-  up 0 success · 4 no runtime, pull, start or backend failure · 5 adopt_refused, state_mismatch, settings_write
+  up 0 success · 2 invalid flags or proxy input · 4 no runtime, pull, start or backend failure · 5 adopt_refused, state_mismatch, settings_write
   down 0 success · 4 runtime or backend failure (best-effort; never 5)
 `
 

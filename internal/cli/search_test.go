@@ -24,6 +24,8 @@ func isolate(t *testing.T) {
 	t.Helper()
 	t.Setenv("BLIP_SEARXNG_URL", "")
 	t.Setenv("SEARXNG_URL", "")
+	t.Setenv("BLIP_SEARCH_PROXIES", "")
+	t.Setenv("BLIP_SEARCH_PROXY", "")
 	t.Setenv("PATH", t.TempDir()) // Never detect the dev VM runtime in a CLI fixture.
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	home := t.TempDir()
@@ -1694,4 +1696,58 @@ func exampleBangs(t *testing.T, text string) []string {
 		t.Fatalf("search --help carries no %q example block:\n%s", "Common forms:", text)
 	}
 	return bangs
+}
+
+// Task 2 case 4: managed search validates the installed state, not the
+// selected source or the environment. With a recorded pool whose original
+// file is gone and the search environment pointing somewhere else, search
+// still reaches the managed fixture and never mutates the managed files or
+// the runtime.
+func TestManagedSearchIgnoresProxySourceAfterInstall(t *testing.T) {
+	fx := testCLIProxyStart(t)
+	pool := testCLIProxyWritePool(t, filepath.Join(t.TempDir(), "pool.txt"), testCLIProxyURL, testCLIProxyURL2)
+	var upOut, upErr bytes.Buffer
+	if code := runCLI(t, &upOut, &upErr, "instance", "up", "--proxies", pool); code != 0 {
+		t.Fatalf("proxied up: exit %d, want 0; stderr %q", code, upErr.String())
+	}
+	testCLIProxyWantInstalled(t, fx.fake, "file", testCLIProxyAbsClean(t, pool), []string{testCLIProxyURL, testCLIProxyURL2})
+
+	stateBefore, err := os.ReadFile(testCLIStatePath(t))
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	settingsBefore, err := os.ReadFile(testCLISettingsPath(t))
+	if err != nil {
+		t.Fatalf("read settings: %v", err)
+	}
+	callsBefore := len(fx.fake.Calls())
+	requestsBefore := len(fx.server.Requests())
+	if err := os.Remove(pool); err != nil {
+		t.Fatalf("remove the original pool: %v", err)
+	}
+	t.Setenv("BLIP_SEARCH_PROXIES", filepath.Join(t.TempDir(), "missing.txt"))
+	t.Setenv("BLIP_SEARCH_PROXY", "http://different.example:1080")
+	fx.server.RespondSearch("nerdctl", testutil.Fill(1), nil)
+
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "search", "nerdctl")
+	if code != 0 || errb.Len() != 0 {
+		t.Fatalf("managed search: exit %d, stdout %q, stderr %q; want exit 0 and empty stderr", code, out.String(), errb.String())
+	}
+	var env map[string]any
+	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+		t.Fatalf("managed search stdout is not the envelope: %v", err)
+	}
+
+	var searchRequests int
+	for _, request := range fx.server.Requests()[requestsBefore:] {
+		if request.Path == "/search" {
+			searchRequests++
+		}
+	}
+	if searchRequests != 1 {
+		t.Fatalf("managed search sent %d /search requests, want one", searchRequests)
+	}
+	testCLIProxyWantUnchanged(t, stateBefore, settingsBefore)
+	testCLIProxyWantReadOnlySince(t, fx.fake, callsBefore)
 }

@@ -239,3 +239,83 @@ func TestDefaultPathAccountLookupFailure(t *testing.T) {
 		t.Fatalf("DefaultPath returned environment path %q after a lookup failure", path)
 	}
 }
+
+// The Task 2 proxy source fields are part of the record contract: only the
+// selected file path (absolute, lexically cleaned) or the single validated
+// URL is recorded, and a Save/Load round trip preserves it. The test reads the
+// serialized object as raw JSON so it does not depend on the Go field shape.
+func TestSavePreservesProxySource(t *testing.T) {
+	cases := []struct {
+		name  string
+		field string
+		value string
+	}{
+		{name: "proxy file", field: "proxy_file", value: "/var/tmp/blip/pool.txt"},
+		{name: "proxy url", field: "proxy_url", value: "socks5://127.0.0.1:1080"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			valueJSON, err := json.Marshal(tc.value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := `{"url":"http://127.0.0.1:41053","container_id":"fake-1","backend":"fake","version":"ref","started_at":"2026-11-26T09:30:00Z",` +
+				`"` + tc.field + `":` + string(valueJSON) + `}`
+			path := filepath.Join(t.TempDir(), "instance.json")
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			inst, err := state.Load(path)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			saved := filepath.Join(t.TempDir(), "saved.json")
+			if err := state.Save(saved, inst); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+			data, err := os.ReadFile(saved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(data, &raw); err != nil {
+				t.Fatalf("saved record is not JSON: %q: %v", data, err)
+			}
+			got, present := raw[tc.field]
+			if !present {
+				t.Fatalf("saved record omits %s: %s", tc.field, data)
+			}
+			if string(got) != string(valueJSON) {
+				t.Fatalf("saved %s = %s, want %s", tc.field, got, valueJSON)
+			}
+			for _, other := range []string{"proxy_file", "proxy_url"} {
+				if other == tc.field {
+					continue
+				}
+				if _, present := raw[other]; present {
+					t.Fatalf("saved record carries both proxy sources, including %s: %s", other, data)
+				}
+			}
+		})
+	}
+}
+
+func TestSaveNoProxyOmitsSourceFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "instance.json")
+	if err := state.Save(path, saveRecord()); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatalf("saved record is not JSON: %q: %v", data, err)
+	}
+	for _, field := range []string{"proxy_file", "proxy_url"} {
+		if _, present := raw[field]; present {
+			t.Fatalf("no-proxy record carries %s: %s", field, data)
+		}
+	}
+}

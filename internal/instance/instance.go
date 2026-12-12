@@ -26,12 +26,13 @@ import (
 	"github.com/gofrs/flock"
 
 	"github.com/encador/blip/internal/egress"
+	"github.com/encador/blip/internal/proxyconfig"
 	"github.com/encador/blip/internal/runtime"
 	"github.com/encador/blip/internal/state"
 )
 
-// settingsBytes is the §10 settings file, embedded verbatim: blip writes it
-// and never parses it.
+// settingsBytes is the §10 settings file, embedded verbatim and ending with
+// the outgoing mapping so a managed proxy block can extend it.
 //
 //go:embed settings.yml
 var settingsBytes []byte
@@ -54,6 +55,7 @@ const (
 	codeAdoptRefused  = "adopt_refused"
 	codeStateMismatch = "state_mismatch"
 	codeSettingsWrite = "settings_write"
+	codeInvalidFlag   = "invalid_flag"
 )
 
 // The label, name and file shapes DESIGN §3.1 and §10 pin.
@@ -75,8 +77,8 @@ const (
 // The normal lifecycle status: one plain-text line each, always on stdout.
 const (
 	startingFormat = "Starting managed SearXNG (image %s)\n"
-	startedFormat  = "Managed SearXNG is running: url=%s backend=%s container=%s image=%s\n"
-	alreadyFormat  = "Managed SearXNG is already running: url=%s backend=%s container=%s image=%s\n"
+	startedFormat  = "Managed SearXNG is running: url=%s backend=%s container=%s image=%s%s\n"
+	alreadyFormat  = "Managed SearXNG is already running: url=%s backend=%s container=%s image=%s%s\n"
 	downFormat     = "Managed SearXNG is down; image cache retained\n"
 )
 
@@ -106,6 +108,7 @@ const (
 type UpOptions struct {
 	Image   string
 	Backend runtime.Backend
+	Proxy   proxyconfig.Source
 }
 
 // Up verifies the recorded managed instance or creates one from a clean
@@ -139,6 +142,7 @@ func Up(ctx context.Context, opts UpOptions, stdout, stderr io.Writer) int {
 		ctx:          ctx,
 		backend:      backend,
 		image:        image,
+		proxy:        opts.Proxy,
 		owner:        strconv.Itoa(os.Getuid()),
 		statePath:    statePath,
 		settingsPath: filepath.Join(filepath.Dir(statePath), settingsFileName),
@@ -165,6 +169,7 @@ type flow struct {
 	ctx          context.Context
 	backend      runtime.Backend
 	image        string
+	proxy        proxyconfig.Source
 	owner        string
 	statePath    string
 	settingsPath string
@@ -292,13 +297,16 @@ func (f *flow) run() *failure {
 	if fail != nil {
 		return fail
 	}
+	if f.proxy != (proxyconfig.Source{}) && (f.proxy.File != inst.ProxyFile || f.proxy.URL != inst.ProxyURL) {
+		return f.invalid("selected proxy source differs from the installed proxy source")
+	}
 	if !waitReady(f.ctx, inst.URL) {
 		if err := f.ctx.Err(); err != nil {
 			return &failure{exitFailure, codeRuntimeError, fmt.Sprintf("readiness check for %s was interrupted: %v", inst.URL, err)}
 		}
 		return f.invalid("container %s never answered %s/healthz", canonical, inst.URL)
 	}
-	fmt.Fprintf(f.stdout, alreadyFormat, inst.URL, f.backend.Name(), canonical, statusRef(f.image))
+	fmt.Fprintf(f.stdout, alreadyFormat, inst.URL, f.backend.Name(), canonical, statusRef(f.image), proxyStatus(inst))
 	return nil
 }
 
@@ -348,10 +356,7 @@ func (f *flow) validate(inst state.Instance, labelled []string) (string, *failur
 	if container.Labels[ownerLabel] != f.owner {
 		return "", f.invalid("container %s (recorded in %s) does not carry the owner label %s=%s", canonical, f.statePath, ownerLabel, f.owner)
 	}
-	if got := container.Labels[settingsLabel]; got != settingsDigest() {
-		return "", f.invalid("container %s settings digest %q is not the embedded %q", canonical, got, settingsDigest())
-	}
-	if fail := f.checkSettingsFile(canonical); fail != nil {
+	if fail := f.checkSettingsFile(canonical, container.Labels[settingsLabel], inst); fail != nil {
 		return "", fail
 	}
 	if got := container.Labels[imageLabel]; got != inst.Version {
@@ -381,17 +386,96 @@ func (f *flow) validate(inst state.Instance, labelled []string) (string, *failur
 	return canonical, nil
 }
 
-// checkSettingsFile requires the on-disk settings bytes to be exactly the
-// embedded ones. It only reads: reuse never repairs a managed file.
-func (f *flow) checkSettingsFile(id string) *failure {
+// checkSettingsFile checks the digest and canonical settings shape without
+// opening any source pool. The no-proxy record is also the legacy format.
+func (f *flow) checkSettingsFile(id, digest string, inst state.Instance) *failure {
+	key, _ := proxyRecordSource(inst)
+	if key == "" && digest != settingsDigest(settingsBytes) {
+		return f.invalid("container %s settings digest %q is not the embedded %q", id, digest, settingsDigest(settingsBytes))
+	}
 	disk, err := os.ReadFile(f.settingsPath)
 	if err != nil {
 		return f.invalid("container %s settings file %s is unreadable: %v", id, f.settingsPath, err)
 	}
-	if !bytes.Equal(disk, settingsBytes) {
-		return f.invalid("container %s settings file %s does not match the embedded bytes", id, f.settingsPath)
+	if key == "" {
+		if !bytes.Equal(disk, settingsBytes) {
+			return f.invalid("container %s settings file %s does not match the embedded bytes", id, f.settingsPath)
+		}
+		return nil
+	}
+	if digest != settingsDigest(disk) {
+		return f.invalid("container %s settings digest does not match the installed bytes", id)
+	}
+	if !validProxySettings(disk, inst) {
+		return f.invalid("container %s settings file %s does not match the embedded defaults and recorded proxy source", id, f.settingsPath)
 	}
 	return nil
+}
+
+const proxySettingsKey = "  proxies:\n    'all://': "
+
+func proxyRecordSource(inst state.Instance) (key, value string) {
+	if inst.ProxyFile != "" {
+		return "proxy_file", inst.ProxyFile
+	}
+	if inst.ProxyURL != "" {
+		return "proxy_url", inst.ProxyURL
+	}
+	return "", ""
+}
+
+func proxyStatus(inst state.Instance) string {
+	key, value := proxyRecordSource(inst)
+	if key == "" {
+		return ""
+	}
+	quoted := strconv.QuoteToASCII(value)
+	if quoted[1:len(quoted)-1] != value || strings.ContainsRune(value, ' ') {
+		value = quoted
+	}
+	return " " + key + "=" + value
+}
+
+func renderSettings(inst state.Instance, endpoints []string) []byte {
+	if len(endpoints) == 0 {
+		return settingsBytes
+	}
+	// JSON strings and arrays are valid YAML flow syntax. The provenance
+	// comment uses an ASCII quoted string so it cannot introduce a new line.
+	list, _ := json.Marshal(endpoints) // []string is always encodable
+	key, value := proxyRecordSource(inst)
+	return fmt.Appendf(bytes.Clone(settingsBytes), "%s%s\n# blip %s=%s\n", proxySettingsKey, list, key, strconv.QuoteToASCII(value))
+}
+
+func validProxySettings(disk []byte, inst state.Instance) bool {
+	if inst.ProxyFile != "" && (inst.ProxyURL != "" || !filepath.IsAbs(inst.ProxyFile) || filepath.Clean(inst.ProxyFile) != inst.ProxyFile || strings.ContainsRune(inst.ProxyFile, 0)) {
+		return false
+	}
+	suffix, ok := bytes.CutPrefix(disk, settingsBytes)
+	if !ok {
+		return false
+	}
+	suffix, ok = bytes.CutPrefix(suffix, []byte(proxySettingsKey))
+	if !ok {
+		return false
+	}
+	list, _, ok := bytes.Cut(suffix, []byte("\n"))
+	if !ok {
+		return false
+	}
+	var endpoints []string
+	if json.Unmarshal(list, &endpoints) != nil || len(endpoints) == 0 {
+		return false
+	}
+	if inst.ProxyURL != "" && (len(endpoints) != 1 || endpoints[0] != inst.ProxyURL) {
+		return false
+	}
+	for _, endpoint := range endpoints {
+		if !proxyconfig.ValidEndpoint(endpoint) {
+			return false
+		}
+	}
+	return bytes.Equal(disk, renderSettings(inst, endpoints))
 }
 
 // sameContainer reports whether two ids name the same container: they are
@@ -414,25 +498,22 @@ func statusRef(ref string) string {
 	return strings.ReplaceAll(ref, "\r", `\r`)
 }
 
-// coldStart is §9 step 3: status, settings, pull, create, start, wait, state.
+// coldStart validates the selected source before progress or settings writes.
 func (f *flow) coldStart() *failure {
+	endpoints, err := f.proxy.Endpoints()
+	if err != nil {
+		return &failure{2, codeInvalidFlag, err.Error()}
+	}
+	inst := state.Instance{ProxyFile: f.proxy.File, ProxyURL: f.proxy.URL}
+	applied := renderSettings(inst, endpoints)
 	fmt.Fprintf(f.stdout, startingFormat, statusRef(f.image))
-	if fail := f.writeSettingsOrFail(); fail != nil {
-		return fail
+	if err := f.writeSettings(applied); err != nil {
+		return &failure{exitState, codeSettingsWrite, fmt.Sprintf("write %s: %v", f.settingsPath, err)}
 	}
 	if fail := f.pull(); fail != nil {
 		return fail
 	}
-	return f.createStartWait()
-}
-
-// writeSettingsOrFail writes the embedded settings, mapping a write error to
-// §9's settings_write exit 5.
-func (f *flow) writeSettingsOrFail() *failure {
-	if err := f.writeSettings(); err != nil {
-		return &failure{exitState, codeSettingsWrite, fmt.Sprintf("write %s: %v", f.settingsPath, err)}
-	}
-	return nil
+	return f.createStartWait(inst, settingsDigest(applied))
 }
 
 // pull fetches the selected ref, once per run. Its chatter is discarded:
@@ -452,7 +533,7 @@ func (f *flow) pull() *failure {
 // createStartWait is the cold start's mutation half: a fresh secret, create,
 // start, the read-back inspect, readiness, the state record and the started
 // summary.
-func (f *flow) createStartWait() *failure {
+func (f *flow) createStartWait(inst state.Instance, digest string) *failure {
 	secret, err := newSecret()
 	if err != nil {
 		return &failure{exitFailure, codeRuntimeError, fmt.Sprintf("generate %s: %v", secretVariable, err)}
@@ -466,7 +547,7 @@ func (f *flow) createStartWait() *failure {
 		Labels: map[string]string{
 			ownerLabel:    f.owner,
 			imageLabel:    f.image,
-			settingsLabel: settingsDigest(),
+			settingsLabel: digest,
 		},
 		BindSource: f.settingsPath,
 		BindTarget: settingsTarget,
@@ -504,18 +585,16 @@ func (f *flow) createStartWait() *failure {
 		return &failure{exitFailure, codeStartFailed, fmt.Sprintf("container %s never answered %s/healthz", id, baseURL)}
 	}
 
-	inst := state.Instance{
-		URL:         baseURL,
-		ContainerID: id,
-		Backend:     f.backend.Name(),
-		Version:     f.image,
-		StartedAt:   time.Now().UTC(),
-	}
+	inst.URL = baseURL
+	inst.ContainerID = id
+	inst.Backend = f.backend.Name()
+	inst.Version = f.image
+	inst.StartedAt = time.Now().UTC()
 	if err := state.Save(f.statePath, inst); err != nil {
 		f.cleanup(id)
 		return &failure{exitState, codeSettingsWrite, fmt.Sprintf("write %s: %v", f.statePath, err)}
 	}
-	fmt.Fprintf(f.stdout, startedFormat, inst.URL, inst.Backend, inst.ContainerID, statusRef(inst.Version))
+	fmt.Fprintf(f.stdout, startedFormat, inst.URL, inst.Backend, inst.ContainerID, statusRef(inst.Version), proxyStatus(inst))
 	return nil
 }
 
@@ -558,12 +637,11 @@ func (f *flow) cleanup(id string) {
 	}
 }
 
-// writeSettings writes the embedded bytes to the settings path only when the
-// file differs; the directory is 0700 and the file 0644. It runs only on the
-// cold-start path, after any unusable record has already been refused.
-func (f *flow) writeSettings() error {
+// writeSettings writes the applied bytes only when the file differs; the
+// directory is 0700 and the file 0644. It runs only on the cold-start path.
+func (f *flow) writeSettings(applied []byte) error {
 	disk, err := os.ReadFile(f.settingsPath)
-	if err == nil && bytes.Equal(disk, settingsBytes) {
+	if err == nil && bytes.Equal(disk, applied) {
 		// The bytes are right but the bind source must be readable by the
 		// container's own user, so the mode is corrected on the file that is
 		// there: no rewrite, no replacement, no mtime change.
@@ -575,7 +653,7 @@ func (f *flow) writeSettings() error {
 	if err := os.MkdirAll(filepath.Dir(f.settingsPath), 0o700); err != nil {
 		return err
 	}
-	if err := os.WriteFile(f.settingsPath, settingsBytes, 0o644); err != nil {
+	if err := os.WriteFile(f.settingsPath, applied, 0o644); err != nil {
 		return err
 	}
 	// WriteFile's mode applies only at create, so a pre-existing file keeps
@@ -654,10 +732,10 @@ func waitReady(ctx context.Context, baseURL string) bool {
 	}
 }
 
-// settingsDigest is the hex sha256 of the embedded settings bytes, the value
-// of the com.blip.settings-sha256 label.
-func settingsDigest() string {
-	sum := sha256.Sum256(settingsBytes)
+// settingsDigest is the hex sha256 of the installed settings bytes, the
+// value of the com.blip.settings-sha256 label.
+func settingsDigest(data []byte) string {
+	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
 
