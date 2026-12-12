@@ -1,9 +1,8 @@
 // The read command (DESIGN §7): multi-URL fetch, extraction and the
 // array-always payload.
 //
-// read is direct egress: it names its own targets, never resolves an
-// instance URL and never looks at config. The global --url flag is
-// validated like every command's and then ignored.
+// read names its own targets and optionally its own proxy. It never
+// resolves an instance URL; the global --url flag is validated, then ignored.
 package cli
 
 import (
@@ -12,11 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"strings"
 
 	"github.com/spf13/pflag"
 
+	"github.com/encador/blip/internal/proxyconfig"
 	"github.com/encador/blip/internal/read"
 )
 
@@ -37,13 +38,13 @@ const (
 // readFailure is the payload entry of a failed URL in a multi-URL run: the
 // named URL and the error object, with no content keys.
 type readFailure struct {
-	URL   string    `json:"url"`
-	Error errorBody `json:"error"`
+	URL      string    `json:"url"`
+	Error    errorBody `json:"error"`
+	ProxyURL string    `json:"proxy_url,omitempty"`
 }
 
 // runRead is the read command. Global flags may appear before or after
-// the command word; read never resolves an instance URL (direct
-// egress).
+// the command word; read never resolves an instance URL.
 func runRead(ctx context.Context, args []string, globalURL string, globalURLSet bool, stdout, stderr io.Writer) int {
 	fs := pflag.NewFlagSet("read", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -56,6 +57,8 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 	sections := fs.StringArray("section", nil, "one section by id or heading text; repeatable")
 	forQuery := fs.String("for", "", "rank passages against the query")
 	links := fs.Bool("links", false, "main-content links only")
+	proxy := fs.String("proxy", "", "use one SOCKS5 endpoint")
+	proxies := fs.String("proxies", "", "draw one SOCKS5 endpoint from a pool file")
 	if err := fs.Parse(args); err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
@@ -90,14 +93,32 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 		return fail(stderr, codeInvalidFlag, viewMsg)
 	}
 
+	if !fs.Changed("proxy") {
+		proxy = nil
+	}
+	if !fs.Changed("proxies") {
+		proxies = nil
+	}
+	source, err := proxyconfig.Select(proxies, proxy, "BLIP_READ_PROXIES", "BLIP_READ_PROXY")
+	if err != nil {
+		return fail(stderr, codeInvalidFlag, err.Error())
+	}
+	endpoints, err := source.Endpoints()
+	if err != nil {
+		return fail(stderr, codeInvalidFlag, err.Error())
+	}
+
 	urls, usageMsg := readNamedURLs(fs.Args())
 	if usageMsg != "" {
 		return fail(stderr, codeInvalidFlag, usageMsg)
 	}
 
-	// One fetcher per invocation, built from every named URL: the call's
-	// site rule is the set of sites it was asked for.
-	fetcher, err := read.NewFetcher(*allowPrivate, urls...)
+	// Draw once and share the route and site rule across the invocation.
+	var endpoint string
+	if len(endpoints) != 0 {
+		endpoint = endpoints[rand.IntN(len(endpoints))]
+	}
+	fetcher, err := read.NewFetcherWithProxy(*allowPrivate, endpoint, urls...)
 	if err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
@@ -119,12 +140,14 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 				return failAs(stderr, readExitCode(rerr.Code), rerr.Code, rerr.Message)
 			}
 			entries = append(entries, readFailure{
-				URL:   named,
-				Error: errorBody{Code: rerr.Code, Message: rerr.Message},
+				URL:      named,
+				Error:    errorBody{Code: rerr.Code, Message: rerr.Message},
+				ProxyURL: endpoint,
 			})
 			continue
 		}
 		produced++
+		doc.ProxyURL = endpoint
 		entries = append(entries, doc)
 	}
 

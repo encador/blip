@@ -2,7 +2,6 @@
 //
 // This file is the fetch engine: one GET per URL, manual redirects under
 // the call's site rule, the private-address guard and the 5 MiB body cap.
-// Extraction (task 2) and the CLI (task 3) are later jobs.
 package read
 
 import (
@@ -77,18 +76,32 @@ type Fetcher struct {
 // caller named in that call; a malformed named URL (not a parseable
 // http(s) URL with a non-empty host) is an error, not a skip.
 func NewFetcher(allowPrivate bool, namedURLs ...string) (*Fetcher, error) {
-	return newFetcher(nil, false, allowPrivate, namedURLs)
+	return newFetcher(nil, false, allowPrivate, "", namedURLs)
+}
+
+// NewFetcherWithProxy builds the fetcher for one call using a single
+// validated SOCKS5 endpoint URL, or direct if endpoint is empty. Both SOCKS5
+// schemes resolve targets locally.
+func NewFetcherWithProxy(allowPrivate bool, endpoint string, namedURLs ...string) (*Fetcher, error) {
+	if endpoint == "" {
+		return NewFetcher(allowPrivate, namedURLs...)
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return nil, errors.New("read: invalid SOCKS5 endpoint")
+	}
+	return newFetcher(nil, false, allowPrivate, u.Host, namedURLs)
 }
 
 // NewFetcherWithTLSRoot is NewFetcher with custom TLS roots (nil = system).
 // Test seam for self-signed httptest servers.
 func NewFetcherWithTLSRoot(rootCAs *x509.CertPool, allowPrivate bool, namedURLs ...string) (*Fetcher, error) {
-	return newFetcher(rootCAs, true, allowPrivate, namedURLs)
+	return newFetcher(rootCAs, true, allowPrivate, "", namedURLs)
 }
 
 // newFetcher parses the named URLs, derives the call's site rule from their
 // hosts and builds the one client every fetch of the call shares.
-func newFetcher(rootCAs *x509.CertPool, useTLSRoot, allowPrivate bool, namedURLs []string) (*Fetcher, error) {
+func newFetcher(rootCAs *x509.CertPool, useTLSRoot, allowPrivate bool, proxyAddr string, namedURLs []string) (*Fetcher, error) {
 	hosts := make([]string, 0, len(namedURLs))
 	for i, raw := range namedURLs {
 		u, err := parseHTTPURL(raw)
@@ -101,9 +114,16 @@ func newFetcher(rootCAs *x509.CertPool, useTLSRoot, allowPrivate bool, namedURLs
 	}
 
 	var client *http.Client
-	if useTLSRoot {
+	switch {
+	case proxyAddr != "":
+		var err error
+		client, err = egress.NewSiteWithSOCKS5(dialTimeout, allowPrivate, proxyAddr, hosts...)
+		if err != nil {
+			return nil, err
+		}
+	case useTLSRoot:
 		client = egress.NewSiteWithTLSRoot(dialTimeout, chainTimeout, rootCAs, allowPrivate, hosts...)
-	} else {
+	default:
 		client = egress.NewSiteWithTimeout(dialTimeout, chainTimeout, allowPrivate, hosts...)
 	}
 	// Redirects are followed by Fetch under the per-hop policy, never by

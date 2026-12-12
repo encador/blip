@@ -133,6 +133,8 @@ Read flags:
   --section <id|heading>  one section by id or heading text; repeatable
   --for <query>           rank passages against the query
   --links                 main-content links only
+  --proxy URL             use one SOCKS5 endpoint
+  --proxies FILE          draw one SOCKS5 endpoint from a pool file
   --allow-private         permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)
 
 The view flags --outline, --section, --for and --links are mutually
@@ -146,6 +148,17 @@ is an entry pairing its url with an error object whose code and message keys
 mirror the stderr error; check error.code per entry. At least one URL that
 produced content is exit 0, none at all is exit 7. A single URL keeps its
 own 3/4/5.
+
+Proxy precedence: --proxies FILE > --proxy URL > BLIP_READ_PROXIES >
+BLIP_READ_PROXY > direct. Only the winning input is validated; blank env
+values are unset. Use unauthenticated socks5:// or socks5h:// URLs with a host
+and port, without paths, queries or fragments. A pool is a regular text file
+up to 1 MiB with one endpoint per line, ignoring blank lines and surrounding
+whitespace. One randomly selected entry serves every URL and redirect, with
+no proxy switching or direct fallback. Read resolves target names locally
+even with socks5h:// and applies the same destination checks as direct reads.
+Proxied stdout entries (including errors) add proxy_url naming the selected
+endpoint, not an exit IP or proof of connection. Direct reads omit it.
 
 Redirects are followed only within the named site's registrable domain, at
 most 5 hops; a refused hop is error.code redirect_blocked naming the target,
