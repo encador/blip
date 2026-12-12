@@ -36,16 +36,6 @@ link the evidence, and note any constraint a fix must preserve. An entry
 neither schedules work nor authorizes a fix. Move it into milestone scope
 when an approved job takes it on.
 
-### Closed without implementation
-
-- **M16 image digest aliases survive `instance down` — superseded by M17.**
-  [Runner 0361](work/0361-latest-searxng-image.runner/log.md) observed an exact
-  digest alias remaining after `down`, and [runner 0378](work/0378-simplify-managed-image.runner/log.md)
-  confirmed that a legacy alias can still be cached. M17 removed Blip's
-  automatic alias creation and left image identity and caching to nerdctl
-  ([DESIGN §9](DESIGN.md#9-blip-instance-updown)). Retention is therefore
-  not a Blip cleanup defect. Disk impact is unmeasured; no pruning is planned.
-
 ## M1 — Skeleton & configuration
 
 `main.go` → `internal/cli` dispatch for all four commands (stubs for the
