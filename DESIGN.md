@@ -124,9 +124,9 @@ There is no query cache or history.
 | thing | value |
 |---|---|
 | managed directory | `~/.local/state/blip/` — home from the OS account of the UID in the ownership label, not from environment variables |
-| state file | `instance.json` in the managed directory — `{url, container_id, backend, version, started_at}`; `version` is the selected image ref, also carried by `com.blip.image` |
+| state file | `instance.json` in the managed directory — `{url, container_id, backend, version, started_at}` plus optional `proxy_file` or `proxy_url` (§9); `version` is the selected image ref, also carried by `com.blip.image` |
 | lock | nonblocking exclusive `flock` on the managed directory itself; no lockfile |
-| settings file | `settings.yml` in the managed directory — embedded bytes, written by blip, never parsed |
+| settings file | `settings.yml` in the managed directory — embedded defaults plus optional installed proxy settings (§10) |
 | container | name `blip-searxng-<uid>`; labels `com.blip.searxng=<uid>`, `com.blip.settings-sha256`, `com.blip.image` |
 | env | `BLIP_SEARXNG_URL` (accepted alias: `SEARXNG_URL`) |
 
@@ -148,7 +148,25 @@ hostless, port-only, or scheme-less value is exit `2` `invalid_flag` and
 never falls through. Flag and env URLs are user-managed by source, even
 when their text matches the saved URL. They bypass container and settings
 validation and do not cause managed writes. Doctor retains its file-only
-state diagnostic on that route (§8). `read` is independent.
+state diagnostic on that route (§8). `read` is independent of the instance URL.
+
+**Proxy inputs** (`instance up` and `read` only): `--proxies FILE` >
+`--proxy URL` > pool-file environment setting > single-URL environment
+setting > no proxy. The environment names are `BLIP_SEARCH_PROXIES` and
+`BLIP_SEARCH_PROXY` for `instance up`, and `BLIP_READ_PROXIES` and
+`BLIP_READ_PROXY` for `read`. Only the winning input is consulted or
+validated. Blank env values are unset; a blank winning flag is invalid.
+There are no global proxy flags, ambient proxy settings, or aliases.
+
+A pool is a regular plain-text file up to 1 MiB with one endpoint per line.
+Trim surrounding whitespace, skip blank lines, keep entry order and
+spelling after trimming, and require at least one entry. No comments,
+sections or stdin. Endpoints (including a trimmed single URL) are
+unauthenticated `socks5://` or `socks5h://` URLs with a hostname or IP and
+explicit numeric port 1–65535. No userinfo, path, query, fragment, or
+internal whitespace/control characters. Invalid selected input is exit
+`2` `invalid_flag`: name the source and bad entry's line number where
+applicable, without echoing invalid endpoint text.
 
 ## 5. Exit codes
 
@@ -275,6 +293,18 @@ blip read <url…>                # 1..N URLs, or - (one URL per line)
 | `--for <query>` | rank sections against the query (BM25 over heading+paragraph chunks); top 3 passages |
 | `--links` | main-content links only (`{text, url}`); navigation and footer excluded |
 | `--allow-private` | permit the §11.3 non-public set (default refused — SSRF guard) |
+| `--proxy URL` | use one SOCKS5 endpoint (§4) |
+| `--proxies FILE` | use one random endpoint from the pool (§4) |
+
+`read` is direct by default. If a pool wins, draw one entry uniformly at
+random per invocation and use it for every URL and redirect. No alternate
+proxy or direct fallback on failure. Connection or handshake failure is
+`unreachable`; destination refusals retain their existing classifications.
+Each object in the stdout array of a proxied invocation, including failed
+multi-URL entries, adds `proxy_url` with the selected endpoint. The field
+is absent on direct reads. It is not an exit IP or proof of a successful
+connection. Single-URL failures retain empty stdout and the existing stderr
+error object.
 
 **The view flags (`--outline`, `--section`, `--for`, `--links`) are mutually
 exclusive.** Any two in one call is exit `2`; an explicitly false view flag
@@ -502,12 +532,13 @@ instead of guessing):
 ## 8. `blip doctor`
 
 ```
-blip doctor [--probe] [--engines a,b] [--all-engines]
+blip doctor [--probe]
 ```
 
 **Default (no engine probes):** report the resolved URL **and its source**
-(`flag|env|state`) and the `instance.json` contents (five keys: `url`,
-`container_id`, `backend`, `version`, `started_at`; no port field). If the
+(`flag|env|state`) and the `instance.json` contents (§3.1), including the
+installed proxy file path or single URL when configured, never the pool
+contents. Reporting the source does not check proxy reachability. If the
 resolved URL is usable, request `/healthz` to check reachability. On the
 managed route this requires passing §9's structural validation first;
 there is no extra readiness request. There is no engine traffic.
@@ -524,11 +555,9 @@ the shared `no_url` hint on stderr.
 ok`. Exit: `0` healthy; `4` if an attempted reachability check failed — it
 wins over problems, and the payload carries both; `5` for problems or a
 failed engine otherwise, except `runtime.unavailable` on an unverified
-managed record is exit `4`; `2` for argument errors. M15's live acceptance
-budget is ≤ 25 s for a named probe of the five core managed engines below.
-A default probe still checks all seven enabled engines and can exit `5`
-if DuckDuckGo or Brave fails. For comparison, M8's previous 11-engine set
-took 4–9 s in its live measurements (2026-11-27, DECISIONS).
+managed record is exit `4`; `2` for argument errors. A managed probe
+checks all seven enabled engines and can exit `5` for an individual
+upstream failure.
 
 **Problems carry call-level findings, from a closed registry** (pinned
 2026-11-25, DECISIONS): `state.invalid` — on the managed route, confirmed
@@ -559,7 +588,7 @@ engine list) → a `format=json` preflight (`GET /search?q=blip-doctor&format=js
 a 403 becomes `problems:[{code:"settings.formats"}]` — it checks the
 *effective* configuration, not the mounted file) → per-engine probes. A
 preflight failure aborts before any engine probe (`engines: []`). Order:
-`/healthz` → `/config` → `--engines` name validation → preflight → probes,
+`/healthz` → `/config` → preflight → probes of enabled engines only,
 sequential in `/config` order. Budgets: `/healthz` dial 1 s / total 5 s;
 `/config`, the preflight and each engine probe dial 1 s / total 20 s (the
 constants live in `internal/search`; the caller's context is always
@@ -569,35 +598,24 @@ over the cap is the existing unusable-body finding for its step
 preflight, the engine's `error` for a probe; 2026-11-28, DECISIONS).
 In the JSON payload, `engines[].name` and `engines[].error` echo at most
 their first 500 runes, without a truncation marker. That cap is for display
-only: the full decoded name from `/config` is used for selection, the
-`engines` query value, and exact matching in `unresponsive_engines`.
-Distinct engines can have the same displayed name; the display value is
-not necessarily a valid `--engines` value. There is no total deadline
-across engines: the sequence runs on per-engine budgets, and
-`--all-engines` against a stock instance runs as long as its engine list
-takes — §8's wall-time line describes the managed set only.
+only: the full decoded name from `/config` is used for the `engines` query
+value and exact matching in `unresponsive_engines`. Distinct engines can
+have the same displayed name. There is no total deadline across engines:
+the sequence runs on per-engine budgets.
 
 **The per-engine probe** is one
 `GET /search?q=blip-doctor&format=json&engines=<name>` — SearXNG's `engines`
-request parameter selects exactly those engines (verified in source,
-`searx/webadapter.py:181-199`; upstream drops unknown names silently, so
-blip validates names against `/config` itself). ok is request-level: a 2xx
+request parameter selects the advertised engine. `ok` is request-level: a 2xx
 with the engine absent from `unresponsive_engines`. `results` is the raw
 result count, no cap, and **0 results with no unresponsive entry is data,
 not a failure** — the probe query is no ground truth. `error` is the
 unresponsive reason verbatim, else `http <status>` or the transport error;
 `latency_ms` the whole request's wall time.
 
-**Probe-set selection** (pinned 2026-11-25, DECISIONS): candidates are the
-`/config` engine list in order; the default probe set is the enabled ones;
-`--all-engines` probes all; `--engines` selects from the **full** list
-regardless of enabled — the user naming an engine outranks its default. A
-name unknown to `/config` → exit `2` `invalid_flag` naming it, checked
-after `/config` and before any probe request. `--engines`/`--all-engines`
-without `--probe` → exit `2`; both together allowed, the named set wins;
-`--engines` values are trimmed and a blank-after-trim value is
-`invalid_flag`. The trimmed value must match the full decoded name,
-not a displayed prefix.
+**Probe-set selection:** the targeted instance's enabled `/config` engines,
+in response order, for both managed and user-managed URLs. No second
+engine list or selection flags. The former `--engines` and `--all-engines`
+flags are unknown flags (`2` `invalid_flag`, no HTTP).
 
 Output JSON:
 `{ok, url, source, reachable, instance, version, limiter, public_instance,
@@ -626,7 +644,7 @@ DuckDuckGo and Brave stay enabled regardless of probe or search results.
 ## 9. `blip instance up|down`
 
 ```
-blip instance up   [--image TAG]
+blip instance up   [--image TAG] [--proxy URL] [--proxies FILE]
 blip instance down
 ```
 
@@ -660,9 +678,9 @@ nerdctl short IDs) and owner, and have no additional or mismatched labelled
 containers. A record pointing to a gone or stopped container is invalid.
 The running container must publish the recorded exact URL
 `http://127.0.0.1:<published-port>`, with a port in 1–65535 and no other
-components. Its settings label must match the embedded hash, the on-disk
-`settings.yml` must match the embedded bytes, and the image label must
-match the saved image ref. A labelled container without a record is an
+components. Its on-disk `settings.yml` must match the settings label and be
+consistent with the current embedded defaults and saved proxy source (§10).
+The image label must match the saved image ref. A labelled container without a record is an
 orphan, never adopted.
 
 `up` also checks the selected ref against the record. The default is
@@ -676,6 +694,19 @@ reason and telling the caller to run `blip instance down` then
 `blip instance up`. No probing on structural refusal and no replacement,
 pull, restart or repair on refusal. Runtime or cancellation failures are
 exit `4`.
+
+**Proxy source.** `up` accepts the §4 search inputs. No input reuses the
+installed source on a healthy running instance; on cold creation it
+means no proxy. For a running instance an explicitly supplied source must
+match the recorded absolute, lexically cleaned file path or trimmed single
+URL. A different source is `state_mismatch`, before readiness. Never read
+the source pool file on reuse or during managed validation. Editing,
+replacing or deleting it does not change a running instance. To apply
+edits or change or clear the source, run `down` then `up` with the desired
+input. `down` rejects the proxy flags and ignores proxy environment inputs.
+The record adds at most one of `proxy_file` and `proxy_url`, and successful
+`up` reports that same field on its single status line without listing the
+pool. Without a proxy source the record and output are unchanged.
 
 Managed `search` and `doctor` use the structural check without comparing
 to a default or selected image and without an extra readiness poll.
@@ -793,16 +824,21 @@ outgoing:
 
 `search.formats` has **no** env mapping (`-e SEARXNG_SEARCH_FORMATS=…` still
 yields 403), so a file is unavoidable. `secret_key` does map: the file carries
-no secret and stays byte-identical across installs; `instance up` passes
-`SEARXNG_SECRET=<random>` in the container environment at create time.
+no secret; `instance up` passes `SEARXNG_SECRET=<random>` in the container
+environment at create time.
 
-Blip provisions the file from embedded bytes on cold creation and never
-parses it (`doctor --probe` tests `format=json` by request). Ensure 0644
-before create, correcting mode alone when bytes already match. A write
-failure is exit 5 `settings_write`. Validation compares the embedded hash
-label and checks the on-disk bytes; missing or modified settings on a
-recorded instance require `down` then `up`. Refusal and healthy reuse do
-not rewrite settings.
+Blip provisions embedded bytes on cold creation. If a proxy is selected,
+validate its input before progress, settings writes, pull, create and
+readiness, and render the ordered URLs under `outgoing.proxies` for `all://`
+(one list entry for a single URL). SearXNG owns round robin per outbound
+engine request, not per Blip search. Ensure 0644 before create, correcting
+mode alone when bytes already match. A write failure is exit 5
+`settings_write`. Validation checks the actual installed bytes against the
+container's SHA-256 label, and verifies the current defaults, installed
+settings shape and recorded proxy source without reopening the original
+pool file. Without a proxy the settings are exactly the embedded bytes.
+Missing or modified installed settings require `down` then `up`. Refusal
+and healthy reuse do not rewrite settings.
 
 ## 11. Egress and privacy invariants
 
@@ -812,12 +848,13 @@ not rewrite settings.
 2. **Errors are terminal.** Unreachable or misconfigured → exit 4/5, never a
    reroute.
 3. **Verifiable, not documented.** Every call gets a client from
-   `internal/egress` whose `DialContext` rejects any host outside the rule
-   for that call: the instance's host for `search`; for `read`, the hosts the
-   caller named plus redirect hops within their registrable domains. The
-   transport is built with `Proxy: nil` — the proxy environment must not add
-   an egress destination. A test asserts no request dials outside its rule.
-   `search` never follows redirects; §6 defines how it classifies them.
+   `internal/egress` that rejects any destination outside the rule for that
+   call: the instance's host for `search`; for `read`, the hosts the caller
+   named plus redirect hops within their registrable domains. Ambient proxy
+   environment variables cannot add a destination. A proxied read dials its
+   one explicitly selected SOCKS endpoint and enforces the destination rule
+   before tunnelling (see below). `search` never follows redirects; §6
+   defines how it classifies them.
    `read` refuses non-public addresses unless `--allow-private` is set
    (2026-11-28, DECISIONS: the refused set is loopback,
    RFC1918/ULA, link-local, and everything that is not global unicast or
@@ -828,10 +865,14 @@ not rewrite settings.
 4. **No telemetry, no phone-home, no update checks.**
 5. **`blip doctor` names the destination** in its JSON output, so an agent
    can verify where its query went.
-6. **Reads are direct.** `blip read` connects to the target site from the
-   user's machine, no instance in front of it; no cookies; `Referer` only on
-   same-origin hops; nothing fetched that the caller did not name, save an
-   in-domain redirect hop.
+6. **Reads are direct by default.** `blip read` never uses SearXNG. For an
+   explicit SOCKS5 route the proxy endpoint is separately authorised
+   infrastructure and can itself be private. Resolve each destination
+   locally (also with `socks5h://`), check the site and private-address
+   rules, and pass only checked IP literals to the proxy. Keep the original
+   hostname for HTTP Host and TLS verification and keep DNS and SOCKS
+   negotiation within the connect and chain budgets. No cookies; `Referer`
+   only on same-origin hops; no fetch outside the named sites.
 7. **No query data is recorded.** Only lifecycle commands create managed
    files or directories: the account state directory, `instance.json`
    and its atomic-save temporary files, and `settings.yml`. No lockfile.

@@ -29,6 +29,8 @@ see [DESIGN.md](DESIGN.md) for the current contract.
 | M20 | Dev VM install task | Manually update the PATH binary using Go's install directory and best-effort teardown (job 0395) | done |
 | M21 | Explicit managed instance lifecycle | Explicit teardown and creation; validate managed requests; document `task check` as the gate ([job 0399](work/0399-managed-instance-output.architect/job.md)) | done |
 
+| M22 | Managed search and read proxies | Explicit SOCKS5 inputs and managed refresh; read destination checks and proxy reporting; enabled-only doctor probing ([job 0413](work/0413-managed-proxies-and-doctor.architect/job.md)) | open |
+
 ## Open Issues
 
 Confirmed issues not yet assigned to a milestone. Record what was observed,
