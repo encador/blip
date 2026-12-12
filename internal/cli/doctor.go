@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/spf13/pflag"
@@ -35,8 +34,8 @@ type doctorProblem struct {
 }
 
 // doctorNameRunes caps the emitted engines[].name (DESIGN §8): the /config
-// name is the engine's identity for selection, the engines query value and
-// exact unresponsive matching, and only the display value is cut here. No
+// name is the engine's identity for the engines query value and exact
+// unresponsive matching, and only the display value is cut here. No
 // marker, and duplicate display names are intentional: distinct engines can
 // share a prefix.
 const doctorNameRunes = 500
@@ -90,9 +89,7 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 	fs := pflag.NewFlagSet("doctor", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.SortFlags = false
-	probe := fs.Bool("probe", false, "also read /config and probe engines")
-	engines := fs.StringSlice("engines", nil, "engines to probe")
-	allEngines := fs.Bool("all-engines", false, "probe every engine in /config")
+	probe := fs.Bool("probe", false, "also read /config and probe enabled engines")
 	url := fs.String("url", "", "instance URL")
 	help := fs.Bool("help", false, "show help")
 	if err := fs.Parse(args); err != nil {
@@ -116,23 +113,6 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 	}
 	if !checkURLFlag(stderr, flagURL, flagURLSet) {
 		return exitError
-	}
-
-	// Probe-set arguments: --engines and --all-engines only mean something
-	// with --probe. `--engines ""` yields zero values from pflag's CSV
-	// split, so a changed-but-empty list is rejected as its own rule; the
-	// remaining values are trimmed and a blank after trimming is refused.
-	enginesChanged := fs.Changed("engines")
-	if enginesChanged && len(*engines) == 0 {
-		return fail(stderr, codeInvalidFlag, "invalid --engines: no engine names given")
-	}
-	for _, name := range *engines {
-		if strings.TrimSpace(name) == "" {
-			return fail(stderr, codeInvalidFlag, "invalid --engines: a blank engine name")
-		}
-	}
-	if (enginesChanged || fs.Changed("all-engines") || *allEngines) && !*probe {
-		return fail(stderr, codeInvalidFlag, "--engines and --all-engines require --probe")
 	}
 
 	if len(fs.Args()) > 0 {
@@ -201,11 +181,6 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 			payload.Limiter = &cfg.Limiter
 			payload.PublicInstance = &cfg.PublicInstance
 
-			selected, unknown := doctorProbeSet(cfg, *engines, enginesChanged, *allEngines)
-			if unknown != "" {
-				return fail(stderr, codeInvalidFlag, fmt.Sprintf("invalid --engines: unknown engine %q", unknown))
-			}
-
 			entries := []doctorEngine{}
 			if preflightErr := search.Preflight(ctx, base); preflightErr != nil {
 				problemCode := codeSearchUnavailable
@@ -215,7 +190,10 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 				}
 				problems = append(problems, doctorProblem{Code: problemCode, Message: preflightErr.Error()})
 			} else {
-				for _, candidate := range selected {
+				for _, candidate := range cfg.Engines {
+					if !candidate.Enabled {
+						continue
+					}
 					// Identity is the full /config name, for the request and for
 					// exact matching; only the emitted name is capped.
 					res := search.Probe(ctx, base, candidate.Name)
@@ -265,46 +243,6 @@ func runDoctor(ctx context.Context, args []string, globalURL string, globalURLSe
 	default:
 		return exitNoConfig
 	}
-}
-
-// doctorProbeSet selects the engines to probe from the full /config candidate
-// list, in /config order (DESIGN §8). A named set (`--engines`, trimmed) wins
-// over `--all-engines`, and selects names from the full list regardless of
-// enabled; `--all-engines` takes every candidate; the default takes the
-// enabled ones. An unknown name is returned so the caller can report it as
-// an argument error before any probe request.
-func doctorProbeSet(cfg *search.InstanceConfig, named []string, namedSet, all bool) ([]search.InstanceEngine, string) {
-	selected := make([]search.InstanceEngine, 0, len(cfg.Engines))
-
-	if namedSet {
-		wanted := make(map[string]bool, len(named))
-		for _, name := range named {
-			wanted[strings.TrimSpace(name)] = true
-		}
-		known := make(map[string]bool, len(cfg.Engines))
-		for _, engine := range cfg.Engines {
-			known[engine.Name] = true
-		}
-		for _, name := range named {
-			trimmed := strings.TrimSpace(name)
-			if !known[trimmed] {
-				return nil, trimmed
-			}
-		}
-		for _, engine := range cfg.Engines {
-			if wanted[engine.Name] {
-				selected = append(selected, engine)
-			}
-		}
-		return selected, ""
-	}
-
-	for _, engine := range cfg.Engines {
-		if all || engine.Enabled {
-			selected = append(selected, engine)
-		}
-	}
-	return selected, ""
 }
 
 // readDoctorState is the file-only diagnosis for user-managed URLs. It

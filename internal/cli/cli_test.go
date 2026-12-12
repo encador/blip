@@ -1504,9 +1504,7 @@ with no engine traffic. Invalid managed state is reported before HTTP (exit
 local record findings but does not verify the managed container.
 
 Flags:
-      --probe          also read /config and probe engines (online, slower)
-      --engines a,b    engines to probe (requires --probe)
-      --all-engines    probe every engine in /config (requires --probe)
+      --probe          also read /config and probe enabled engines (online, slower)
 
 Findings are the payload: doctor writes its single-line JSON to stdout on
 every diagnosis, including failing ones, so the findings and the exit code

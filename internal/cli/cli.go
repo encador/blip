@@ -110,9 +110,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		// --url (M1's order).
 		return runSearch(ctx, positional[1:], *url, fs.Changed("url"), stdout, stderr)
 	case "doctor":
-		// Doctor parses its own flagset (--probe, --engines, --all-engines)
-		// before resolving, so --help in either position wins over a bad
-		// --url (M1's order), as search does.
+		// Like search, doctor parses its own flags before validating --url.
 		return runDoctor(ctx, positional[1:], *url, fs.Changed("url"), stdout, stderr)
 	case "read":
 		// Direct egress: read never resolves an instance URL, but the

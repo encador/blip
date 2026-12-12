@@ -447,10 +447,6 @@ func TestDoctorArgumentErrors(t *testing.T) {
 		args []string
 	}{
 		{"positional arg", []string{"doctor", "foo"}},
-		{"engines without probe", []string{"doctor", "--engines", "a"}},
-		{"all-engines without probe", []string{"doctor", "--all-engines"}},
-		{"engines empty", []string{"doctor", "--engines", ""}},
-		{"engines blank after trim", []string{"doctor", "--engines", " a ,, b"}},
 		{"bad url", []string{"doctor", "--url=garbage"}},
 		{"unknown flag", []string{"doctor", "--bogus"}},
 	}
@@ -473,8 +469,43 @@ func TestDoctorArgumentErrors(t *testing.T) {
 	}
 }
 
-// Case 19 — --help: exit 0, text on stdout (never JSON), naming --probe,
-// --engines and --all-engines; stderr empty.
+func TestDoctorRemovedFlags(t *testing.T) {
+	for _, tc := range []struct {
+		flag  string
+		probe bool
+	}{
+		{"--engines", false},
+		{"--all-engines", false},
+		{"--engines", true},
+		{"--all-engines", true},
+	} {
+		t.Run(tc.flag+"/probe="+strconv.FormatBool(tc.probe), func(t *testing.T) {
+			isolateConfigEnv(t)
+			s := startDoctorProbeFake(t)
+			args := []string{"doctor", "--url", s.URL}
+			if tc.probe {
+				args = append(args, "--probe")
+			}
+			args = append(args, tc.flag)
+			if tc.flag == "--engines" {
+				args = append(args, doctorProbeEngineA)
+			}
+			var out, errb bytes.Buffer
+			code := runCLI(t, &out, &errb, args...)
+			if code != 2 || out.Len() != 0 || len(s.Requests()) != 0 {
+				t.Errorf("exit %d, stdout %q, requests %v; want exit 2, empty stdout, no HTTP", code, out.String(), s.Requests())
+			}
+			if code == 2 {
+				errCode, msg := decodeErr(t, strings.TrimSpace(errb.String()))
+				if errCode != "invalid_flag" || !strings.Contains(msg, "unknown flag: "+tc.flag) {
+					t.Errorf("stderr = %q; want invalid_flag for unknown flag %s", errb.String(), tc.flag)
+				}
+			}
+		})
+	}
+}
+
+// Case 19 — --help: exit 0, text on stdout (never JSON), stderr empty.
 func TestDoctorHelp(t *testing.T) {
 	isolateConfigEnv(t)
 
@@ -487,10 +518,8 @@ func TestDoctorHelp(t *testing.T) {
 	if strings.HasPrefix(strings.TrimSpace(text), "{") {
 		t.Fatalf("doctor --help must be text, never JSON: %q", text)
 	}
-	for _, want := range []string{"--probe", "--engines", "--all-engines"} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("doctor --help does not mention %q: %q", want, text)
-		}
+	if !strings.Contains(text, "--probe") {
+		t.Fatal("doctor --help does not mention --probe")
 	}
 	if errb.Len() != 0 {
 		t.Fatalf("doctor --help wrote to stderr: %q", errb.String())
@@ -628,35 +657,6 @@ func TestDoctorEmptyFlagURLDoesNotFallThroughToEnv(t *testing.T) {
 	}
 }
 
-// Pin 4 (review case 3's pinnable half) — `doctor --probe --engines ""` with
-// nothing else configured: exit 2, invalid_flag, stdout empty, zero requests
-// (argument validation runs before the probe stub). Bare --probe's stub body
-// is transitional and deliberately not pinned here.
-func TestDoctorProbeEnginesEmpty(t *testing.T) {
-	isolateConfigEnv(t)
-	s := testutil.Start(t)
-
-	var out, errb bytes.Buffer
-	code := runCLI(t, &out, &errb, "doctor", "--probe", "--engines", "")
-	if code != 2 {
-		t.Fatalf("doctor --probe --engines \"\": exit code %d, want 2", code)
-	}
-	if out.Len() != 0 {
-		t.Fatalf("doctor wrote a payload for a bad --engines: %q", out.String())
-	}
-	line := strings.TrimSpace(errb.String())
-	if strings.Count(line, "\n") != 0 {
-		t.Fatalf("JSON-mode stderr must be single-line: %q", errb.String())
-	}
-	errCode, _ := decodeErr(t, line)
-	if errCode != "invalid_flag" {
-		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
-	}
-	if requests := s.Requests(); len(requests) != 0 {
-		t.Fatalf("the fake recorded %d requests, want zero (argument validation runs before the probe stub): %+v", len(requests), requests)
-	}
-}
-
 // Pin 5 (review case 4) — BLIP_SEARXNG_URL=garbage with no state file: a
 // resolved but unusable base is unreachable-class. `doctor` → exit 4, a
 // single-line payload on stdout with ok:false, url "garbage", source "env",
@@ -760,7 +760,6 @@ const (
 	doctorProbeEngineOff = "wikipedia"
 	doctorProbeResults   = 2
 	doctorProbeReason    = "too many requests"
-	doctorProbeUnknown   = "nonexistent"
 )
 
 // doctorProbePayload is the --probe payload's fields the frozen cases read.
@@ -952,18 +951,45 @@ func doctorProbeRecorded(t *testing.T, s *testutil.SearXNG) (probes []testutil.R
 // enabled:true, ok:true, results:2, error:null, latency_ms>=0} in that key
 // order in the bytes.
 func TestDoctorProbeHealthy(t *testing.T) {
-	isolateConfigEnv(t)
-	s := startDoctorProbeFake(t)
+	for _, tc := range []struct {
+		source                string
+		first, disabled, last string
+	}{
+		{"flag", doctorProbeEngineA, doctorProbeEngineOff, doctorProbeEngineB},
+		{"state", "github", "duckduckgo", "google cse"},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			isolateConfigEnv(t)
+			s, port := testCLIStartHealthz(t)
+			s.RespondConfig(doctorProbeVersion, doctorProbeLimiter, doctorProbePublic, []testutil.Engine{
+				{Name: tc.first, Enabled: true},
+				{Name: tc.disabled, Enabled: false},
+				{Name: tc.last, Enabled: true},
+			})
+			s.RespondSearch("blip-doctor", testutil.Fill(doctorProbeResults), nil)
+			args := []string{"doctor", "--probe"}
+			if tc.source == "state" {
+				testCLIWithBackend(t, testCLIHealthyBackend(t, doctorContainerID, port))
+			} else {
+				args = append(args, "--url", s.URL)
+			}
+			var out, errb bytes.Buffer
+			if code := runCLI(t, &out, &errb, args...); code != 0 || errb.Len() != 0 {
+				t.Fatalf("doctor --probe: exit %d, stdout %q, stderr %q; want exit 0 and empty stderr", code, out.String(), errb.String())
+			}
+			payload, raw := decodeDoctorProbePayload(t, out.String())
+			if payload.Source == nil || *payload.Source != tc.source || !payload.OK || !payload.Reachable || string(raw["problems"]) != "[]" {
+				t.Fatalf("want a healthy diagnosis with source %q: %s", tc.source, out.String())
+			}
+			wantNames := []string{tc.first, tc.last}
+			wantHealthyDoctorProbe(t, payload, raw, wantNames)
+			wantDoctorProbeTrace(t, s.Requests(), wantNames...)
+		})
+	}
+}
 
-	var out, errb bytes.Buffer
-	code := runCLI(t, &out, &errb, "doctor", "--probe", "--url", s.URL)
-	if code != 0 {
-		t.Fatalf("doctor --probe against a healthy fake: exit code %d, want 0", code)
-	}
-	payload, raw := decodeDoctorProbePayload(t, out.String())
-	if errb.Len() != 0 {
-		t.Fatalf("doctor wrote to stderr: %q", errb.String())
-	}
+func wantHealthyDoctorProbe(t *testing.T, payload doctorProbePayload, raw map[string]json.RawMessage, wantNames []string) {
+	t.Helper()
 	if payload.Version == nil || *payload.Version != doctorProbeVersion {
 		t.Fatalf("version = %v, want the /config value %q", payload.Version, doctorProbeVersion)
 	}
@@ -973,7 +999,7 @@ func TestDoctorProbeHealthy(t *testing.T) {
 	if payload.PublicInstance == nil || *payload.PublicInstance != doctorProbePublic {
 		t.Fatalf("public_instance = %v, want the /config value %v", payload.PublicInstance, doctorProbePublic)
 	}
-	wantDoctorProbeEngineNames(t, payload.Engines, doctorProbeEngineA, doctorProbeEngineB)
+	wantDoctorProbeEngineNames(t, payload.Engines, wantNames...)
 
 	// The per-entry key order in the emitted bytes, and the measured entry
 	// values: enabled and ok true, the canned result count, error null.
@@ -984,7 +1010,7 @@ func TestDoctorProbeHealthy(t *testing.T) {
 	if len(entries) != len(payload.Engines) {
 		t.Fatalf("engines raw entries = %d, want %d", len(entries), len(payload.Engines))
 	}
-	for i, name := range []string{doctorProbeEngineA, doctorProbeEngineB} {
+	for i, name := range wantNames {
 		entry := payload.Engines[i]
 		if !entry.Enabled || !entry.OK {
 			t.Fatalf("engines[%d] = %+v, want enabled:true ok:true", i, entry)
@@ -1013,45 +1039,17 @@ func TestDoctorProbeHealthy(t *testing.T) {
 	}
 }
 
-// Case 2 — request order: the recording is exactly /healthz, /config, the
-// preflight /search with q=blip-doctor, format=json and no engines param,
-// then one /search per enabled engine with engines=<name> in /config order.
-func TestDoctorProbeRequestOrder(t *testing.T) {
-	isolateConfigEnv(t)
-	s := startDoctorProbeFake(t)
-
-	var out, errb bytes.Buffer
-	code := runCLI(t, &out, &errb, "doctor", "--probe", "--url", s.URL)
-	if code != 0 {
-		t.Fatalf("doctor --probe against a healthy fake: exit code %d, want 0", code)
+// wantDoctorProbeTrace expects /healthz, /config, an unrestricted JSON
+// preflight, then one /search for each enabled engine, in advertised order.
+func wantDoctorProbeTrace(t *testing.T, requests []testutil.Request, names ...string) {
+	t.Helper()
+	paths := []string{"/healthz", "/config", "/search"}
+	queries := []url.Values{nil, nil, {"q": {"blip-doctor"}, "format": {"json"}}}
+	for _, name := range names {
+		paths = append(paths, "/search")
+		queries = append(queries, url.Values{"q": {"blip-doctor"}, "format": {"json"}, "engines": {name}})
 	}
-
-	requests := s.Requests()
-	if len(requests) != 5 {
-		t.Fatalf("the fake recorded %d requests, want exactly 5 (/healthz, /config, preflight, two enabled probes): %+v", len(requests), requests)
-	}
-	for i, want := range []string{"/healthz", "/config", "/search", "/search", "/search"} {
-		if requests[i].Path != want {
-			t.Fatalf("request[%d] path = %q, want %q (sequence: %+v)", i, requests[i].Path, want, requests)
-		}
-	}
-
-	preflight := requests[2]
-	if got := preflight.Params.Get("q"); got != "blip-doctor" {
-		t.Fatalf("preflight q = %q, want %q", got, "blip-doctor")
-	}
-	if got := preflight.Params.Get("format"); got != "json" {
-		t.Fatalf("preflight format = %q, want %q", got, "json")
-	}
-	if enginesParam, present := preflight.Params["engines"]; present {
-		t.Fatalf("preflight carries engines = %v; the preflight must not name an engine", enginesParam)
-	}
-
-	for i, want := range []string{doctorProbeEngineA, doctorProbeEngineB} {
-		if got := requests[3+i].Params.Get("engines"); got != want {
-			t.Fatalf("probe %d engines param = %q, want %q (in /config order)", i, got, want)
-		}
-	}
+	wantDoctorTrace(t, requests, paths, queries)
 }
 
 // Case 3 — an engine in unresponsive_engines: that entry is ok:false with the
@@ -1126,120 +1124,6 @@ func TestDoctorProbeDisabledEngineNotProbed(t *testing.T) {
 	for _, name := range engineNames {
 		if name == doctorProbeEngineOff {
 			t.Fatalf("a request names the disabled engine %q: %v", doctorProbeEngineOff, engineNames)
-		}
-	}
-}
-
-// Case 6 — --all-engines: the disabled engine is probed too, its entry
-// enabled:false, three entries in /config order.
-func TestDoctorProbeAllEngines(t *testing.T) {
-	isolateConfigEnv(t)
-	s := startDoctorProbeFake(t)
-
-	var out, errb bytes.Buffer
-	runCLI(t, &out, &errb, "doctor", "--probe", "--all-engines", "--url", s.URL)
-	payload, _ := decodeDoctorProbePayload(t, out.String())
-	wantDoctorProbeEngineNames(t, payload.Engines, doctorProbeEngineA, doctorProbeEngineB, doctorProbeEngineOff)
-	if payload.Engines[2].Enabled {
-		t.Fatalf("engines[2] = %+v, want enabled:false for the disabled engine", payload.Engines[2])
-	}
-	_, engineNames := doctorProbeRecorded(t, s)
-	if len(engineNames) != 3 || engineNames[2] != doctorProbeEngineOff {
-		t.Fatalf("probed engines = %v, want all three in /config order including %q", engineNames, doctorProbeEngineOff)
-	}
-}
-
-// Case 7 — --engines naming the disabled engine without --all-engines: a
-// named engine outranks its default, so it is probed, and it is exactly that
-// entry in engines.
-func TestDoctorProbeEnginesNamesDisabledEngine(t *testing.T) {
-	isolateConfigEnv(t)
-	s := startDoctorProbeFake(t)
-
-	var out, errb bytes.Buffer
-	runCLI(t, &out, &errb, "doctor", "--probe", "--engines", doctorProbeEngineOff, "--url", s.URL)
-	payload, _ := decodeDoctorProbePayload(t, out.String())
-	wantDoctorProbeEngineNames(t, payload.Engines, doctorProbeEngineOff)
-	if payload.Engines[0].Enabled {
-		t.Fatalf("engines[0] = %+v, want enabled:false for the disabled engine", payload.Engines[0])
-	}
-	_, engineNames := doctorProbeRecorded(t, s)
-	if len(engineNames) != 1 || engineNames[0] != doctorProbeEngineOff {
-		t.Fatalf("probed engines = %v, want exactly [%q]", engineNames, doctorProbeEngineOff)
-	}
-}
-
-// Case 8 — --engines subset: two enabled engines, --engines names the second
-// only → only it is probed (one /search request with engines=<name>, one
-// entry).
-func TestDoctorProbeEnginesSubset(t *testing.T) {
-	isolateConfigEnv(t)
-	s := startDoctorProbeFake(t)
-
-	var out, errb bytes.Buffer
-	runCLI(t, &out, &errb, "doctor", "--probe", "--engines", doctorProbeEngineB, "--url", s.URL)
-	payload, _ := decodeDoctorProbePayload(t, out.String())
-	wantDoctorProbeEngineNames(t, payload.Engines, doctorProbeEngineB)
-	probes, engineNames := doctorProbeRecorded(t, s)
-	if len(probes) != 1 || engineNames[0] != doctorProbeEngineB {
-		t.Fatalf("probe requests = %+v (engines %v), want exactly one with engines=%q", probes, engineNames, doctorProbeEngineB)
-	}
-}
-
-// Case 9 — both flags together: --all-engines plus --engines naming a subset
-// → the named set wins.
-func TestDoctorProbeBothFlagsNamedSetWins(t *testing.T) {
-	isolateConfigEnv(t)
-	s := startDoctorProbeFake(t)
-
-	var out, errb bytes.Buffer
-	runCLI(t, &out, &errb, "doctor", "--probe", "--all-engines", "--engines", doctorProbeEngineB, "--url", s.URL)
-	payload, _ := decodeDoctorProbePayload(t, out.String())
-	wantDoctorProbeEngineNames(t, payload.Engines, doctorProbeEngineB)
-	probes, engineNames := doctorProbeRecorded(t, s)
-	if len(probes) != 1 || engineNames[0] != doctorProbeEngineB {
-		t.Fatalf("probe requests = %+v (engines %v), want the named set to win: exactly one with engines=%q", probes, engineNames, doctorProbeEngineB)
-	}
-}
-
-// Case 10 — --engines with an unknown name: exit 2, the stderr invalid_flag
-// object naming the engine, stdout empty, and the recording shows /healthz
-// and /config with zero /search requests (checked after /config, before any
-// probe request).
-func TestDoctorProbeUnknownEngineName(t *testing.T) {
-	isolateConfigEnv(t)
-	s := startDoctorProbeFake(t)
-
-	var out, errb bytes.Buffer
-	code := runCLI(t, &out, &errb, "doctor", "--probe", "--engines", doctorProbeUnknown, "--url", s.URL)
-	if code != 2 {
-		t.Fatalf("doctor --probe --engines %q: exit code %d, want 2", doctorProbeUnknown, code)
-	}
-	if out.Len() != 0 {
-		t.Fatalf("doctor wrote a payload for an unknown engine name: %q", out.String())
-	}
-	line := strings.TrimSpace(errb.String())
-	if strings.Count(line, "\n") != 0 {
-		t.Fatalf("JSON-mode stderr must be single-line: %q", errb.String())
-	}
-	errCode, message := decodeErr(t, line)
-	if errCode != "invalid_flag" {
-		t.Fatalf("error code %q, want %q", errCode, "invalid_flag")
-	}
-	if !strings.Contains(message, doctorProbeUnknown) {
-		t.Fatalf("error message %q does not name the engine %q", message, doctorProbeUnknown)
-	}
-
-	requests := s.Requests()
-	if len(requests) != 2 {
-		t.Fatalf("the fake recorded %d requests, want exactly /healthz and /config: %+v", len(requests), requests)
-	}
-	if requests[0].Path != "/healthz" || requests[1].Path != "/config" {
-		t.Fatalf("recording = %q, %q; want /healthz then /config", requests[0].Path, requests[1].Path)
-	}
-	for _, r := range requests {
-		if strings.HasSuffix(r.Path, "/search") {
-			t.Fatalf("an unknown engine name reached /search: %+v", requests)
 		}
 	}
 }
@@ -1494,37 +1378,6 @@ func TestDoctorProbeNothingConfiguredMalformedState(t *testing.T) {
 	}
 }
 
-// Pin 2 (review uncovered case 3, accepted) — a padded --engines name is
-// trimmed, matched and probed: the healthy three-engine fixture and
-// `doctor --probe --engines " duckduckgo "` (leading and trailing spaces
-// around the second enabled engine) → exit 0, payload carrying exactly one
-// engines entry named duckduckgo (the trimmed name), enabled:true, ok:true,
-// and the fake recording exactly one probe /search request with
-// engines=duckduckgo, the trimmed value (DESIGN §8: "--engines values are
-// trimmed"; the frozen blank-after-trim case pins only the negative half).
-func TestDoctorProbeEnginesPaddedNameTrimmed(t *testing.T) {
-	isolateConfigEnv(t)
-	s := startDoctorProbeFake(t)
-
-	var out, errb bytes.Buffer
-	code := runCLI(t, &out, &errb, "doctor", "--probe", "--engines", " "+doctorProbeEngineB+" ", "--url", s.URL)
-	if code != 0 {
-		t.Fatalf("doctor --probe --engines %q: exit code %d, want 0", " "+doctorProbeEngineB+" ", code)
-	}
-	payload, _ := decodeDoctorProbePayload(t, out.String())
-	wantDoctorProbeEngineNames(t, payload.Engines, doctorProbeEngineB)
-	if !payload.Engines[0].Enabled {
-		t.Fatalf("engines[0] = %+v, want enabled:true for the enabled engine", payload.Engines[0])
-	}
-	if !payload.Engines[0].OK {
-		t.Fatalf("engines[0] = %+v, want ok:true on a healthy probe", payload.Engines[0])
-	}
-	probes, engineNames := doctorProbeRecorded(t, s)
-	if len(probes) != 1 || engineNames[0] != doctorProbeEngineB {
-		t.Fatalf("probe requests = %+v (engines %v), want exactly one with the trimmed value engines=%q", probes, engineNames, doctorProbeEngineB)
-	}
-}
-
 // Job 0115 — one pin, the follow-on of architect job 0091 task 3. DESIGN §8's
 // contract line: the preflight owns body usability under M2's results-key
 // rules, which are two steps — the resultsValue probe (present, non-null,
@@ -1633,7 +1486,7 @@ func TestDoctorHelpContent(t *testing.T) {
 		{
 			name: "diagnosis content folded in",
 			args: args,
-			want: []string{"diagnose", "/healthz", "--probe", "--engines", "--all-engines"},
+			want: []string{"diagnose", "/healthz", "--probe"},
 		},
 		{
 			name: "findings are the payload",
@@ -1651,18 +1504,8 @@ func TestDoctorHelpContent(t *testing.T) {
 	})
 }
 
-// Job 0347 — the M14 identity pins (DESIGN §8, revised for the doctor probe):
-// the name decoded from /config is the engine's identity through selection,
-// request construction and the unresponsive match; the 500-rune cap applies to
-// each emitted engines[].name only, without a marker, so two candidates that
-// share a 500-rune prefix display identically on purpose. Measured through the
-// real pipeline at this base (work/0347-pin-doctor-probe-identity.drafter/
-// log.md): /config carries A (501 runes, enabled) and B (501 runes, disabled)
-// sharing the 500-rune prefix; /healthz answers 204, the preflight answers
-// results [] with no unresponsive entry, and every per-engine reply carries
-// results [] with the full A unresponsive and a 501-rune reason. Config today
-// returns both candidates capped to 500 runes, so every row below fails on
-// identity, not on the fixture.
+// Keep the M14 identity pins for enabled engines: only the display name
+// is capped. The request and unresponsive match use the full /config name.
 
 // doctorIdentityPrefixRunes is the 500-rune prefix A and B share: not an
 // advertised name, and the display value both candidates cap to.
@@ -1673,8 +1516,8 @@ const doctorIdentityPrefixRunes = 500
 const doctorIdentityReasonRunes = 501
 
 // startDoctorIdentityFake is the M14 identity fixture: /healthz 204, a
-// two-engine /config whose candidates share the 500-rune prefix (A enabled, B
-// disabled, in that order), and /search answers split by request: the preflight
+// two-enabled-engine /config whose names share the 500-rune prefix, and
+// /search answers split by request: the preflight
 // (no engines key) gets results [] and no failures; every per-engine reply gets
 // results [] with one unresponsive entry naming the full A and the 501-rune
 // reason, B's request included.
@@ -1683,7 +1526,7 @@ func startDoctorIdentityFake(t *testing.T, nameA, nameB, reason string) *testuti
 	s := testutil.Start(t)
 	configBody := testutil.ConfigBody("", false, false, []testutil.Engine{
 		{Name: nameA, Enabled: true},
-		{Name: nameB, Enabled: false},
+		{Name: nameB, Enabled: true},
 	})
 	respondDoctorPaths(s, 204, 200, configBody, func(w http.ResponseWriter, r *http.Request) {
 		var unresponsive [][]string
@@ -1698,9 +1541,8 @@ func startDoctorIdentityFake(t *testing.T, nameA, nameB, reason string) *testuti
 // doctorIdentityRow is one expected engines[] row; err is "" for an explicit
 // JSON null, any other value is the exact error text the row must carry.
 type doctorIdentityRow struct {
-	enabled bool
-	ok      bool
-	err     string
+	ok  bool
+	err string
 }
 
 // equalQuery reports whether two decoded queries match, treating a nil map and
@@ -1777,7 +1619,7 @@ func wantDoctorIdentityRows(t *testing.T, raw json.RawMessage, wantName string, 
 		}
 		for _, field := range []struct{ key, want string }{
 			{"name", string(nameJSON)},
-			{"enabled", strconv.FormatBool(w.enabled)},
+			{"enabled", "true"},
 			{"ok", strconv.FormatBool(w.ok)},
 			{"results", "0"},
 			{"error", wantError},
@@ -1801,243 +1643,46 @@ func wantDoctorIdentityRows(t *testing.T, raw json.RawMessage, wantName string, 
 	}
 }
 
-// TestDoctorProbeEngineIdentity freezes the identity contract against the
-// shared-prefix fixture. The five rows are all `doctor --probe`; the first four
-// are diagnoses and compare the whole trace, the preflight's decoded query, the
-// selected engines' full values, and the payload's rows; the fifth names the
-// prefix, which is not an advertised engine, so it is an argument error after
-// /config with no /search request of any kind.
+// Both engines are enabled and have the same display name, but only the
+// one whose full name matches unresponsive_engines should fail.
 func TestDoctorProbeEngineIdentity(t *testing.T) {
+	isolateConfigEnv(t)
 	prefix := strings.Repeat("é", doctorIdentityPrefixRunes)
-	nameA := prefix + "A"
-	nameB := prefix + "B"
+	nameA, nameB := prefix+"A", prefix+"B"
 	reason := strings.Repeat("界", doctorIdentityReasonRunes)
 	wantReason := string([]rune(reason)[:doctorIdentityPrefixRunes])
+	s := startDoctorIdentityFake(t, nameA, nameB, reason)
 
-	for _, tc := range []struct {
-		name       string
-		args       []string
-		wantExit   int
-		wantProbes []string // the full engines values in request order; nil means no /search at all
-		wantOK     bool
-		wantRows   []doctorIdentityRow
-	}{
-		{
-			name:       "default",
-			args:       []string{"doctor", "--probe"},
-			wantExit:   5,
-			wantProbes: []string{nameA},
-			wantOK:     false,
-			wantRows:   []doctorIdentityRow{{enabled: true, ok: false, err: wantReason}},
-		},
-		{
-			name:       "all engines",
-			args:       []string{"doctor", "--probe", "--all-engines"},
-			wantExit:   5,
-			wantProbes: []string{nameA, nameB},
-			wantOK:     false,
-			wantRows: []doctorIdentityRow{
-				{enabled: true, ok: false, err: wantReason},
-				{enabled: false, ok: true},
-			},
-		},
-		{
-			name:       "named full A",
-			args:       []string{"doctor", "--probe", "--engines", nameA},
-			wantExit:   5,
-			wantProbes: []string{nameA},
-			wantOK:     false,
-			wantRows:   []doctorIdentityRow{{enabled: true, ok: false, err: wantReason}},
-		},
-		{
-			name:       "all engines with named full B",
-			args:       []string{"doctor", "--probe", "--all-engines", "--engines", nameB},
-			wantExit:   0,
-			wantProbes: []string{nameB},
-			wantOK:     true,
-			wantRows:   []doctorIdentityRow{{enabled: false, ok: true}},
-		},
-		{
-			name:       "named prefix",
-			args:       []string{"doctor", "--probe", "--engines", prefix},
-			wantExit:   2,
-			wantProbes: nil,
-			wantOK:     false,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			isolateConfigEnv(t)
-			s := startDoctorIdentityFake(t, nameA, nameB, reason)
-			args := append(append([]string{}, tc.args...), "--url", s.URL)
-
-			var out, errb bytes.Buffer
-			code := runCLI(t, &out, &errb, args...)
-			if code != tc.wantExit {
-				t.Fatalf("%s: exit code %d, want %d", tc.name, code, tc.wantExit)
-			}
-
-			// The prefix is not an advertised name: exit 2 names the supplied
-			// value on stderr, stdout stays empty, and the run stops after
-			// /config with no /search request of any kind.
-			if tc.wantProbes == nil {
-				if out.Len() != 0 {
-					t.Fatalf("%s: doctor wrote %d bytes to stdout, want none for the unknown prefix", tc.name, out.Len())
-				}
-				line := strings.TrimSpace(errb.String())
-				if strings.Count(line, "\n") != 0 {
-					t.Fatalf("%s: JSON-mode stderr must be single-line: %q", tc.name, errb.String())
-				}
-				errCode, message := decodeErr(t, line)
-				if errCode != "invalid_flag" {
-					t.Fatalf("%s: error code %q, want %q", tc.name, errCode, "invalid_flag")
-				}
-				if !strings.Contains(message, prefix) {
-					t.Fatalf("%s: error message %q does not name the supplied prefix", tc.name, message)
-				}
-				wantDoctorTrace(t, s.Requests(), []string{"/healthz", "/config"}, []url.Values{nil, nil})
-				return
-			}
-
-			// A diagnosis writes no stderr: the findings are the payload.
-			if errb.Len() != 0 {
-				t.Fatalf("%s: doctor wrote %d bytes to stderr, want none", tc.name, errb.Len())
-			}
-
-			// The exact trace: /healthz, /config, the preflight, then one
-			// /search per selected engine, in /config order. Comparing the
-			// whole decoded query makes the preflight's absent engines key
-			// part of the pin.
-			wantPaths := []string{"/healthz", "/config", "/search"}
-			wantQueries := []url.Values{nil, nil, {"q": {"blip-doctor"}, "format": {"json"}}}
-			for _, name := range tc.wantProbes {
-				wantPaths = append(wantPaths, "/search")
-				wantQueries = append(wantQueries, url.Values{
-					"q":       {"blip-doctor"},
-					"format":  {"json"},
-					"engines": {name},
-				})
-			}
-			wantDoctorTrace(t, s.Requests(), wantPaths, wantQueries)
-
-			payload, raw := decodeDoctorProbePayload(t, out.String())
-			if payload.OK != tc.wantOK {
-				t.Fatalf("%s: ok = %v, want %v", tc.name, payload.OK, tc.wantOK)
-			}
-			if !payload.Reachable {
-				t.Fatalf("%s: reachable = false, want true (/healthz answered 204)", tc.name)
-			}
-			if got := string(bytes.TrimSpace(raw["problems"])); got != "[]" {
-				t.Fatalf("%s: problems = %s, want []", tc.name, got)
-			}
-			wantDoctorIdentityRows(t, raw["engines"], prefix, tc.wantRows)
-		})
+	var out, errb bytes.Buffer
+	if code := runCLI(t, &out, &errb, "doctor", "--probe", "--url", s.URL); code != 5 || errb.Len() != 0 {
+		t.Fatalf("exit %d, stderr %q; want exit 5 and empty stderr", code, errb.String())
 	}
+	wantDoctorProbeTrace(t, s.Requests(), nameA, nameB)
+	payload, raw := decodeDoctorProbePayload(t, out.String())
+	if payload.OK || !payload.Reachable || string(raw["problems"]) != "[]" {
+		t.Fatal("want reachable diagnosis with only an engine failure")
+	}
+	wantDoctorIdentityRows(t, raw["engines"], prefix, []doctorIdentityRow{{ok: false, err: wantReason}, {ok: true}})
 }
 
-// Job 0351 — the reviewed candidate keeps exact /config names but still trims
-// parsed CLI values; a whitespace-bearing advertised name tells the two
-// normalisation rules apart. Measured through the real pipeline at this base
-// (work/0351-pin-verbatim-candidate-whitespace.drafter/log.md): /config carries
-// one enabled engine named " A" (leading ASCII space), /healthz answers 204 and
-// every /search reply carries results [] with no unresponsive entry, so the
-// default probe is ok:true results:0 and its per-engine request's decoded
-// engines value is the verbatim " A" after the preflight.
-
-// doctorSpacedEngineName is the measured /config name with one leading ASCII
-// space: a single CLI argument, never shell-escaped.
-const doctorSpacedEngineName = " A"
-
-// TestDoctorProbeVerbatimWhitespaceEngineName freezes that the decoded /config
-// name travels verbatim through request construction and the emitted row, while
-// a named --engines value is trimmed: the raw " A" trims to "A", which /config
-// does not advertise, so it is an argument error after /config with no /search.
+// An advertised name with leading whitespace travels verbatim through both
+// request construction and the emitted row.
 func TestDoctorProbeVerbatimWhitespaceEngineName(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		args       []string
-		wantExit   int
-		wantProbes []string // nil means no /search at all
-		wantRows   []doctorIdentityRow
-	}{
-		{
-			name:       "default probe sends and echoes the verbatim name",
-			args:       []string{"doctor", "--probe"},
-			wantExit:   0,
-			wantProbes: []string{doctorSpacedEngineName},
-			wantRows:   []doctorIdentityRow{{enabled: true, ok: true}},
-		},
-		{
-			name:       "named raw name is trimmed and refused",
-			args:       []string{"doctor", "--probe", "--engines", doctorSpacedEngineName},
-			wantExit:   2,
-			wantProbes: nil,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			isolateConfigEnv(t)
-			s := testutil.Start(t)
-			s.RespondHealthz(204)
-			s.RespondConfig(doctorProbeVersion, doctorProbeLimiter, doctorProbePublic, []testutil.Engine{
-				{Name: doctorSpacedEngineName, Enabled: true},
-			})
-			s.RespondSearch("blip-doctor", nil, nil)
-			args := append(append([]string{}, tc.args...), "--url", s.URL)
+	isolateConfigEnv(t)
+	s := testutil.Start(t)
+	const name = " A"
+	s.RespondHealthz(204)
+	s.RespondConfig(doctorProbeVersion, doctorProbeLimiter, doctorProbePublic, []testutil.Engine{{Name: name, Enabled: true}})
+	s.RespondSearch("blip-doctor", nil, nil)
 
-			var out, errb bytes.Buffer
-			code := runCLI(t, &out, &errb, args...)
-			if code != tc.wantExit {
-				t.Fatalf("%s: exit code %d, want %d", tc.name, code, tc.wantExit)
-			}
-
-			// The trimmed value "A" is not advertised: exit 2, stdout empty,
-			// and the run stops after /config with no /search request.
-			if tc.wantProbes == nil {
-				if out.Len() != 0 {
-					t.Fatalf("%s: doctor wrote %d bytes to stdout, want none for the trimmed name", tc.name, out.Len())
-				}
-				line := strings.TrimSpace(errb.String())
-				if strings.Count(line, "\n") != 0 {
-					t.Fatalf("%s: JSON-mode stderr must be single-line: %q", tc.name, errb.String())
-				}
-				errCode, _ := decodeErr(t, line)
-				if errCode != "invalid_flag" {
-					t.Fatalf("%s: error code %q, want %q", tc.name, errCode, "invalid_flag")
-				}
-				wantDoctorTrace(t, s.Requests(), []string{"/healthz", "/config"}, []url.Values{nil, nil})
-				return
-			}
-
-			// A diagnosis writes no stderr: the findings are the payload.
-			if errb.Len() != 0 {
-				t.Fatalf("%s: doctor wrote %d bytes to stderr, want none", tc.name, errb.Len())
-			}
-
-			// The exact trace: /healthz, /config, the preflight with no engines
-			// key, then one per-engine /search carrying the verbatim decoded
-			// name (a "+" in the query that decodes back to the leading space).
-			wantPaths := []string{"/healthz", "/config", "/search"}
-			wantQueries := []url.Values{nil, nil, {"q": {"blip-doctor"}, "format": {"json"}}}
-			for _, name := range tc.wantProbes {
-				wantPaths = append(wantPaths, "/search")
-				wantQueries = append(wantQueries, url.Values{
-					"q":       {"blip-doctor"},
-					"format":  {"json"},
-					"engines": {name},
-				})
-			}
-			wantDoctorTrace(t, s.Requests(), wantPaths, wantQueries)
-
-			payload, raw := decodeDoctorProbePayload(t, out.String())
-			if !payload.OK {
-				t.Fatalf("%s: ok = false, want true (healthy /search with empty results)", tc.name)
-			}
-			if !payload.Reachable {
-				t.Fatalf("%s: reachable = false, want true (/healthz answered 204)", tc.name)
-			}
-			if got := string(bytes.TrimSpace(raw["problems"])); got != "[]" {
-				t.Fatalf("%s: problems = %s, want []", tc.name, got)
-			}
-			wantDoctorIdentityRows(t, raw["engines"], doctorSpacedEngineName, tc.wantRows)
-		})
+	var out, errb bytes.Buffer
+	if code := runCLI(t, &out, &errb, "doctor", "--probe", "--url", s.URL); code != 0 || errb.Len() != 0 {
+		t.Fatalf("exit %d, stderr %q; want exit 0 and empty stderr", code, errb.String())
 	}
+	wantDoctorProbeTrace(t, s.Requests(), name)
+	payload, raw := decodeDoctorProbePayload(t, out.String())
+	if !payload.OK || !payload.Reachable || string(raw["problems"]) != "[]" {
+		t.Fatalf("want a healthy diagnosis: %s", out.String())
+	}
+	wantDoctorIdentityRows(t, raw["engines"], name, []doctorIdentityRow{{ok: true}})
 }
