@@ -15,6 +15,7 @@ Blocked: Task 1 cannot meet the approved no-results fixture prerequisite: the di
 - Accepted explicit execution of job 0426 for M23 only.
 - Dispatched Task 1 to runner 0427.
 - Retained the audited Task 1 branch without merging.
+- Superseded by approved successor job 0428.
 
 ## Decisions
 
