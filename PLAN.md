@@ -31,7 +31,7 @@ recorded at `095a0bc`.
 | M20 | Dev VM install task | Manually update the PATH binary using Go's install directory and best-effort teardown (job 0395) | done |
 | M21 | Explicit managed instance lifecycle | Explicit teardown and creation; validate managed requests; document `task check` as the gate ([job 0399](work/0399-managed-instance-output.architect/job.md)) | done |
 | M22 | Managed search and read proxies | Explicit SOCKS5 inputs and managed refresh; read destination checks and proxy reporting; enabled-only doctor probing ([job 0413](work/0413-managed-proxies-and-doctor.architect/job.md)) | done |
-| M23 | Direct DuckDuckGo HTML | Stateless `search` and independent `read`; remove `doctor`, SearXNG, the managed instance, and associated code and tests ([job 0426](work/0426-direct-ddg.architect/job.md)) | working |
+| M23 | Direct DuckDuckGo HTML | Stateless `search` and independent `read`; remove `doctor`, SearXNG, the managed instance, and associated code and tests ([job 0426](work/0426-direct-ddg.architect/job.md)) | open (blocked) |
 
 ## M23 — Direct DuckDuckGo HTML
 
@@ -53,6 +53,11 @@ close require a direct live search and, if `./proxies.txt` is present, one
 live search through the pool. If absent, record the skip. Both tasks use
 `task check` and controlled regression cases, including mandatory local
 SOCKS tests in Task 2. See job 0426 for exact acceptance.
+
+Task 1 stopped before implementation: the direct organic sample returned
+10 usable results (HTTP/2 200), but the approved no-results sample returned
+an HTTP/2 202 challenge, not no-results HTML. See the [architect log](work/0426-direct-ddg.architect/log.md)
+and runner evidence on `task/0427-ddg-cutover` at `e916861`.
 
 ## Open Issues
 
