@@ -31,7 +31,7 @@ recorded at `095a0bc`.
 | M20 | Dev VM install task | Manually update the PATH binary using Go's install directory and best-effort teardown (job 0395) | done |
 | M21 | Explicit managed instance lifecycle | Explicit teardown and creation; validate managed requests; document `task check` as the gate ([job 0399](work/0399-managed-instance-output.architect/job.md)) | done |
 | M22 | Managed search and read proxies | Explicit SOCKS5 inputs and managed refresh; read destination checks and proxy reporting; enabled-only doctor probing ([job 0413](work/0413-managed-proxies-and-doctor.architect/job.md)) | done |
-| M23 | Direct DuckDuckGo HTML | Stateless `search` and independent `read`; remove `doctor`, SearXNG, the managed instance, and associated code and tests ([job 0428](work/0428-ddg-saved-empty.architect/job.md)) | working |
+| M23 | Direct DuckDuckGo HTML | Stateless `search` and independent `read`; remove `doctor`, SearXNG, the managed instance, and associated code and tests ([job 0428](work/0428-ddg-saved-empty.architect/job.md)) | open (blocked) |
 
 ## M23 — Direct DuckDuckGo HTML
 
@@ -58,10 +58,10 @@ Under job 0426, Task 1 stopped before implementation: the direct organic sample 
 10 usable results (HTTP/2 200), but the approved no-results sample returned
 an HTTP/2 202 challenge, not no-results HTML. See the [architect log](work/0426-direct-ddg.architect/log.md)
 and runner evidence on `task/0427-ddg-cutover` at `e916861`.
-[Approved successor 0428](work/0428-ddg-saved-empty.architect/job.md) keeps
-direct live acceptance and permits one new bounded direct no-results
-request before implementation. If it does not yield authentic empty-page
-HTML, stop without retrying.
+[Successor 0428](work/0428-ddg-saved-empty.architect/job.md) made one
+additional direct no-results request. It also returned an HTTP/2 202
+challenge, not empty-page HTML. No code landed. See the [architect log](work/0428-ddg-saved-empty.architect/log.md)
+and runner evidence on `task/0429-ddg-cutover` at `10f1fa6`.
 
 ## Open Issues
 
