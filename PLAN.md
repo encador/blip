@@ -33,7 +33,7 @@ recorded at `095a0bc`.
 | M22 | Managed search and read proxies | Explicit SOCKS5 inputs and managed refresh; read destination checks and proxy reporting; enabled-only doctor probing ([job 0413](work/0413-managed-proxies-and-doctor.architect/job.md)) | done |
 | M23 | Direct DuckDuckGo Lite | Stateless `search` and independent `read`; remove `doctor`, SearXNG, the managed instance, and associated code and tests ([job 0430](work/0430-ddg-lite.architect/job.md)) | done |
 | M24 | Local search validation and SOCKS5 pool failover | Reject `site:` before proxy resolution; rotate a winning pool for `search` and `read` on network failures, SOCKS rejections, TLS verification failures, and any detected external error — terminal HTTP statuses, challenges, unexpected redirects, and unusable search pages; expose `proxy_url` and rotation counts on stdout payloads ([job 0443](work/0443-site-and-proxy-failover.architect/job.md)) | done |
-| M25 | Pool failover repair and IDNA advisory | Enforce M24's transfer, read replay and endpoint deduplication rules; upgrade x/net to fix GO-2026-7051 ([job 0449](work/0449-pool-failover-contract.architect/job.md)) | open |
+| M25 | Pool failover repair and IDNA advisory | Enforce M24's transfer, read replay and endpoint deduplication rules; upgrade x/net to fix GO-2026-7051 ([job 0449](work/0449-pool-failover-contract.architect/job.md)) | done |
 
 ## M23 — Direct DuckDuckGo Lite
 
@@ -96,13 +96,13 @@ interruption must not rotate, read must surface a failed GET to the pool
 before a same-endpoint HTTP replay, and IPv4-mapped aliases must not spend
 an extra attempt. The existing rotation and destination rules stand.
 
-**GO-2026-7051 is reachable in existing hostname normalization.**
+**GO-2026-7051 fixed by x/net v0.64.0.**
 [Runner 0416](work/0416-managed-search-proxies.runner/log.md) first recorded
-it; `govulncheck -show verbose ./...` on M24 close `9346718` confirmed exit 3
-for `golang.org/x/net` v0.63.0, with a call from `egress.normaliseHost` to
-`idna.Profile.ToASCII`. Task 2 upgrades x/net to v0.64.0 and verifies that
-the advisory is gone without changing Unicode/punycode and site-rule
-behavior. The issue is unresolved until the milestone verifies the fix.
+the reachable call from `egress.normaliseHost` to `idna.Profile.ToASCII`;
+the M24 close `9346718` still reported it. The M25 closing scan on
+`079a83b` exited 0 with no findings, and the project gate and isolated CLI
+checks preserved the existing hostname, site-rule and routing behavior.
+See the [closing log](work/0449-pool-failover-contract.architect/log.md).
 
 ## Open Issues
 
@@ -111,7 +111,7 @@ link the evidence, and note any constraint a fix must preserve. An entry
 neither schedules work nor authorizes a fix. Move it into milestone scope
 when an approved job takes it on.
 
-The IDNA advisory formerly tracked here is assigned to [M25](#m25--pool-failover-repair-and-idna-advisory).
+The IDNA advisory formerly tracked here was resolved in [M25](#m25--pool-failover-repair-and-idna-advisory).
 
 ## M1 — Skeleton & configuration
 
