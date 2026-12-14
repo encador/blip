@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -1118,6 +1119,331 @@ func TestErrorsDoNotEchoInput(t *testing.T) {
 		se := requireTestKind(t, err, "unreachable")
 		if strings.Contains(se.Error(), query) {
 			t.Fatalf("error %q echoes the query", se.Error())
+		}
+	})
+}
+
+// routeAttemptServer builds one route attempt over its own mapped Lite
+// origin, so a rotation test observes which attempt reached which origin.
+func routeAttemptServer(t *testing.T, endpoint string, h2 bool, h http.HandlerFunc) (routeAttempt, *testWireRecorder) {
+	t.Helper()
+	cert, roots := testCert(t, "lite.duckduckgo.com")
+	rec := &testWireRecorder{}
+	srv := startTestServer(t, cert, rec.wrap(h), h2)
+	return routeAttempt{endpoint: endpoint, transport: testTransportFor(t, srv, roots)}, rec
+}
+
+// refusedAttempt builds one attempt whose origin dial fails with a real
+// connection-refused error, the transport shape of a dead proxy port.
+func refusedAttempt(t *testing.T, endpoint string) routeAttempt {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	transport := newDirectTransport()
+	if transport == nil {
+		t.Fatal("newDirectTransport returned nil")
+	}
+	transport.TLSClientConfig = &tls.Config{}
+	transport.DialContext = func(ctx context.Context, network, dialAddr string) (net.Conn, error) {
+		if dialAddr != "lite.duckduckgo.com:443" {
+			return nil, fmt.Errorf("test: refusing dial to %q", dialAddr)
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, network, addr)
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+	return routeAttempt{endpoint: endpoint, transport: transport}
+}
+
+// untrustedAttempt builds one attempt whose origin presents a certificate
+// the attempt's roots do not trust: a TLS verification failure.
+func untrustedAttempt(t *testing.T, endpoint string, h http.HandlerFunc) routeAttempt {
+	t.Helper()
+	cert, _ := testCert(t, "lite.duckduckgo.com")
+	emptyRoots := x509.NewCertPool()
+	rec := &testWireRecorder{}
+	srv := startTestServer(t, cert, rec.wrap(h), true)
+	return routeAttempt{endpoint: endpoint, transport: testTransportFor(t, srv, emptyRoots)}
+}
+
+// cutBodyHandler serves a 200 whose announced length exceeds what is
+// written, then closes: an interrupted otherwise-successful body.
+func cutBodyHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Length", "4096")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, testLitePage(testOrganicRow(1)))
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	if hj, ok := w.(http.Hijacker); ok {
+		conn, buf, _ := hj.Hijack()
+		_ = buf
+		conn.Close()
+	}
+}
+
+// organicHandler serves the organic fixture once per call.
+func organicHandler(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, testFixture(t, "lite-organic.html"))
+	}
+}
+
+// A qualifying failure retries the same GET on the next distinct endpoint;
+// the winning attempt is reported on the envelope (DESIGN §6).
+func TestSearchRouteRotation(t *testing.T) {
+	statusReply := func(status int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(status)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		first  http.HandlerFunc
+		h2     bool
+		wantOK bool
+	}{
+		{name: "http error status then success", first: statusReply(http.StatusServiceUnavailable)},
+		{name: "challenge page then success", first: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<html><body><form id="challenge-form"></form></body></html>`)
+		}},
+		{name: "unrecognized markup then success", first: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, `<html><body><p>Nothing here.</p></body></html>`)
+		}},
+		{name: "unexpected redirect then success", first: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "https://lite.duckduckgo.com/elsewhere")
+			w.WriteHeader(http.StatusFound)
+		}},
+		{name: "cut body then success", first: cutBodyHandler},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, firstRec := routeAttemptServer(t, "socks5://first.invalid:1080", true, tc.first)
+			second, secondRec := routeAttemptServer(t, "socks5://second.invalid:1080", true, organicHandler(t))
+			env, err := doRoute(context.Background(), "route query", []routeAttempt{first, second})
+			if err != nil {
+				t.Fatalf("rotation did not recover: %v", err)
+			}
+			if env.ProxyURL != "socks5://second.invalid:1080" || env.ProxyRotations != 1 {
+				t.Fatalf("winning endpoint %q with %d rotations, want the second spelling and 1", env.ProxyURL, env.ProxyRotations)
+			}
+			if len(firstRec.snapshot()) != 1 || len(secondRec.snapshot()) != 1 {
+				t.Fatalf("attempts reached origins %d and %d times, want exactly one each", len(firstRec.snapshot()), len(secondRec.snapshot()))
+			}
+			if len(env.Results) == 0 {
+				t.Fatal("the rotated response produced no results")
+			}
+		})
+	}
+
+	t.Run("transport failure then success", func(t *testing.T) {
+		first := refusedAttempt(t, "socks5://first.invalid:1080")
+		second, secondRec := routeAttemptServer(t, "socks5://second.invalid:1080", true, organicHandler(t))
+		env, err := doRoute(context.Background(), "route query", []routeAttempt{first, second})
+		if err != nil {
+			t.Fatalf("rotation did not recover from a dead endpoint: %v", err)
+		}
+		if env.ProxyURL != "socks5://second.invalid:1080" || env.ProxyRotations != 1 || len(secondRec.snapshot()) != 1 {
+			t.Fatalf("unexpected rotation outcome: %q, %d rotations, %d requests", env.ProxyURL, env.ProxyRotations, len(secondRec.snapshot()))
+		}
+	})
+
+	t.Run("TLS verification failure then success", func(t *testing.T) {
+		first := untrustedAttempt(t, "socks5://first.invalid:1080", organicHandler(t))
+		second, secondRec := routeAttemptServer(t, "socks5://second.invalid:1080", true, organicHandler(t))
+		env, err := doRoute(context.Background(), "route query", []routeAttempt{first, second})
+		if err != nil {
+			t.Fatalf("rotation did not recover from a TLS verification failure: %v", err)
+		}
+		if env.ProxyURL != "socks5://second.invalid:1080" || env.ProxyRotations != 1 || len(secondRec.snapshot()) != 1 {
+			t.Fatalf("unexpected rotation outcome: %q, %d rotations, %d requests", env.ProxyURL, env.ProxyRotations, len(secondRec.snapshot()))
+		}
+	})
+
+	t.Run("exhaustion reports the last attempt's classification", func(t *testing.T) {
+		first, firstRec := routeAttemptServer(t, "socks5://a.invalid:1080", true, statusReply(http.StatusServiceUnavailable))
+		second, secondRec := routeAttemptServer(t, "socks5://b.invalid:1080", true, statusReply(http.StatusForbidden))
+		third, thirdRec := routeAttemptServer(t, "socks5://c.invalid:1080", true, statusReply(http.StatusAccepted))
+		env, err := doRoute(context.Background(), "route query", []routeAttempt{first, second, third})
+		if env != nil {
+			t.Fatalf("got envelope %#v, want no envelope", env)
+		}
+		se := requireTestKind(t, err, "http_error")
+		if se.Status != http.StatusAccepted {
+			t.Fatalf("exhaustion reported status %d, want the last attempt's 202", se.Status)
+		}
+		for _, rec := range []*testWireRecorder{firstRec, secondRec, thirdRec} {
+			if len(rec.snapshot()) != 1 {
+				t.Fatalf("an attempt was skipped or repeated: %d requests", len(rec.snapshot()))
+			}
+		}
+	})
+
+	t.Run("a single endpoint never rotates", func(t *testing.T) {
+		only, onlyRec := routeAttemptServer(t, "socks5://only.invalid:1080", true, statusReply(http.StatusServiceUnavailable))
+		env, err := doRoute(context.Background(), "route query", []routeAttempt{only})
+		if env != nil {
+			t.Fatalf("got envelope %#v, want no envelope", env)
+		}
+		requireTestKind(t, err, "http_error")
+		if len(onlyRec.snapshot()) != 1 {
+			t.Fatalf("single endpoint made %d attempts, want exactly one", len(onlyRec.snapshot()))
+		}
+	})
+}
+
+// Failures that are properties of the answer, or an expired budget, never
+// rotate (DESIGN §6).
+func TestSearchRouteNoRotation(t *testing.T) {
+	t.Run("malformed compression", func(t *testing.T) {
+		first, firstRec := routeAttemptServer(t, "socks5://first.invalid:1080", true, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "this is not gzip data")
+		})
+		second, secondRec := routeAttemptServer(t, "socks5://second.invalid:1080", true, organicHandler(t))
+		env, err := doRoute(context.Background(), "route query", []routeAttempt{first, second})
+		if env != nil {
+			t.Fatalf("got envelope %#v, want no envelope", env)
+		}
+		requireTestKind(t, err, "invalid_response")
+		if len(firstRec.snapshot()) != 1 || len(secondRec.snapshot()) != 0 {
+			t.Fatalf("decoding failure rotated: %d and %d origin requests", len(firstRec.snapshot()), len(secondRec.snapshot()))
+		}
+	})
+
+	t.Run("oversized body", func(t *testing.T) {
+		first, firstRec := routeAttemptServer(t, "socks5://first.invalid:1080", true, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+			zw := gzip.NewWriter(w)
+			_, _ = io.CopyN(zw, testZeroReader{}, maxBodyBytes+1)
+			_ = zw.Close()
+		})
+		second, secondRec := routeAttemptServer(t, "socks5://second.invalid:1080", true, organicHandler(t))
+		env, err := doRoute(context.Background(), "route query", []routeAttempt{first, second})
+		if env != nil {
+			t.Fatalf("got envelope %#v, want no envelope", env)
+		}
+		requireTestKind(t, err, "too_large")
+		if len(firstRec.snapshot()) != 1 || len(secondRec.snapshot()) != 0 {
+			t.Fatalf("an oversized body rotated: %d and %d origin requests", len(firstRec.snapshot()), len(secondRec.snapshot()))
+		}
+	})
+
+	t.Run("recognized empty search page", func(t *testing.T) {
+		empty := `<html><body><div class="no-results__message"><h1>No results found for <strong>x</strong></h1></div></body></html>`
+		first, firstRec := routeAttemptServer(t, "socks5://first.invalid:1080", true, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, empty)
+		})
+		second, secondRec := routeAttemptServer(t, "socks5://second.invalid:1080", true, organicHandler(t))
+		env, err := doRoute(context.Background(), "route query", []routeAttempt{first, second})
+		if err != nil {
+			t.Fatalf("recognized emptiness is a success, not a rotation: %v", err)
+		}
+		if len(env.Results) != 0 || env.ProxyRotations != 0 || len(firstRec.snapshot()) != 1 || len(secondRec.snapshot()) != 0 {
+			t.Fatalf("unexpected empty-search outcome: %#v, %d/%d requests", env, len(firstRec.snapshot()), len(secondRec.snapshot()))
+		}
+	})
+
+	t.Run("cancellation during a stalled attempt", func(t *testing.T) {
+		release := make(chan struct{})
+		first, firstRec := routeAttemptServer(t, "socks5://first.invalid:1080", true, func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		})
+		second, secondRec := routeAttemptServer(t, "socks5://second.invalid:1080", true, organicHandler(t))
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			for {
+				if len(firstRec.snapshot()) > 0 {
+					cancel()
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+		env, err := doRoute(ctx, "route query", []routeAttempt{first, second})
+		close(release)
+		if env != nil {
+			t.Fatalf("got envelope %#v, want no envelope", env)
+		}
+		requireTestKind(t, err, "unreachable")
+		if len(secondRec.snapshot()) != 0 {
+			t.Fatal("cancellation started another attempt")
+		}
+	})
+
+	t.Run("expired budget starts no later attempt", func(t *testing.T) {
+		first, firstRec := routeAttemptServer(t, "socks5://first.invalid:1080", true, func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		})
+		second, secondRec := routeAttemptServer(t, "socks5://second.invalid:1080", true, organicHandler(t))
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		env, err := doRoute(ctx, "route query", []routeAttempt{first, second})
+		if env != nil || ctx.Err() == nil {
+			t.Fatalf("got envelope %v, context %v; want no envelope and an expired budget", env, ctx.Err())
+		}
+		requireTestKind(t, err, "unreachable")
+		if len(firstRec.snapshot()) != 1 || len(secondRec.snapshot()) != 0 {
+			t.Fatalf("an expired budget started another attempt: %d/%d requests", len(firstRec.snapshot()), len(secondRec.snapshot()))
+		}
+	})
+}
+
+// The envelope's debug routing fields (DESIGN §6): proxy_url appears only
+// when proxied and names the winning attempt; proxy_rotations is always
+// present.
+func TestSearchEnvelopeRoutingFields(t *testing.T) {
+	t.Run("direct omits proxy_url", func(t *testing.T) {
+		env, err, _ := runTestHandler(t, context.Background(), "direct query", true, organicHandler(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if env.ProxyURL != "" || env.ProxyRotations != 0 {
+			t.Fatalf("direct envelope carries route metadata: %q, %d", env.ProxyURL, env.ProxyRotations)
+		}
+		payload, merr := json.Marshal(env)
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(payload, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := fields["proxy_url"]; ok {
+			t.Fatalf("direct payload carries proxy_url: %s", payload)
+		}
+		if string(fields["proxy_rotations"]) != "0" {
+			t.Fatalf("payload proxy_rotations = %s, want 0", fields["proxy_rotations"])
+		}
+	})
+
+	t.Run("rotated envelope names the winning endpoint", func(t *testing.T) {
+		first, _ := routeAttemptServer(t, "socks5://first.invalid:1080", true, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		})
+		second, _ := routeAttemptServer(t, "socks5://second.invalid:1080", true, organicHandler(t))
+		env, err := doRoute(context.Background(), "route query", []routeAttempt{first, second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if env.ProxyURL != "socks5://second.invalid:1080" || env.ProxyRotations != 1 {
+			t.Fatalf("envelope route fields %q and %d, want the second spelling and 1", env.ProxyURL, env.ProxyRotations)
 		}
 	})
 }

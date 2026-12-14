@@ -3,11 +3,14 @@
 package egress
 
 import (
+	"compress/flate"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -23,6 +26,84 @@ import (
 // resolved to a non-public address in the pinned refused set (DESIGN §11.3)
 // and the call did not allow private targets.
 var ErrPrivate = errors.New("egress: private address refused")
+
+// ErrTargetDNS marks a failure to resolve the request target locally: no
+// name resolution produced a usable address. A local target resolution
+// failure is route-independent — every proxy endpoint repeats it — so it
+// is terminal for the invocation and never rotates a pool (DESIGN §§6/7).
+var ErrTargetDNS = errors.New("egress: target name could not be resolved locally")
+
+// ErrOutsideRule marks the destination allowlist's refusal: the host the
+// transport was asked to dial is outside the call's rule. Another
+// endpoint would repeat the same refusal, so it never rotates.
+var ErrOutsideRule = errors.New("egress: host is outside the rule")
+
+// ErrScopedTarget marks a target carrying an IPv6 zone: SOCKS5 cannot
+// represent one, and stripping it would send a different destination. A
+// property of the target, it never rotates.
+var ErrScopedTarget = errors.New("egress: SOCKS5 cannot dial a scoped address")
+
+// RotateFailure reports whether err is a transport failure a different
+// SOCKS5 endpoint could realistically solve (DESIGN §§4/6/7): reaching the
+// proxy — its address resolution or connection, SOCKS negotiation, an
+// explicit CONNECT rejection — or moving bytes through it, including TLS
+// verification failures, premature closes, resets and timeouts.
+// Route-independent local refusals — the private-address guard, the
+// destination rule, local target resolution, a scoped target — are
+// terminal. The failure is classified where it happens, by the sentinels
+// above; the final error kind or message text is never consulted. Callers
+// check their own budget and cancellation before advancing.
+func RotateFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	// Route-independent local refusals, marked where they are decided.
+	if errors.Is(err, ErrPrivate) || errors.Is(err, ErrOutsideRule) ||
+		errors.Is(err, ErrTargetDNS) || errors.Is(err, ErrScopedTarget) {
+		return false
+	}
+	// Everything else the transport reports is external: the proxy's own
+	// address resolution or connection, SOCKS negotiation and CONNECT
+	// rejection, TLS verification and TLS I/O, premature closes, resets,
+	// timeouts and framing — each measured to arrive as a plain wrapped
+	// error, a *net.OpError, an EOF-shaped error or a
+	// *tls.CertificateVerificationError. The caller checks its budget and
+	// cancellation before advancing on this verdict.
+	return true
+}
+
+// BodyInterrupted reports whether a response-body read error is an
+// identified network interruption (DESIGN §§6/7): a connection closed,
+// reset or timed out during transfer — including a body shorter than its
+// announced length, through Go's transparent gzip decoding. A decoding
+// failure such as malformed compression is not by itself an interruption.
+func BodyInterrupted(err error) bool {
+	if err == nil {
+		return false
+	}
+	// An incomplete body of known length, and a gzip stream cut mid-transfer,
+	// both surface as io.ErrUnexpectedEOF; a reset or timeout during transfer
+	// as a *net.Error. Malformed compression surfaces as gzip.ErrHeader or
+	// flate.CorruptInputError and is a decoding failure, not an interruption.
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var corrupt flate.CorruptInputError
+	if errors.As(err, &corrupt) {
+		return false
+	}
+	// A malformed header or a checksum that does not match its trailer is a
+	// decoding failure of the answer, not an interruption — a corrupt-but-
+	// complete gzip stream errors at the trailer, not at a read boundary.
+	if errors.Is(err, gzip.ErrHeader) || errors.Is(err, gzip.ErrChecksum) {
+		return false
+	}
+	return true
+}
 
 // SiteRule derives the read allowlist from the hosts the caller named
 // (DESIGN §7/§11.3): an IP literal is allowed by exact host; a name-host
@@ -145,7 +226,10 @@ func (d socksTargetDialer) DialContext(ctx context.Context, network, addr string
 	}
 	ips, err := net.DefaultResolver.LookupNetIP(budget, "ip", host)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrTargetDNS, err)
+	}
+	if len(ips) == 0 {
+		return nil, ErrTargetDNS
 	}
 	var refused bool
 	var failed error
@@ -158,7 +242,7 @@ func (d socksTargetDialer) DialContext(ctx context.Context, network, addr string
 		// SOCKS5 cannot represent IPv6 zones. Passing one as a domain or
 		// removing it would send a different destination to the proxy.
 		if ip.Zone() != "" {
-			failed = errors.New("egress: SOCKS5 cannot dial a scoped address")
+			failed = ErrScopedTarget
 			continue
 		}
 		if err := budget.Err(); err != nil {
@@ -176,7 +260,7 @@ func (d socksTargetDialer) DialContext(ctx context.Context, network, addr string
 	if refused {
 		return nil, ErrPrivate
 	}
-	return nil, errors.New("egress: no destination addresses")
+	return nil, ErrTargetDNS
 }
 
 // newTransport shares the browser transport mechanics, not authority policy.
@@ -193,7 +277,7 @@ func newTransport(dialer proxy.ContextDialer, roots *x509.CertPool, allows func(
 				return nil, fmt.Errorf("egress: bad dial address %q: %w", addr, err)
 			}
 			if !allows(host, port) {
-				return nil, fmt.Errorf("egress: host %q is outside the rule", host)
+				return nil, fmt.Errorf("egress: host %q is outside the rule: %w", host, ErrOutsideRule)
 			}
 			return dialer.DialContext(ctx, network, addr)
 		},

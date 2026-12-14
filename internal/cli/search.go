@@ -97,11 +97,13 @@ func hasSiteOperator(query string) bool {
 
 // proxyFlags registers the shared flags. Resolve only after parsing and any
 // help exit, so syntax is checked even if a lower-priority value is ignored.
-func proxyFlags(fs *pflag.FlagSet) func() (string, error) {
+// The winning input selects the invocation's ordered route: empty for direct,
+// one entry for a single proxy, the pool's ordered selection otherwise.
+func proxyFlags(fs *pflag.FlagSet) func() ([]string, error) {
 	noProxy := fs.Bool("no-proxy", false, "use the host route regardless of proxy settings")
 	pool := fs.String("proxies", "", "draw one SOCKS5 endpoint from a pool file")
 	endpoint := fs.String("proxy", "", "use one SOCKS5 endpoint")
-	return func() (string, error) {
+	return func() ([]string, error) {
 		poolFlag, urlFlag := pool, endpoint
 		if !fs.Changed("proxies") {
 			poolFlag = nil

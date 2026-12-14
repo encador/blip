@@ -31,11 +31,21 @@ const (
 )
 
 // readFailure is the payload entry of a failed URL in a multi-URL run: the
-// named URL and the error object, with no content keys.
+// named URL and the error object, with no content keys, plus the entry's
+// debug routing fields.
 type readFailure struct {
-	URL      string    `json:"url"`
-	Error    errorBody `json:"error"`
-	ProxyURL string    `json:"proxy_url,omitempty"`
+	URL            string    `json:"url"`
+	Error          errorBody `json:"error"`
+	ProxyURL       string    `json:"proxy_url,omitempty"`
+	ProxyRotations int       `json:"proxy_rotations"`
+}
+
+// readSuccess is the payload entry of a successful URL: the extracted
+// document plus the always-present rotation count. The document already
+// carries proxy_url when the invocation is proxied (DESIGN §7).
+type readSuccess struct {
+	*read.Document
+	ProxyRotations int `json:"proxy_rotations"`
 }
 
 func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -72,8 +82,8 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, codeInvalidFlag, viewMsg)
 	}
 
-	// One route and one site rule are shared across the invocation.
-	endpoint, err := resolveProxy()
+	// One ordered route and one site rule are shared across the invocation.
+	route, err := resolveProxy()
 	if err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
@@ -83,7 +93,7 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, codeInvalidFlag, usageMsg)
 	}
 
-	fetcher, err := read.NewFetcherWithProxy(*allowPrivate, endpoint, urls...)
+	fetcher, err := read.NewFetcherWithProxy(*allowPrivate, route, urls...)
 	if err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
@@ -99,21 +109,22 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		// payload (DESIGN §7): the stripped URL is what the caller named,
 		// and no userinfo reaches stdout, stderr or the Referer.
 		named := read.StripUserinfo(raw)
-		doc, rerr := readOne(ctx, fetcher, named, view, *maxChars)
+		doc, fr, rerr := readOne(ctx, fetcher, named, view, *maxChars)
 		if rerr != nil {
 			if single {
 				return failAs(stderr, readExitCode(rerr.Code), rerr.Code, rerr.Message)
 			}
 			entries = append(entries, readFailure{
-				URL:      named,
-				Error:    errorBody{Code: rerr.Code, Message: rerr.Message},
-				ProxyURL: endpoint,
+				URL:            named,
+				Error:          errorBody{Code: rerr.Code, Message: rerr.Message},
+				ProxyURL:       fr.ProxyURL,
+				ProxyRotations: fr.Rotations,
 			})
 			continue
 		}
 		produced++
-		doc.ProxyURL = endpoint
-		entries = append(entries, doc)
+		doc.ProxyURL = fr.ProxyURL
+		entries = append(entries, readSuccess{Document: doc, ProxyRotations: fr.Rotations})
 	}
 
 	payload, merr := json.Marshal(entries)
@@ -219,17 +230,18 @@ func readNamedURLs(args []string) (urls []string, usageMsg string) {
 
 // readOne fetches one URL and extracts it under the invocation's view; the
 // failure is the read library's taxonomy error, or an unreachable one for an
-// error outside it.
-func readOne(ctx context.Context, fetcher *read.Fetcher, named string, view read.View, maxChars int) (*read.Document, *read.Error) {
+// error outside it. The returned result carries the entry's route metadata
+// on success and failure alike.
+func readOne(ctx context.Context, fetcher *read.Fetcher, named string, view read.View, maxChars int) (*read.Document, *read.FetchResult, *read.Error) {
 	fr, err := fetcher.Fetch(ctx, named)
 	if err != nil {
-		return nil, readError(err)
+		return nil, fr, readError(err)
 	}
 	doc, err := read.ExtractView(named, fr, view, maxChars)
 	if err != nil {
-		return nil, readError(err)
+		return nil, fr, readError(err)
 	}
-	return doc, nil
+	return doc, fr, nil
 }
 
 // readError renders a fetch or extraction failure as the read taxonomy

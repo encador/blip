@@ -3,12 +3,16 @@ package read_test
 import (
 	"context"
 	"crypto/x509"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1309,4 +1313,695 @@ func TestFetchControlByteLocationRefused(t *testing.T) {
 			}
 		})
 	}
+}
+
+// testSOCKS is a minimal SOCKS5 endpoint for route fixtures. mode
+// "tunnel" relays numeric CONNECTs to the allowed ports; "reject" refuses
+// the method negotiation; "connectrefuse" answers every CONNECT with a
+// general failure — the explicit SOCKS CONNECT rejection; "close" closes
+// the connection right after accepting it, a network failure after proxy
+// TCP success.
+type testSOCKS struct {
+	endpoint string
+	accepts  atomic.Int32
+	mu       sync.Mutex
+	targets  []string
+}
+
+func newTestSOCKS(t *testing.T, mode string, ports ...string) *testSOCKS {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &testSOCKS{endpoint: "socks5://" + ln.Addr().String()}
+	ctx, cancel := context.WithCancel(context.Background())
+	var handlers sync.WaitGroup
+	handlers.Add(1)
+	go func() {
+		defer handlers.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			p.accepts.Add(1)
+			handlers.Go(func() {
+				defer conn.Close()
+				stop := context.AfterFunc(ctx, func() { conn.Close() })
+				defer stop()
+				conn.SetDeadline(time.Now().Add(15 * time.Second))
+				p.serve(conn, mode, ports)
+			})
+		}
+	}()
+	t.Cleanup(func() { cancel(); ln.Close(); handlers.Wait() })
+	return p
+}
+
+func (p *testSOCKS) serve(conn net.Conn, mode string, ports []string) {
+	if mode == "close" {
+		return
+	}
+	var hello [3]byte
+	if _, err := io.ReadFull(conn, hello[:]); err != nil || hello != [3]byte{5, 1, 0} {
+		return
+	}
+	if mode == "reject" {
+		conn.Write([]byte{5, 255})
+		return
+	}
+	if _, err := conn.Write([]byte{5, 0}); err != nil {
+		return
+	}
+	var header [4]byte
+	if _, err := io.ReadFull(conn, header[:]); err != nil || header[0] != 5 || header[1] != 1 {
+		return
+	}
+	var size int
+	switch header[3] {
+	case 1:
+		size = net.IPv4len
+	case 4:
+		size = net.IPv6len
+	default:
+		return
+	}
+	raw := make([]byte, size+2)
+	if _, err := io.ReadFull(conn, raw); err != nil {
+		return
+	}
+	port := strconv.Itoa(int(binary.BigEndian.Uint16(raw[size:])))
+	p.record(net.JoinHostPort(net.IP(raw[:size]).String(), port))
+	if mode == "connectrefuse" {
+		conn.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	for _, allowed := range ports {
+		// An entry "from=to" answers a CONNECT to "from" by dialing "to",
+		// so two endpoints can tunnel the same named port to different
+		// origins; a bare entry tunnels the port to itself.
+		dialPort := allowed
+		if from, to, ok := strings.Cut(allowed, "="); ok && port == from {
+			dialPort = to
+		} else if port != allowed {
+			continue
+		}
+		origin, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", dialPort), time.Second)
+		if err != nil {
+			return
+		}
+		defer origin.Close()
+		if _, err := conn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+			return
+		}
+		done := make(chan struct{})
+		go func() { io.Copy(origin, conn); origin.Close(); close(done) }()
+		io.Copy(conn, origin)
+		conn.Close()
+		<-done
+		return
+	}
+	conn.Write([]byte{5, 2, 0, 1, 0, 0, 0, 0, 0, 0})
+}
+
+func (p *testSOCKS) record(target string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.targets = append(p.targets, target)
+}
+
+func (p *testSOCKS) connects() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.targets...)
+}
+
+// onceThenHandler serves status then 200 with the good body from the
+// second call on: a qualifying failure the first endpoint answers and the
+// alternate survives.
+func onceThenHandler(status int, on string) (http.HandlerFunc, *atomic.Int32) {
+	var calls atomic.Int32
+	return func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(status)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, on)
+	}, &calls
+}
+
+// A qualifying failure retries only the failed hop through the alternate
+// (DESIGN §7): reaching the proxy or moving the request through it, and a
+// terminal HTTP error status.
+func TestFetchRouteAdvances(t *testing.T) {
+	good := `<!doctype html><html><head><title>Good</title></head><body><p>Served whole.</p></body></html>`
+
+	t.Run("explicit SOCKS CONNECT rejection", func(t *testing.T) {
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, good)
+		}))
+		defer origin.Close()
+		_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+		rejecting := newTestSOCKS(t, "connectrefuse")
+		tunnel := newTestSOCKS(t, "tunnel", port)
+		f, err := read.NewFetcherWithProxy(true, []string{rejecting.endpoint, tunnel.endpoint}, origin.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fr, ferr := f.Fetch(context.Background(), origin.URL)
+		if ferr != nil {
+			t.Fatalf("rotation did not recover: %v", ferr)
+		}
+		if fr.ProxyURL != tunnel.endpoint || fr.Rotations != 1 {
+			t.Fatalf("route metadata %q with %d rotations, want the tunnel and 1", fr.ProxyURL, fr.Rotations)
+		}
+		if rejecting.accepts.Load() != 1 || len(tunnel.connects()) != 1 {
+			t.Fatalf("attempts %d and %v, want one rejection then one tunnel", rejecting.accepts.Load(), tunnel.connects())
+		}
+	})
+
+	t.Run("proxy dies after TCP success", func(t *testing.T) {
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, good)
+		}))
+		defer origin.Close()
+		_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+		dying := newTestSOCKS(t, "close")
+		tunnel := newTestSOCKS(t, "tunnel", port)
+		f, err := read.NewFetcherWithProxy(true, []string{dying.endpoint, tunnel.endpoint}, origin.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fr, ferr := f.Fetch(context.Background(), origin.URL)
+		if ferr != nil {
+			t.Fatalf("rotation did not recover: %v", ferr)
+		}
+		if fr.ProxyURL != tunnel.endpoint || fr.Rotations != 1 || dying.accepts.Load() != 1 || len(tunnel.connects()) != 1 {
+			t.Fatalf("unexpected recovery: %q, %d rotations, %d accepts, %v", fr.ProxyURL, fr.Rotations, dying.accepts.Load(), tunnel.connects())
+		}
+	})
+
+	t.Run("terminal HTTP error status", func(t *testing.T) {
+		handler, calls := onceThenHandler(http.StatusServiceUnavailable, good)
+		origin := httptest.NewServer(handler)
+		defer origin.Close()
+		_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+		first := newTestSOCKS(t, "tunnel", port)
+		second := newTestSOCKS(t, "tunnel", port)
+		f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, origin.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fr, ferr := f.Fetch(context.Background(), origin.URL)
+		if ferr != nil {
+			t.Fatalf("rotation did not recover from the 503: %v", ferr)
+		}
+		if fr.ProxyURL != second.endpoint || fr.Rotations != 1 {
+			t.Fatalf("route metadata %q with %d rotations, want the second tunnel and 1", fr.ProxyURL, fr.Rotations)
+		}
+		if calls.Load() != 2 || len(first.connects()) != 1 || len(second.connects()) != 1 {
+			t.Fatalf("origin calls %d, tunnels %v and %v; want one failed GET and one retry", calls.Load(), first.connects(), second.connects())
+		}
+	})
+
+	t.Run("interrupted otherwise-successful body", func(t *testing.T) {
+		var calls atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if calls.Add(1) == 1 {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Content-Length", "4096")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, good)
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, buf, _ := hj.Hijack()
+					_ = buf
+					conn.Close()
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, good)
+		}))
+		defer origin.Close()
+		_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+		first := newTestSOCKS(t, "tunnel", port)
+		second := newTestSOCKS(t, "tunnel", port)
+		f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, origin.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fr, ferr := f.Fetch(context.Background(), origin.URL)
+		if ferr != nil {
+			t.Fatalf("rotation did not recover from the cut body: %v", ferr)
+		}
+		if fr.ProxyURL != second.endpoint || fr.Rotations != 1 {
+			t.Fatalf("route metadata %q with %d rotations, want the second tunnel and 1", fr.ProxyURL, fr.Rotations)
+		}
+		if calls.Load() != 2 || !strings.Contains(string(fr.Body), "Served whole.") {
+			t.Fatalf("incomplete content emitted or no fresh response: %d calls, body %q", calls.Load(), fr.Body)
+		}
+	})
+}
+
+// Route-independent local refusals and properties of the answer never
+// rotate (DESIGN §7): another endpoint repeats them.
+func TestFetchRouteTerminalRefusals(t *testing.T) {
+	t.Run("private target", func(t *testing.T) {
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+		defer origin.Close()
+		_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+		first := newTestSOCKS(t, "tunnel", port)
+		second := newTestSOCKS(t, "tunnel", port)
+		f, err := read.NewFetcherWithProxy(false, []string{first.endpoint, second.endpoint}, "http://127.0.0.9:"+port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fr, ferr := f.Fetch(context.Background(), "http://127.0.0.9:"+port)
+		var rerr *read.Error
+		if !errors.As(ferr, &rerr) || rerr.Code != read.CodeBlockedTarget {
+			t.Fatalf("want blocked_target, got %v", ferr)
+		}
+		if first.accepts.Load() != 0 || second.accepts.Load() != 0 {
+			t.Fatal("a refused private target reached SOCKS")
+		}
+		if fr == nil || fr.ProxyURL != first.endpoint || fr.Rotations != 0 {
+			t.Fatalf("failure metadata %#v, want the first endpoint and 0 rotations", fr)
+		}
+	})
+
+	t.Run("refused redirect", func(t *testing.T) {
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+		defer target.Close()
+		_, targetPort, _ := net.SplitHostPort(target.Listener.Addr().String())
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://192.0.2.9:"+targetPort, http.StatusFound)
+		}))
+		defer origin.Close()
+		_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+		first := newTestSOCKS(t, "tunnel", port)
+		second := newTestSOCKS(t, "tunnel", port)
+		f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, origin.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fr, ferr := f.Fetch(context.Background(), origin.URL)
+		var rerr *read.Error
+		if !errors.As(ferr, &rerr) || rerr.Code != read.CodeRedirectBlocked {
+			t.Fatalf("want redirect_blocked, got %v", ferr)
+		}
+		total := first.accepts.Load() + second.accepts.Load()
+		if total != 1 {
+			t.Fatalf("a refused redirect made %d proxy contacts, want exactly one", total)
+		}
+		if fr == nil || fr.Rotations != 0 {
+			t.Fatalf("failure metadata %#v, want 0 rotations", fr)
+		}
+	})
+
+	t.Run("local target resolution failure", func(t *testing.T) {
+		first := newTestSOCKS(t, "tunnel")
+		second := newTestSOCKS(t, "tunnel")
+		f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, "http://no-such-host.invalid/x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, ferr := f.Fetch(context.Background(), "http://no-such-host.invalid/x")
+		var rerr *read.Error
+		if !errors.As(ferr, &rerr) || rerr.Code != read.CodeUnreachable {
+			t.Fatalf("want unreachable, got %v", ferr)
+		}
+		if first.accepts.Load() != 0 || second.accepts.Load() != 0 {
+			t.Fatal("a locally unresolvable target reached SOCKS")
+		}
+	})
+
+	t.Run("oversized body", func(t *testing.T) {
+		var calls atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Length", strconv.Itoa(readBodyCap+1))
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.CopyN(w, zeroReader{}, readBodyCap+1)
+		}))
+		defer origin.Close()
+		_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+		first := newTestSOCKS(t, "tunnel", port)
+		second := newTestSOCKS(t, "tunnel", port)
+		f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, origin.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, ferr := f.Fetch(context.Background(), origin.URL)
+		var rerr *read.Error
+		if !errors.As(ferr, &rerr) || rerr.Code != read.CodeTooLarge {
+			t.Fatalf("want too_large, got %v", ferr)
+		}
+		if calls.Load() != 1 || second.accepts.Load() != 0 {
+			t.Fatalf("an oversized body rotated: %d origin calls, %d second accepts", calls.Load(), second.accepts.Load())
+		}
+	})
+}
+
+// readBodyCap mirrors the package's 5 MiB body cap for the oversized
+// fixture.
+const readBodyCap = 5 << 20
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// A retry repeats only the failed hop of the current URL: completed
+// redirects are not replayed, the hop count and Referer rule are
+// unchanged (DESIGN §7).
+func TestFetchRouteRetryOnlyFailedHop(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+	var refers []string
+	handler, _ := onceThenHandler(http.StatusServiceUnavailable, "")
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		refers = append(refers, r.Header.Get("Referer"))
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/start":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		case "/final":
+			handler(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer origin.Close()
+	_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+	first := newTestSOCKS(t, "tunnel", port)
+	second := newTestSOCKS(t, "tunnel", port)
+	f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, origin.URL+"/start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fr, ferr := f.Fetch(context.Background(), origin.URL+"/start")
+	if ferr != nil {
+		t.Fatalf("rotation did not recover the failed hop: %v", ferr)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"/start", "/final", "/final"}
+	if !slices.Equal(paths, want) {
+		t.Fatalf("origin paths %v, want the redirect once and only the failed hop retried", paths)
+	}
+	wantRefer := origin.URL + "/start"
+	for _, refer := range refers[1:] {
+		if refer != wantRefer {
+			t.Fatalf("retried hop Referer %q, want the same-origin %q", refer, wantRefer)
+		}
+	}
+	if fr.ProxyURL != second.endpoint || fr.Rotations != 1 {
+		t.Fatalf("route metadata %q with %d rotations, want the second tunnel and 1", fr.ProxyURL, fr.Rotations)
+	}
+	if fr.FinalURL != origin.URL+"/final" {
+		t.Fatalf("final URL %q, want the redirect target", fr.FinalURL)
+	}
+}
+
+// An exhausted rotation reports the last attempt's classification, and
+// later URLs share the remaining budget: once spent they run on the last
+// selected endpoint with no further switching (DESIGN §7).
+func TestFetchRouteExhaustionAndSharedBudget(t *testing.T) {
+	t.Run("exhaustion reports the last attempt", func(t *testing.T) {
+		unlucky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer unlucky.Close()
+		worse := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer worse.Close()
+		_, unluckyPort, _ := net.SplitHostPort(unlucky.Listener.Addr().String())
+		_, worsePort, _ := net.SplitHostPort(worse.Listener.Addr().String())
+		// Both endpoints answer a CONNECT to the same named port, but each
+		// tunnels it to its own origin, so the last attempt answers 404.
+		named := "41234"
+		first := newTestSOCKS(t, "tunnel", named+"="+unluckyPort)
+		second := newTestSOCKS(t, "tunnel", named+"="+worsePort)
+		target := "http://127.0.0.1:" + named + "/x"
+		f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fr, ferr := f.Fetch(context.Background(), target)
+		var rerr *read.Error
+		if !errors.As(ferr, &rerr) || rerr.Code != read.CodeHTTPError || rerr.Status != http.StatusNotFound {
+			t.Fatalf("want the last attempt's 404, got %v", ferr)
+		}
+		if fr == nil || fr.ProxyURL != second.endpoint || fr.Rotations != 1 {
+			t.Fatalf("failure metadata %#v, want the second endpoint and 1 rotation", fr)
+		}
+		if len(first.connects()) != 1 || len(second.connects()) != 1 {
+			t.Fatalf("tunnels %v and %v, want one attempt each", first.connects(), second.connects())
+		}
+	})
+
+	t.Run("later URLs share the remaining budget", func(t *testing.T) {
+		good := `<!doctype html><html><body><p>Good.</p></body></html>`
+		var calls503 atomic.Int32
+		var callsAlways atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/once":
+				if calls503.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+			case "/always":
+				callsAlways.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, good)
+		}))
+		defer origin.Close()
+		_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+		first := newTestSOCKS(t, "tunnel", port)
+		second := newTestSOCKS(t, "tunnel", port)
+		f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, origin.URL+"/once", origin.URL+"/always", origin.URL+"/later")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		fr, ferr := f.Fetch(context.Background(), origin.URL+"/once")
+		if ferr != nil || fr.ProxyURL != second.endpoint || fr.Rotations != 1 {
+			t.Fatalf("first URL: %v, %q, %d rotations; want recovery via the second", ferr, fr.ProxyURL, fr.Rotations)
+		}
+		fr, ferr = f.Fetch(context.Background(), origin.URL+"/always")
+		var rerr *read.Error
+		if !errors.As(ferr, &rerr) || rerr.Code != read.CodeHTTPError {
+			t.Fatalf("second URL: want http_error, got %v", ferr)
+		}
+		if fr.ProxyURL != second.endpoint || fr.Rotations != 0 || callsAlways.Load() != 1 {
+			t.Fatalf("second URL ran with %d rotations on %q, %d calls; want the spent budget on the last endpoint", fr.Rotations, fr.ProxyURL, callsAlways.Load())
+		}
+		fr, ferr = f.Fetch(context.Background(), origin.URL+"/later")
+		if ferr != nil || fr.ProxyURL != second.endpoint || fr.Rotations != 0 {
+			t.Fatalf("third URL: %v, %q, %d rotations; want the last endpoint with no switching", ferr, fr.ProxyURL, fr.Rotations)
+		}
+		if first.accepts.Load() != 1 || second.accepts.Load() < 1 || calls503.Load() != 2 || callsAlways.Load() != 1 {
+			t.Fatalf("endpoint use %d and %d, origin calls %d/%d; want one first-endpoint contact and every later URL on the last", first.accepts.Load(), second.accepts.Load(), calls503.Load(), callsAlways.Load())
+		}
+	})
+}
+
+// Cancellation and an expired budget start no later retry, preserving the
+// one chain budget across attempts (DESIGN §7).
+func TestFetchRouteCancellationAndBudget(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer origin.Close()
+	_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+	first := newTestSOCKS(t, "tunnel", port)
+	second := newTestSOCKS(t, "tunnel", port)
+	f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, origin.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("expired budget starts no later attempt", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		_, ferr := f.Fetch(ctx, origin.URL)
+		var rerr *read.Error
+		if !errors.As(ferr, &rerr) || rerr.Code != read.CodeUnreachable {
+			t.Fatalf("want unreachable, got %v", ferr)
+		}
+		if second.accepts.Load() != 0 {
+			t.Fatal("an expired budget started another attempt")
+		}
+	})
+
+	t.Run("cancellation starts no later attempt", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			for first.accepts.Load() == 0 {
+				time.Sleep(5 * time.Millisecond)
+			}
+			cancel()
+		}()
+		_, ferr := f.Fetch(ctx, origin.URL)
+		var rerr *read.Error
+		if !errors.As(ferr, &rerr) || rerr.Code != read.CodeUnreachable {
+			t.Fatalf("want unreachable, got %v", ferr)
+		}
+		if second.accepts.Load() != 0 {
+			t.Fatal("cancellation started another attempt")
+		}
+	})
+}
+
+// Route metadata on every outcome (DESIGN §7): the endpoint selected when
+// the fetch ended, and the advances during it.
+func TestFetchRouteMetadata(t *testing.T) {
+	good := `<!doctype html><html><body><p>Good.</p></body></html>`
+
+	t.Run("direct fetch omits the endpoint", func(t *testing.T) {
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, good)
+		}))
+		defer origin.Close()
+		f, err := read.NewFetcher(true, origin.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fr, ferr := f.Fetch(context.Background(), origin.URL)
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		if fr.ProxyURL != "" || fr.Rotations != 0 {
+			t.Fatalf("direct metadata %q and %d, want empty and 0", fr.ProxyURL, fr.Rotations)
+		}
+	})
+
+	t.Run("single endpoint and failures carry metadata", func(t *testing.T) {
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer origin.Close()
+		_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+		only := newTestSOCKS(t, "tunnel", port)
+		f, err := read.NewFetcherWithProxy(true, []string{only.endpoint}, origin.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fr, ferr := f.Fetch(context.Background(), origin.URL)
+		var rerr *read.Error
+		if !errors.As(ferr, &rerr) || rerr.Code != read.CodeHTTPError {
+			t.Fatalf("want http_error, got %v", ferr)
+		}
+		if fr == nil || fr.ProxyURL != only.endpoint || fr.Rotations != 0 {
+			t.Fatalf("failure metadata %#v, want the single endpoint and 0 rotations", fr)
+		}
+	})
+}
+
+// Compositions the rotation introduces inside one fetch: an advance
+// followed by a later local refusal stays terminal on the advanced
+// endpoint, and cancellation after a rotation has started ends the
+// sequence without a third attempt (DESIGN §7).
+func TestFetchRouteAdvanceCompositions(t *testing.T) {
+	good := `<!doctype html><html><body><p>Good.</p></body></html>`
+
+	t.Run("advance then terminal redirect refusal", func(t *testing.T) {
+		var contacts [3]int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&contacts[0], 1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer origin.Close()
+		refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&contacts[1], 1)
+			http.Redirect(w, r, "http://192.0.2.9/elsewhere", http.StatusFound)
+		}))
+		defer refusing.Close()
+		third := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&contacts[2], 1)
+			fmt.Fprint(w, good)
+		}))
+		defer third.Close()
+		_, port1, _ := net.SplitHostPort(origin.Listener.Addr().String())
+		_, port2, _ := net.SplitHostPort(refusing.Listener.Addr().String())
+		_, port3, _ := net.SplitHostPort(third.Listener.Addr().String())
+		first := newTestSOCKS(t, "tunnel", port1)
+		// The retried hop reaches the same named port through the second
+		// endpoint, remapped there to the refusing origin.
+		second := newTestSOCKS(t, "tunnel", port1+"="+port2)
+		unused := newTestSOCKS(t, "tunnel", port3)
+		f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint, unused.endpoint}, origin.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fr, ferr := f.Fetch(context.Background(), origin.URL)
+		var rerr *read.Error
+		if !errors.As(ferr, &rerr) || rerr.Code != read.CodeRedirectBlocked {
+			t.Fatalf("want redirect_blocked after the advance, got %v", ferr)
+		}
+		if fr == nil || fr.ProxyURL != second.endpoint || fr.Rotations != 1 {
+			t.Fatalf("failure metadata %#v, want the second endpoint and 1 rotation", fr)
+		}
+		if atomic.LoadInt32(&contacts[2]) != 0 || unused.accepts.Load() != 0 {
+			t.Fatal("a local refusal after an advance reached a third endpoint")
+		}
+	})
+
+	t.Run("cancellation after a rotation started", func(t *testing.T) {
+		hangSeen := make(chan struct{}, 8)
+		var calls atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// The first attempt answers 503 so the pool advances; the
+			// retried hop then stalls at the origin until cancellation.
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			hangSeen <- struct{}{}
+			<-r.Context().Done()
+		}))
+		defer origin.Close()
+		_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+		first := newTestSOCKS(t, "tunnel", port)
+		second := newTestSOCKS(t, "tunnel", port)
+		third := newTestSOCKS(t, "tunnel", port)
+		f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint, third.endpoint}, origin.URL+"/start")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			<-hangSeen
+			cancel()
+		}()
+		fr, ferr := f.Fetch(ctx, origin.URL+"/start")
+		var rerr *read.Error
+		if !errors.As(ferr, &rerr) || rerr.Code != read.CodeUnreachable {
+			t.Fatalf("want unreachable, got %v", ferr)
+		}
+		if fr == nil || fr.Rotations != 1 || fr.ProxyURL != second.endpoint {
+			t.Fatalf("failure metadata %#v, want one completed advance to the second endpoint", fr)
+		}
+		if third.accepts.Load() != 0 {
+			t.Fatal("cancellation started a third attempt")
+		}
+		if first.accepts.Load() != 1 || second.accepts.Load() != 1 {
+			t.Fatalf("attempts %d and %d, want exactly one each", first.accepts.Load(), second.accepts.Load())
+		}
+	})
 }

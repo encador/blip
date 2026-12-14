@@ -1,11 +1,18 @@
 package egress_test
 
 import (
+	"compress/flate"
+	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -579,6 +586,247 @@ func TestSiteClientAllowPrivatePermitsPinnedSet(t *testing.T) {
 		}
 		if errors.Is(doErr, egress.ErrPrivate) {
 			t.Fatalf("allowPrivate must permit exactly the pinned set, not wrap egress.ErrPrivate: %v", doErr)
+		}
+	})
+}
+
+// socksRejectListener is a SOCKS5 server that accepts the method
+// negotiation and answers every CONNECT with a general failure, the shape
+// an explicit SOCKS CONNECT rejection takes on the wire.
+func socksRejectListener(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(5 * time.Second))
+				var hello [3]byte
+				if _, err := io.ReadFull(conn, hello[:]); err != nil || hello != [3]byte{5, 1, 0} {
+					return
+				}
+				if _, err := conn.Write([]byte{5, 0}); err != nil {
+					return
+				}
+				var head [4]byte
+				if _, err := io.ReadFull(conn, head[:]); err != nil || head[1] != 1 {
+					return
+				}
+				var rest [2]byte
+				switch head[3] {
+				case 1:
+					rest = [2]byte{net.IPv4len, 0}
+				case 4:
+					rest = [2]byte{net.IPv6len, 0}
+				default:
+					return
+				}
+				raw := make([]byte, int(rest[0])+2)
+				if _, err := io.ReadFull(conn, raw); err != nil {
+					return
+				}
+				conn.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
+			}(conn)
+		}
+	}()
+	return ln
+}
+
+// proxiedClient builds a SOCKS client over proxyAddr, allowing every host;
+// allow controls the private-address guard on the target.
+func proxiedClient(allow bool, proxyAddr string) *http.Client {
+	transport, err := egress.NewSOCKSTransport(time.Second, allow, proxyAddr, func(string, string) bool { return true })
+	if err != nil {
+		panic(err)
+	}
+	return &http.Client{Transport: transport}
+}
+
+// A qualifying transport failure rotates a pool: reaching the proxy or
+// moving bytes through it. Measured through the real SOCKS dialer, not by
+// matching error text (DESIGN §§4/6/7).
+func TestRotateFailureQualifiesExternalShapes(t *testing.T) {
+	t.Run("explicit SOCKS CONNECT rejection", func(t *testing.T) {
+		ln := socksRejectListener(t)
+		client := proxiedClient(true, ln.Addr().String())
+		req, err := http.NewRequest(http.MethodGet, "http://192.0.2.1:80/x", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, doErr := client.Do(req)
+		if doErr == nil {
+			t.Fatal("rejected CONNECT succeeded")
+		}
+		if !egress.RotateFailure(doErr) {
+			t.Fatalf("CONNECT rejection must qualify for rotation: %v", doErr)
+		}
+	})
+
+	t.Run("proxy connection refused", func(t *testing.T) {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		ln.Close()
+		client := proxiedClient(true, addr)
+		req, _ := http.NewRequest(http.MethodGet, "http://192.0.2.1:80/x", nil)
+		_, doErr := client.Do(req)
+		if doErr == nil {
+			t.Fatal("dial to a closed proxy port succeeded")
+		}
+		if !egress.RotateFailure(doErr) {
+			t.Fatalf("proxy connection failure must qualify for rotation: %v", doErr)
+		}
+	})
+
+	t.Run("premature close before headers", func(t *testing.T) {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				conn.Close()
+			}
+		}()
+		client := proxiedClient(true, ln.Addr().String())
+		req, _ := http.NewRequest(http.MethodGet, "http://192.0.2.1:80/x", nil)
+		_, doErr := client.Do(req)
+		if doErr == nil {
+			t.Fatal("closed connection succeeded")
+		}
+		if !egress.RotateFailure(doErr) {
+			t.Fatalf("a premature close must qualify for rotation: %v", doErr)
+		}
+	})
+
+	t.Run("TLS verification failure", func(t *testing.T) {
+		var verifyErr *tls.CertificateVerificationError
+		wrapped := fmt.Errorf("Get %q: %w", "https://example.test/x", &tls.CertificateVerificationError{Err: errors.New("x509: certificate is valid for wrong.name, not example.test")})
+		if !errors.As(wrapped, &verifyErr) {
+			t.Fatalf("fixture does not carry a certificate verification error")
+		}
+		if !egress.RotateFailure(wrapped) {
+			t.Fatal("a TLS verification failure must qualify for rotation")
+		}
+	})
+}
+
+// Route-independent local refusals never rotate: another endpoint would
+// repeat the same refusal and only disclose the refused destination
+// further (DESIGN §§6/7/11).
+func TestRotateFailureRefusesLocalRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"private-address guard", fmt.Errorf("egress: %s refused by the private-address guard: %w", "127.0.0.1", egress.ErrPrivate)},
+		{"local target resolution", fmt.Errorf("egress: %w: no such host", egress.ErrTargetDNS)},
+		{"destination rule", fmt.Errorf("egress: host %q is outside the rule: %w", "bad.example", egress.ErrOutsideRule)},
+		{"scoped target", fmt.Errorf("egress: %w: %s", egress.ErrScopedTarget, "fe80::1%eth0")},
+		{"nil", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if egress.RotateFailure(tc.err) {
+				t.Fatalf("%v must be terminal, not rotate", tc.err)
+			}
+		})
+	}
+
+	// The guard refuses the target before the proxy is ever dialled.
+	t.Run("target resolution failure through the real dialer", func(t *testing.T) {
+		client := proxiedClient(true, "127.0.0.1:1")
+		req, _ := http.NewRequest(http.MethodGet, "http://this-host-does-not-exist.invalid:80/x", nil)
+		_, doErr := client.Do(req)
+		if doErr == nil {
+			t.Fatal("unresolvable target succeeded")
+		}
+		if egress.RotateFailure(doErr) {
+			t.Fatalf("a local target resolution failure must be terminal: %v", doErr)
+		}
+	})
+
+	t.Run("private target through the real dialer", func(t *testing.T) {
+		client := proxiedClient(false, "127.0.0.1:1")
+		req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.2:80/x", nil)
+		_, doErr := client.Do(req)
+		if doErr == nil {
+			t.Fatal("private target succeeded")
+		}
+		if !errors.Is(doErr, egress.ErrPrivate) || egress.RotateFailure(doErr) {
+			t.Fatalf("the private-address guard must stay terminal: %v", doErr)
+		}
+	})
+}
+
+// The body-failure split (DESIGN §§6/7): an identified network
+// interruption rotates, a decoding error does not. The shapes are
+// measured, not guessed: a fixed-length body cut short and a gzip stream
+// cut mid-transfer both surface as io.ErrUnexpectedEOF, while malformed
+// compression surfaces as gzip.ErrHeader or flate.CorruptInputError.
+func TestBodyInterruptedClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"incomplete body of known length", io.ErrUnexpectedEOF, true},
+		{"network operation error", &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}, true},
+		{"reset during transfer", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}, true},
+		{"malformed gzip header", gzip.ErrHeader, false},
+		{"corrupt deflate data", flate.CorruptInputError(64), false},
+		{"gzip checksum mismatch", gzip.ErrChecksum, false},
+		{"nil", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := egress.BodyInterrupted(tc.err); got != tc.want {
+				t.Fatalf("BodyInterrupted(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("truncated body through the real transport", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "1000")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("cut short"))
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("server cannot hijack")
+				return
+			}
+			conn, buf, _ := hj.Hijack()
+			_ = buf
+			conn.Close()
+		}))
+		defer srv.Close()
+		client := &http.Client{}
+		defer client.CloseIdleConnections()
+		resp, err := client.Get(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr == nil {
+			t.Fatal("truncated body read without error")
+		}
+		if !egress.BodyInterrupted(readErr) {
+			t.Fatalf("a cut body must be an identified interruption: %v", readErr)
 		}
 	})
 }

@@ -33,10 +33,13 @@ const (
 )
 
 // Error carries only safe diagnostics, never upstream headers, body or query.
+// rotate is set when the failure class qualifies for pool rotation; it is
+// decided where the failure happens, never from the final kind alone.
 type Error struct {
 	Kind   ErrorKind
 	Status int
 	Reason string
+	rotate bool
 }
 
 func (e *Error) Error() string { return string(e.Kind) }
@@ -49,10 +52,15 @@ type Result struct {
 	Truncated bool   `json:"truncated"`
 }
 
-// Envelope contains the submitted query and the usable results in page order.
+// Envelope contains the submitted query, the usable results in page order
+// and the invocation's debug routing fields (DESIGN §6): ProxyURL names the
+// endpoint whose attempt completed the response (empty when direct), and
+// ProxyRotations always counts the pool advances during the request.
 type Envelope struct {
-	Query   string   `json:"query"`
-	Results []Result `json:"results"`
+	Query          string   `json:"query"`
+	ProxyURL       string   `json:"proxy_url,omitempty"`
+	ProxyRotations int      `json:"proxy_rotations"`
+	Results        []Result `json:"results"`
 }
 
 func allowsLite(host, port string) bool {
@@ -63,14 +71,75 @@ func newDirectTransport() *http.Transport {
 	return egress.NewDirectTransport(dialTimeout, false, nil, allowsLite)
 }
 
-// Do searches the fixed Lite endpoint, directly or using a validated SOCKS5
-// URL. A successful empty search has a non-nil, empty Results slice; all
-// failures are *Error values.
-func Do(ctx context.Context, query, endpoint string) (*Envelope, error) {
-	if endpoint == "" {
+// Do searches the fixed Lite endpoint over the invocation's ordered route
+// (DESIGN §§4/6): an empty route is direct, one entry is a single explicit
+// proxy, and several are a pool's ordered selection. A successful empty
+// search has a non-nil, empty Results slice; all failures are *Error values.
+func Do(ctx context.Context, query string, route []string) (*Envelope, error) {
+	attempts := make([]routeAttempt, 0, max(len(route), 1))
+	if len(route) == 0 {
+		attempts = append(attempts, routeAttempt{})
+	}
+	for _, endpoint := range route {
+		attempts = append(attempts, routeAttempt{endpoint: endpoint})
+	}
+	return doRoute(ctx, query, attempts)
+}
+
+// routeAttempt is one route entry: the endpoint's spelling for reporting
+// and the transport to attempt it on. A nil transport is built from the
+// endpoint spelling; an empty spelling is the direct route.
+type routeAttempt struct {
+	endpoint  string
+	transport *http.Transport
+}
+
+// doRoute runs the ordered attempts under one request budget. A failure
+// rotates only when its class is exit-dependent, an alternate remains and
+// the budget has not expired; the last attempt's classification is
+// reported on exhaustion (DESIGN §6).
+func doRoute(ctx context.Context, query string, attempts []routeAttempt) (*Envelope, error) {
+	// One 30 s request budget covers every retry: an alternate inherits
+	// only the time that remains, and each new connection keeps the 1 s
+	// connect budget clipped to it (DESIGN §6).
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+
+	rotations := 0
+	var last *Error
+	for i, attempt := range attempts {
+		env, err := doAttempt(ctx, query, attempt)
+		if err == nil {
+			env.ProxyURL = attempt.endpoint
+			env.ProxyRotations = rotations
+			return env, nil
+		}
+		var se *Error
+		if !errors.As(err, &se) {
+			se = &Error{Kind: KindUnreachable}
+		}
+		last = se
+		// A qualifying failure advances only while an alternate remains and
+		// the budget has not expired: cancellation or deadline expiry starts
+		// no later attempt (DESIGN §6).
+		if !se.rotate || i+1 == len(attempts) || ctx.Err() != nil {
+			return nil, last
+		}
+		rotations++
+	}
+	return nil, last
+}
+
+// doAttempt builds the attempt's transport and runs one search against the
+// fixed Lite endpoint.
+func doAttempt(ctx context.Context, query string, attempt routeAttempt) (*Envelope, error) {
+	if attempt.transport != nil {
+		return do(ctx, query, attempt.transport)
+	}
+	if attempt.endpoint == "" {
 		return do(ctx, query, newDirectTransport())
 	}
-	u, err := url.Parse(endpoint)
+	u, err := url.Parse(attempt.endpoint)
 	if err != nil || u.Host == "" {
 		return nil, &Error{Kind: KindUnreachable}
 	}
@@ -82,16 +151,22 @@ func Do(ctx context.Context, query, endpoint string) (*Envelope, error) {
 }
 
 func do(ctx context.Context, query string, transport *http.Transport) (*Envelope, error) {
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
-
 	req, err := egress.NewBrowserRequest(ctx, liteEndpoint+"?"+url.Values{"q": {query}}.Encode())
 	if err != nil {
 		return nil, &Error{Kind: KindUnreachable}
 	}
 	conn, err := openOrigin(req, transport)
 	if err != nil {
-		return nil, &Error{Kind: KindUnreachable}
+		// openOrigin's own refusal is the fixed-origin authority check, a
+		// local decision that never rotates; any other error is a
+		// transport failure from NewClientConn — the dial, TLS handshake
+		// and connection setup all happen there — classified by the
+		// transport (DESIGN §§6/11).
+		var refused *Error
+		if errors.As(err, &refused) {
+			return nil, refused
+		}
+		return nil, &Error{Kind: KindUnreachable, rotate: egress.RotateFailure(err)}
 	}
 	defer conn.Close()
 
@@ -99,15 +174,18 @@ func do(ctx context.Context, query string, transport *http.Transport) (*Envelope
 	// nor Transport.RoundTrip's retry path (including HTTP/2 stream retries).
 	resp, err := conn.RoundTrip(req)
 	if err != nil {
-		return nil, &Error{Kind: KindUnreachable}
+		// The transport classifies: a local refusal never rotates, a
+		// failure through the proxy does (DESIGN §6).
+		return nil, &Error{Kind: KindUnreachable, rotate: egress.RotateFailure(err)}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return nil, &Error{Kind: KindUnexpectedRedirect, Status: resp.StatusCode}
+		return nil, &Error{Kind: KindUnexpectedRedirect, Status: resp.StatusCode, rotate: true}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, &Error{Kind: KindHTTPError, Status: resp.StatusCode}
+		// Every terminal status, 202 included, is exit-dependent.
+		return nil, &Error{Kind: KindHTTPError, Status: resp.StatusCode, rotate: true}
 	}
 
 	// The standard transport handles gzip; apply the cap to decoded bytes.
@@ -116,13 +194,22 @@ func do(ctx context.Context, query string, transport *http.Transport) (*Envelope
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, &Error{Kind: KindUnreachable}
 		}
-		return nil, &Error{Kind: KindInvalidResponse, Reason: "DuckDuckGo Lite response body could not be read"}
+		// An identified network interruption rotates; a decoding failure is
+		// a property of the answer (DESIGN §6).
+		return nil, &Error{Kind: KindInvalidResponse, Reason: "DuckDuckGo Lite response body could not be read", rotate: egress.BodyInterrupted(err)}
 	}
 	if len(body) > maxBodyBytes {
 		return nil, &Error{Kind: KindTooLarge}
 	}
 	results, err := parseLite(body)
 	if err != nil {
+		// The whole parser class rotates as one kind: challenge form or
+		// unrecognized markup alike (DESIGN §6, DECISIONS 2026-12-14).
+		var se *Error
+		if errors.As(err, &se) {
+			se.rotate = true
+			return nil, se
+		}
 		return nil, err
 	}
 	return &Envelope{Query: query, Results: results}, nil

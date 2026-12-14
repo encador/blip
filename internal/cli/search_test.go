@@ -436,3 +436,42 @@ func TestSearchSiteOperatorPassedThrough(t *testing.T) {
 		})
 	}
 }
+
+// The search help carries the pool's retry limit, the qualifying-failure
+// rule and the two debug routing fields (DESIGN §6), and drops the stale
+// claim that search does not report the selected proxy.
+func TestSearchHelpContent(t *testing.T) {
+	args := []string{"search", "--help"}
+	runHelpFactCases(t, []helpFactCase{
+		{
+			name: "pool rotation and retry rule",
+			args: args,
+			want: []string{
+				"DuckDuckGo Lite",
+				"one initial endpoint",
+				"three distinct alternates",
+				"202 challenges",
+				"unusable search page",
+				"local policy refusals",
+				"oversized bodies",
+				"single --proxy",
+			},
+			regexps: []string{`(?i)no mode falls back to direct`},
+		},
+		{
+			name: "routing debug fields",
+			args: args,
+			want: []string{"proxy_url", "proxy_rotations", "0 = none"},
+		},
+	})
+	text := runHelp(t, args...)
+	for _, stale := range []string{"does not report the selected proxy", "no proxy retry"} {
+		if strings.Contains(text, stale) {
+			t.Errorf("search help keeps the stale claim %q", stale)
+		}
+	}
+	// The same section appears verbatim in the composed top-level help.
+	if composed := runHelp(t, "--help"); !strings.Contains(composed, text) {
+		t.Error("composed help does not carry the search section verbatim")
+	}
+}

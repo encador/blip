@@ -54,12 +54,22 @@ Specifying a site with site: is not supported.
 Search flags:
 ` + proxyFlagsHelp + `
 ` + proxyRulesHelp + `
-Search uses one selected route: no proxy retry or direct fallback. Target
-names are resolved locally even with socks5h://; only checked IP literals
-are sent to the proxy. Search does not report the selected proxy.
+Routing: a winning pool draws one initial endpoint plus up to three
+distinct alternates for the whole invocation. Detected external errors —
+a failure reaching the proxy or moving the request through it, an HTTP
+error status including 202 challenges, an unexpected redirect, or an
+unusable search page — retry the same request through pool alternates;
+local policy refusals and oversized bodies do not. A single --proxy and
+direct make one attempt, and no mode falls back to direct. Target names
+are resolved locally even with socks5h://; only checked IP literals are
+sent to the proxy.
 
 Output is one JSON object with the submitted query and up to ten organic
-results (title, url, snippet, truncated). No redirects, retries or paging.
+results (title, url, snippet, truncated). Proxied output adds proxy_url
+naming the endpoint whose attempt completed the response; every payload
+carries proxy_rotations counting pool advances during the request
+(0 = none). No redirect following, no result paging, no fetching of
+result links or page assets.
 
 Exit codes:
   0 success · 2 bad arguments · 3 no results (results: []) · 4 unreachable · 5 upstream or policy error (unexpected_redirect, http_error, invalid_response, too_large)
@@ -96,11 +106,21 @@ produced content is exit 0, none at all is exit 7. A single URL keeps its
 own 3/4/5.
 
 ` + proxyRulesHelp + `
-One randomly selected entry serves every URL and redirect, with no proxy
-switching or direct fallback. Read resolves target names locally
-even with socks5h:// and applies the same destination checks as direct reads.
-Proxied stdout entries (including errors) add proxy_url naming the selected
-endpoint, not an exit IP or proof of connection. Direct reads omit it.
+A winning pool draws one initial endpoint plus up to three distinct
+alternates shared by every URL of the invocation. Detected external
+errors — a failure reaching the proxy or moving the request through it,
+or an HTTP error status — retry only the failed hop through pool
+alternates; local policy refusals, oversized bodies, unsupported media
+types and extraction outcomes do not. Later URLs share the remaining
+alternates; once spent they run on the last selected endpoint. A single
+--proxy and direct make one attempt, and no mode falls back to direct.
+Read resolves target names locally even with socks5h:// and applies the
+same destination checks as direct reads. Proxied stdout entries
+(including errors) add proxy_url naming the endpoint selected when that
+entry completed, and every entry carries proxy_rotations counting pool
+advances during its own fetch, so the invocation total is the sum across
+entries. Direct entries omit proxy_url. Both fields are debug routing,
+not an exit IP or proof of a connection.
 
 Redirects are followed only within the named site's registrable domain, at
 most 5 hops; a refused hop is error.code redirect_blocked naming the target,
