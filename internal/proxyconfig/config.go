@@ -143,7 +143,7 @@ func endpointKey(endpoint string) string {
 	}
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	if addr, err := netip.ParseAddr(host); err == nil {
-		host = addr.String()
+		host = addr.Unmap().String()
 	}
 	return net.JoinHostPort(host, port)
 }

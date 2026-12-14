@@ -1,16 +1,28 @@
 package read_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +30,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 
 	"github.com/encador/blip/internal/read"
 )
@@ -2004,4 +2020,1006 @@ func TestFetchRouteAdvanceCompositions(t *testing.T) {
 			t.Fatalf("attempts %d and %d, want exactly one each", first.accepts.Load(), second.accepts.Load())
 		}
 	})
+}
+
+func testReadGzipBytes(t *testing.T, payload string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := io.WriteString(zw, payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// readGzipResponse writes the exact gzip bytes with the declared framed
+// length; when declared exceeds the bytes, it closes the connection during
+// transfer.
+func readGzipResponse(w http.ResponseWriter, body []byte, declared int) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Encoding", "gzip")
+	w.Header().Set("Content-Length", strconv.Itoa(declared))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+	if declared > len(body) {
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		if hj, ok := w.(http.Hijacker); ok {
+			conn, buf, err := hj.Hijack()
+			if err == nil {
+				_ = buf
+				_ = conn.Close()
+			}
+		}
+	}
+}
+
+func TestFetchGzipBodyOutcomes(t *testing.T) {
+	validPayload := `<!doctype html><html><body><p>Valid gzip payload.</p></body></html>`
+	alternatePayload := `<!doctype html><html><body><p>Alternate gzip payload.</p></body></html>`
+	complete := testReadGzipBytes(t, validPayload)
+	truncated := append([]byte(nil), complete[:len(complete)-4]...)
+	alternate := testReadGzipBytes(t, alternatePayload)
+	type reply struct {
+		body     []byte
+		declared int
+	}
+	for _, tc := range []struct {
+		name               string
+		replies            []reply
+		wantErrCode        string
+		wantBody           string
+		wantProxy          int
+		wantRotations      int
+		wantCalls          int
+		wantFirstConnects  int
+		wantSecondConnects int
+	}{
+		{
+			name: "valid gzip control", replies: []reply{{complete, len(complete)}},
+			wantBody: validPayload, wantProxy: 0, wantRotations: 0, wantCalls: 1, wantFirstConnects: 1, wantSecondConnects: 0,
+		},
+		{
+			name: "complete gzip missing four trailer bytes", replies: []reply{{truncated, len(truncated)}, {alternate, len(alternate)}},
+			wantErrCode: read.CodeUnreachable, wantCalls: 1, wantFirstConnects: 1, wantSecondConnects: 0,
+		},
+		{
+			name: "gzip four-byte wire shortfall", replies: []reply{{truncated, len(truncated) + 4}, {alternate, len(alternate)}},
+			wantBody: alternatePayload, wantProxy: 1, wantRotations: 1, wantCalls: 2, wantFirstConnects: 1, wantSecondConnects: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			calls := 0
+			acceptEnc := make([]string, 0, tc.wantCalls)
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				n := calls
+				calls++
+				acceptEnc = append(acceptEnc, r.Header.Get("Accept-Encoding"))
+				mu.Unlock()
+				reply := tc.replies[len(tc.replies)-1]
+				if n < len(tc.replies) {
+					reply = tc.replies[n]
+				}
+				readGzipResponse(w, reply.body, reply.declared)
+			}))
+			defer origin.Close()
+			_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+			first := newTestSOCKS(t, "tunnel", port)
+			second := newTestSOCKS(t, "tunnel", port)
+			target := origin.URL + "/gzip"
+			f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fr, ferr := f.Fetch(context.Background(), target)
+			mu.Lock()
+			gotCalls := calls
+			gotAcceptEnc := append([]string(nil), acceptEnc...)
+			mu.Unlock()
+			firstConnects := len(first.connects())
+			secondConnects := len(second.connects())
+			endpoints := []string{first.endpoint, second.endpoint}
+			if tc.wantErrCode != "" {
+				if ferr == nil {
+					t.Fatalf("expected %s, got success via %q with %d rotations after %d origin calls and %d/%d endpoint connections (body %q)", tc.wantErrCode, fr.ProxyURL, fr.Rotations, gotCalls, firstConnects, secondConnects, fr.Body)
+				}
+				rerr := fetchErr(t, ferr)
+				if rerr.Code != tc.wantErrCode {
+					t.Fatalf("code %q, want %q", rerr.Code, tc.wantErrCode)
+				}
+				wantMessage := "reading " + target + ": the response body could not be read"
+				if rerr.Message != wantMessage {
+					t.Fatalf("message %q, want %q", rerr.Message, wantMessage)
+				}
+				if fr == nil || fr.ProxyURL != endpoints[0] || fr.Rotations != 0 {
+					t.Fatalf("failure metadata %#v, want the first endpoint with 0 rotations", fr)
+				}
+			} else {
+				if ferr != nil {
+					t.Fatalf("unexpected error: %v", ferr)
+				}
+				if string(fr.Body) != tc.wantBody {
+					t.Fatalf("body %q, want %q", fr.Body, tc.wantBody)
+				}
+				if fr.ProxyURL != endpoints[tc.wantProxy] || fr.Rotations != tc.wantRotations {
+					t.Fatalf("winning endpoint %q with %d rotations, want %q with %d", fr.ProxyURL, fr.Rotations, endpoints[tc.wantProxy], tc.wantRotations)
+				}
+			}
+			if gotCalls != tc.wantCalls {
+				t.Fatalf("origin calls %d, want %d", gotCalls, tc.wantCalls)
+			}
+			if firstConnects != tc.wantFirstConnects {
+				t.Fatalf("first endpoint connections %d, want %d", firstConnects, tc.wantFirstConnects)
+			}
+			if secondConnects != tc.wantSecondConnects {
+				t.Fatalf("alternate endpoint connections %d, want %d", secondConnects, tc.wantSecondConnects)
+			}
+			for _, got := range gotAcceptEnc {
+				if got != "gzip" {
+					t.Fatalf("Accept-Encoding %q, want Go's gzip", got)
+				}
+			}
+		})
+	}
+}
+
+func TestFetchCompressedTooLarge(t *testing.T) {
+	var calls atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		zw := gzip.NewWriter(w)
+		_, _ = io.CopyN(zw, zeroReader{}, readBodyCap+1)
+		_ = zw.Close()
+	}))
+	defer origin.Close()
+	_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+	first := newTestSOCKS(t, "tunnel", port)
+	second := newTestSOCKS(t, "tunnel", port)
+	f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, origin.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ferr := f.Fetch(context.Background(), origin.URL)
+	rerr := fetchErr(t, ferr)
+	if rerr.Code != read.CodeTooLarge {
+		t.Fatalf("want too_large, got %v", ferr)
+	}
+	if calls.Load() != 1 || second.accepts.Load() != 0 {
+		t.Fatalf("a compressed oversized body rotated: %d origin calls, %d second accepts", calls.Load(), second.accepts.Load())
+	}
+	if got := len(first.connects()); got != 1 {
+		t.Fatalf("first endpoint connections %d, want 1", got)
+	}
+}
+
+func TestFetchTerminalStatusPrecedesFailingBody(t *testing.T) {
+	good := `<!doctype html><html><body><p>Status alternate payload.</p></body></html>`
+
+	t.Run("success through alternate", func(t *testing.T) {
+		var mu sync.Mutex
+		calls := 0
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			n := calls
+			calls++
+			mu.Unlock()
+			if n == 0 {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Content-Encoding", "gzip")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, "this is not gzip data")
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, good)
+		}))
+		defer origin.Close()
+		_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+		first := newTestSOCKS(t, "tunnel", port)
+		second := newTestSOCKS(t, "tunnel", port)
+		f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, origin.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fr, ferr := f.Fetch(context.Background(), origin.URL)
+		if ferr != nil {
+			t.Fatalf("status rotation did not recover: %v", ferr)
+		}
+		if string(fr.Body) != good || fr.ProxyURL != second.endpoint || fr.Rotations != 1 {
+			t.Fatalf("got body %q via %q with %d rotations, want the alternate payload via the second endpoint with 1", fr.Body, fr.ProxyURL, fr.Rotations)
+		}
+		if calls != 2 || len(first.connects()) != 1 || len(second.connects()) != 1 {
+			t.Fatalf("origin calls %d, tunnels %v and %v; want one failed GET and one retry", calls, first.connects(), second.connects())
+		}
+	})
+
+	t.Run("exhaustion reports last status not body", func(t *testing.T) {
+		var mu sync.Mutex
+		calls := 0
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			n := calls
+			calls++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "gzip")
+			if n == 0 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			} else {
+				w.WriteHeader(http.StatusNotFound)
+			}
+			_, _ = io.WriteString(w, "this is not gzip data")
+		}))
+		defer origin.Close()
+		_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+		first := newTestSOCKS(t, "tunnel", port)
+		second := newTestSOCKS(t, "tunnel", port)
+		target := origin.URL + "/status"
+		f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fr, ferr := f.Fetch(context.Background(), target)
+		rerr := fetchErr(t, ferr)
+		if rerr.Code != read.CodeHTTPError || rerr.Status != http.StatusNotFound {
+			t.Fatalf("want the last attempt's http_error 404, got %v", ferr)
+		}
+		if rerr.Message != target+": status 404" {
+			t.Fatalf("message %q, want the last status %q", rerr.Message, target+": status 404")
+		}
+		if fr == nil || fr.ProxyURL != second.endpoint || fr.Rotations != 1 {
+			t.Fatalf("failure metadata %#v, want the second endpoint with 1 rotation", fr)
+		}
+		mu.Lock()
+		gotCalls := calls
+		mu.Unlock()
+		if gotCalls != 2 || len(first.connects()) != 1 || len(second.connects()) != 1 {
+			t.Fatalf("origin calls %d, tunnels %v and %v; want one attempt each", gotCalls, first.connects(), second.connects())
+		}
+	})
+}
+
+// A failed /second hop on the first endpoint must rotate before any
+// same-endpoint replay. The origin closes before headers on /second even
+// when a candidate dials a fresh connection, and a second /second on that
+// endpoint is trapped with a recognisable payload. Successful hops do not
+// pin tunnel counts.
+func TestFetchPoolDoesNotReplayFailedHop(t *testing.T) {
+	const namedPort = "48231"
+	const (
+		firstPayload      = `<!doctype html><html><body><p>First payload.</p></body></html>`
+		secondPayload     = `<!doctype html><html><body><p>Second payload from alternate.</p></body></html>`
+		laterPayload      = `<!doctype html><html><body><p>Later payload from alternate.</p></body></html>`
+		trappedPayload    = `<!doctype html><html><body><p>Trapped same-endpoint replay.</p></body></html>`
+		firstLaterPayload = `<!doctype html><html><body><p>Later payload from first endpoint.</p></body></html>`
+	)
+
+	var firstMu sync.Mutex
+	var firstPaths []string
+	firstOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		firstMu.Lock()
+		firstPaths = append(firstPaths, r.URL.Path)
+		n := 0
+		for _, p := range firstPaths {
+			if p == "/second" {
+				n++
+			}
+		}
+		firstMu.Unlock()
+		switch r.URL.Path {
+		case "/first":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, firstPayload)
+		case "/second":
+			if n == 1 {
+				panic(http.ErrAbortHandler)
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, trappedPayload)
+		case "/later":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, firstLaterPayload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer firstOrigin.Close()
+
+	var secondMu sync.Mutex
+	var secondPaths []string
+	secondOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secondMu.Lock()
+		secondPaths = append(secondPaths, r.URL.Path)
+		secondMu.Unlock()
+		switch r.URL.Path {
+		case "/second":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, secondPayload)
+		case "/later":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, laterPayload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer secondOrigin.Close()
+
+	_, firstPort, _ := net.SplitHostPort(firstOrigin.Listener.Addr().String())
+	_, secondPort, _ := net.SplitHostPort(secondOrigin.Listener.Addr().String())
+	first := newTestSOCKS(t, "tunnel", namedPort+"="+firstPort)
+	second := newTestSOCKS(t, "tunnel", namedPort+"="+secondPort)
+	base := "http://127.0.0.1:" + namedPort
+	f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, base+"/first", base+"/second", base+"/later")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	frFirst, errFirst := f.Fetch(ctx, base+"/first")
+	frSecond, errSecond := f.Fetch(ctx, base+"/second")
+	frLater, errLater := f.Fetch(ctx, base+"/later")
+
+	firstMu.Lock()
+	gotFirstPaths := append([]string(nil), firstPaths...)
+	firstMu.Unlock()
+	secondMu.Lock()
+	gotSecondPaths := append([]string(nil), secondPaths...)
+	secondMu.Unlock()
+
+	if errFirst != nil || frFirst == nil || string(frFirst.Body) != firstPayload || frFirst.ProxyURL != first.endpoint || frFirst.Rotations != 0 {
+		t.Fatalf("first URL: err %v, metadata %#v; want the first endpoint with 0 rotations (paths first=%v second=%v)", errFirst, frFirst, gotFirstPaths, gotSecondPaths)
+	}
+	if errSecond != nil || frSecond == nil {
+		t.Fatalf("second URL did not recover through the alternate: %v (paths first=%v second=%v)", errSecond, gotFirstPaths, gotSecondPaths)
+	}
+	if string(frSecond.Body) != secondPayload || frSecond.ProxyURL != second.endpoint || frSecond.Rotations != 1 {
+		t.Fatalf("second URL: got body %q via %q with %d rotations; want the alternate payload via the alternate spelling with 1 rotation (paths first=%v second=%v)", frSecond.Body, frSecond.ProxyURL, frSecond.Rotations, gotFirstPaths, gotSecondPaths)
+	}
+	if errLater != nil || frLater == nil || string(frLater.Body) != laterPayload || frLater.ProxyURL != second.endpoint || frLater.Rotations != 0 {
+		t.Fatalf("later URL: err %v, metadata %#v; want the alternate endpoint with 0 rotations (paths first=%v second=%v)", errLater, frLater, gotFirstPaths, gotSecondPaths)
+	}
+	if !slices.Equal(gotFirstPaths, []string{"/first", "/second"}) {
+		t.Fatalf("first endpoint paths %v, want [/first /second] exactly once each: a failed /second must not be replayed on the same endpoint (alternate paths %v)", gotFirstPaths, gotSecondPaths)
+	}
+	if !slices.Equal(gotSecondPaths, []string{"/second", "/later"}) {
+		t.Fatalf("alternate endpoint paths %v, want [/second /later] (first paths %v)", gotSecondPaths, gotFirstPaths)
+	}
+}
+
+func testReadTLSFixtureCertFor(t *testing.T, dnsNames ...string) (tls.Certificate, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		DNSNames:              dnsNames,
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
+	root := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	return cert, root
+}
+
+func testReadTLSFixtureCert(t *testing.T) (tls.Certificate, []byte) {
+	t.Helper()
+	return testReadTLSFixtureCertFor(t, "localhost")
+}
+
+type fetchHTTP2ChildOutcome struct {
+	FinalURL     string `json:"final_url"`
+	Status       int    `json:"status"`
+	ContentType  string `json:"content_type"`
+	Body         string `json:"body"`
+	ProxyURL     string `json:"proxy_url"`
+	Rotations    int    `json:"rotations"`
+	ErrorCode    string `json:"error_code"`
+	ErrorStatus  int    `json:"error_status"`
+	ErrorMessage string `json:"error_message"`
+}
+
+func TestFetchProxyHTTP2Child(t *testing.T) {
+	if os.Getenv("BLIP_TEST_READ_H2_CHILD") != "1" {
+		return
+	}
+	target := os.Getenv("BLIP_TEST_READ_H2_TARGET")
+	first := os.Getenv("BLIP_TEST_READ_H2_FIRST")
+	second := os.Getenv("BLIP_TEST_READ_H2_SECOND")
+	f, err := read.NewFetcherWithProxy(true, []string{first, second}, target)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	fr, ferr := f.Fetch(context.Background(), target)
+	out := fetchHTTP2ChildOutcome{}
+	if fr != nil {
+		out.FinalURL = fr.FinalURL
+		out.Status = fr.Status
+		out.ContentType = fr.ContentType
+		out.Body = string(fr.Body)
+		out.ProxyURL = fr.ProxyURL
+		out.Rotations = fr.Rotations
+	}
+	if ferr != nil {
+		var rerr *read.Error
+		if errors.As(ferr, &rerr) {
+			out.ErrorCode = rerr.Code
+			out.ErrorStatus = rerr.Status
+			out.ErrorMessage = rerr.Message
+		} else {
+			out.ErrorCode = "other"
+			out.ErrorMessage = ferr.Error()
+		}
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	os.Exit(0)
+}
+
+const trappedHTTP2Replay = `<!doctype html><html><body><p>Trapped HTTP/2 same-route replay.</p></body></html>`
+
+func TestFetchProxyHTTP2NoSameRouteReplay(t *testing.T) {
+	cert, rootPEM := testReadTLSFixtureCert(t)
+	rootFile := filepath.Join(t.TempDir(), "root.pem")
+	if err := os.WriteFile(rootFile, rootPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	emptyRootsDir := t.TempDir()
+
+	listener, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{http2.NextProtoTLS},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	originCtx, stopOrigin := context.WithCancel(context.Background())
+	var streams atomic.Int32
+	var observedMu sync.Mutex
+	var observedProtos []string
+	var observedSNIs []string
+	var connMu sync.Mutex
+	conns := make(map[net.Conn]bool)
+	var acceptWG, serveWG sync.WaitGroup
+	acceptWG.Add(1)
+	go func() {
+		defer acceptWG.Done()
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			connMu.Lock()
+			conns[conn] = true
+			connMu.Unlock()
+			serveWG.Add(1)
+			go func(conn net.Conn) {
+				defer serveWG.Done()
+				defer func() {
+					conn.Close()
+					connMu.Lock()
+					delete(conns, conn)
+					connMu.Unlock()
+				}()
+				stop := context.AfterFunc(originCtx, func() { conn.Close() })
+				defer stop()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				preface := make([]byte, len(http2.ClientPreface))
+				if _, err := io.ReadFull(conn, preface); err != nil || string(preface) != http2.ClientPreface {
+					return
+				}
+				if tc, ok := conn.(*tls.Conn); ok {
+					state := tc.ConnectionState()
+					observedMu.Lock()
+					observedProtos = append(observedProtos, state.NegotiatedProtocol)
+					observedSNIs = append(observedSNIs, state.ServerName)
+					observedMu.Unlock()
+				}
+				fr := http2.NewFramer(conn, conn)
+				if fr.WriteSettings() != nil {
+					return
+				}
+				for {
+					frame, err := fr.ReadFrame()
+					if err != nil {
+						return
+					}
+					switch f := frame.(type) {
+					case *http2.SettingsFrame:
+						if !f.IsAck() && fr.WriteSettingsAck() != nil {
+							return
+						}
+					case *http2.PingFrame:
+						if !f.IsAck() && fr.WritePing(true, f.Data) != nil {
+							return
+						}
+					case *http2.HeadersFrame:
+						if streams.Add(1) == 1 {
+							if fr.WriteRSTStream(f.StreamID, http2.ErrCodeRefusedStream) != nil {
+								return
+							}
+							continue
+						}
+						// A same-route replay is trapped with a recognisable
+						// successful response on this endpoint.
+						var block bytes.Buffer
+						enc := hpack.NewEncoder(&block)
+						for _, field := range []hpack.HeaderField{
+							{Name: ":status", Value: "200"},
+							{Name: "content-type", Value: "text/html; charset=utf-8"},
+							{Name: "content-length", Value: strconv.Itoa(len(trappedHTTP2Replay))},
+						} {
+							if err := enc.WriteField(field); err != nil {
+								return
+							}
+						}
+						if fr.WriteHeaders(http2.HeadersFrameParam{
+							StreamID:      f.StreamID,
+							BlockFragment: block.Bytes(),
+							EndHeaders:    true,
+							EndStream:     false,
+						}) != nil {
+							return
+						}
+						if fr.WriteData(f.StreamID, true, []byte(trappedHTTP2Replay)) != nil {
+							return
+						}
+					}
+				}
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		stopOrigin()
+		listener.Close()
+		acceptWG.Wait()
+		connMu.Lock()
+		for conn := range conns {
+			conn.Close()
+		}
+		connMu.Unlock()
+		serveWG.Wait()
+	})
+	_, firstPort, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const healthyBody = `<!doctype html><html><body><p>Healthy HTTP/2 alternate.</p></body></html>`
+	var altMu sync.Mutex
+	var altPaths []string
+	var altProto, altHost, altSNI string
+	alternate := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		altMu.Lock()
+		altPaths = append(altPaths, r.URL.Path)
+		altProto = r.Proto
+		altHost = r.Host
+		if r.TLS != nil {
+			altSNI = r.TLS.ServerName
+		}
+		altMu.Unlock()
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, healthyBody)
+	}))
+	alternate.EnableHTTP2 = true
+	alternate.TLS = &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+	alternate.StartTLS()
+	defer alternate.Close()
+	_, altPort, err := net.SplitHostPort(alternate.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const namedPort = "48232"
+	first := newTestSOCKS(t, "tunnel", namedPort+"="+firstPort)
+	second := newTestSOCKS(t, "tunnel", namedPort+"="+altPort)
+	target := "https://localhost:" + namedPort + "/x"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFetchProxyHTTP2Child$")
+	cmd.Env = append(os.Environ(),
+		"BLIP_TEST_READ_H2_CHILD=1",
+		"BLIP_TEST_READ_H2_TARGET="+target,
+		"BLIP_TEST_READ_H2_FIRST="+first.endpoint,
+		"BLIP_TEST_READ_H2_SECOND="+second.endpoint,
+		"SSL_CERT_FILE="+rootFile,
+		"SSL_CERT_DIR="+emptyRootsDir,
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("HTTP/2 child failed: %v; stderr %q; stdout %q", err, stderr.String(), string(out))
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("HTTP/2 child stderr %q, want empty", stderr.String())
+	}
+	var got fetchHTTP2ChildOutcome
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode child output %q: %v", string(out), err)
+	}
+	if got.ErrorCode != "" || got.ErrorMessage != "" {
+		t.Fatalf("child fetch failed: code %q status %d message %q (first endpoint streams %d)", got.ErrorCode, got.ErrorStatus, got.ErrorMessage, streams.Load())
+	}
+	gotStreams := streams.Load()
+	if got.Body == trappedHTTP2Replay {
+		t.Fatalf("read replayed the refused stream on the first endpoint and accepted its trapped HTTP/2 response after %d first-endpoint streams: %#v", gotStreams, got)
+	}
+	if got.FinalURL != target || got.Status != http.StatusOK || got.Body != healthyBody {
+		t.Fatalf("child result %#v after %d first-endpoint streams, want the healthy alternate payload over HTTP/2", got, gotStreams)
+	}
+	if got.ProxyURL != second.endpoint || got.Rotations != 1 {
+		t.Fatalf("child route %q with %d rotations after %d first-endpoint streams, want the HTTP/2 alternate %q with 1", got.ProxyURL, got.Rotations, gotStreams, second.endpoint)
+	}
+	if gotStreams != 1 {
+		t.Fatalf("first HTTP/2 endpoint saw %d request streams, want exactly 1: a before-header REFUSED_STREAM must rotate without replay on the same route", gotStreams)
+	}
+	observedMu.Lock()
+	protos := append([]string(nil), observedProtos...)
+	snis := append([]string(nil), observedSNIs...)
+	observedMu.Unlock()
+	if len(protos) == 0 {
+		t.Fatal("first endpoint observed no TLS handshake")
+	}
+	for _, proto := range protos {
+		if proto != http2.NextProtoTLS {
+			t.Fatalf("first endpoint negotiated %q, want h2", proto)
+		}
+	}
+	for _, sni := range snis {
+		if sni != "localhost" {
+			t.Fatalf("first endpoint SNI %q, want localhost", sni)
+		}
+	}
+	altMu.Lock()
+	gotAltPaths := append([]string(nil), altPaths...)
+	gotAltProto, gotAltHost, gotAltSNI := altProto, altHost, altSNI
+	altMu.Unlock()
+	if !slices.Equal(gotAltPaths, []string{"/x"}) {
+		t.Fatalf("alternate endpoint paths %v, want [/x]", gotAltPaths)
+	}
+	if gotAltProto != "HTTP/2.0" {
+		t.Fatalf("alternate negotiated protocol %q, want HTTP/2.0", gotAltProto)
+	}
+	if gotAltHost != "localhost:"+namedPort {
+		t.Fatalf("alternate Host %q, want localhost:%s", gotAltHost, namedPort)
+	}
+	if gotAltSNI != "localhost" {
+		t.Fatalf("alternate TLS SNI %q, want localhost", gotAltSNI)
+	}
+}
+
+func TestFetchIDNChild(t *testing.T) {
+	if os.Getenv("BLIP_TEST_READ_IDN_CHILD") != "1" {
+		return
+	}
+	target := os.Getenv("BLIP_TEST_READ_IDN_TARGET")
+	first := os.Getenv("BLIP_TEST_READ_IDN_FIRST")
+	second := os.Getenv("BLIP_TEST_READ_IDN_SECOND")
+	route := []string{first}
+	if second != "" {
+		route = append(route, second)
+	}
+	if dnsAddr := os.Getenv("BLIP_TEST_READ_IDN_DNS"); dnsAddr != "" {
+		net.DefaultResolver = &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "udp", dnsAddr)
+			},
+		}
+	}
+	f, err := read.NewFetcherWithProxy(true, route, target)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	fr, ferr := f.Fetch(context.Background(), target)
+	out := fetchHTTP2ChildOutcome{}
+	if fr != nil {
+		out.FinalURL = fr.FinalURL
+		out.Status = fr.Status
+		out.ContentType = fr.ContentType
+		out.Body = string(fr.Body)
+		out.ProxyURL = fr.ProxyURL
+		out.Rotations = fr.Rotations
+	}
+	if ferr != nil {
+		var rerr *read.Error
+		if errors.As(ferr, &rerr) {
+			out.ErrorCode = rerr.Code
+			out.ErrorStatus = rerr.Status
+			out.ErrorMessage = rerr.Message
+		} else {
+			out.ErrorCode = "other"
+			out.ErrorMessage = ferr.Error()
+		}
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	os.Exit(0)
+}
+
+// assertNumericLoopbackTarget pins one checked numeric SOCKS CONNECT target:
+// the testSOCKS fixture only records numeric ATYP requests, and the address must
+// be loopback localhost at the named target port.
+func assertNumericLoopbackTarget(t *testing.T, where string, targets []string, wantPort string) {
+	t.Helper()
+	if len(targets) != 1 {
+		t.Fatalf("%s: SOCKS CONNECT targets %v, want exactly one checked numeric target", where, targets)
+	}
+	host, port, err := net.SplitHostPort(targets[0])
+	if err != nil {
+		t.Fatalf("%s: SOCKS CONNECT target %q is not host:port: %v", where, targets[0], err)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		t.Fatalf("%s: SOCKS CONNECT target %q is not numeric; the Unicode host must be normalized before the checked target", where, targets[0])
+	}
+	if !ip.IsLoopback() {
+		t.Fatalf("%s: SOCKS CONNECT target %q is not loopback localhost", where, targets[0])
+	}
+	if port != wantPort {
+		t.Fatalf("%s: SOCKS CONNECT target port %q, want %q", where, port, wantPort)
+	}
+}
+
+// newTestDNSServer is the synthetic A-label-only resolver fixture: it
+// answers A for the listed names with loopback and returns NXDOMAIN for
+// everything else. The read child points net.DefaultResolver's dialer at
+// this local UDP listener, so no platform resolver configuration or
+// external DNS is used.
+func newTestDNSServer(t *testing.T, hosts map[string]net.IP) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			var query dnsmessage.Message
+			if err := query.Unpack(buf[:n]); err != nil {
+				continue
+			}
+			resp := dnsmessage.Message{
+				Header: dnsmessage.Header{
+					ID:                 query.Header.ID,
+					Response:           true,
+					Authoritative:      true,
+					RecursionDesired:   query.Header.RecursionDesired,
+					RecursionAvailable: true,
+				},
+				Questions: query.Questions,
+			}
+			known := true
+			for _, q := range query.Questions {
+				name := strings.TrimSuffix(strings.ToLower(q.Name.String()), ".")
+				ip, ok := hosts[name]
+				if !ok {
+					known = false
+					break
+				}
+				if q.Type != dnsmessage.TypeA {
+					// Known A-label, no AAAA answer: leave NOERROR empty.
+					continue
+				}
+				ip4 := ip.To4()
+				if ip4 == nil {
+					continue
+				}
+				var a [4]byte
+				copy(a[:], ip4)
+				resp.Answers = append(resp.Answers, dnsmessage.Resource{
+					Header: dnsmessage.ResourceHeader{
+						Name:  q.Name,
+						Type:  dnsmessage.TypeA,
+						Class: dnsmessage.ClassINET,
+						TTL:   60,
+					},
+					Body: &dnsmessage.AResource{A: a},
+				})
+			}
+			if !known {
+				resp.Header.RCode = dnsmessage.RCodeNameError
+			}
+			out, err := resp.Pack()
+			if err != nil {
+				continue
+			}
+			_, _ = pc.WriteTo(out, addr)
+		}
+	}()
+	return pc.LocalAddr().String()
+}
+
+// The pooled read path must preserve net/http's IDNA authority handling:
+// a Unicode URL host succeeds on the single-proxy client path and must also
+// succeed through a pool with an alternate. The synthetic resolver answers
+// only the A-label, and the origin cert names only the A-label, so the request
+// must arrive over verified TLS/HTTP/2 with ASCII Host and SNI, a numeric
+// loopback CONNECT target, and no alternate contact or rotation.
+func TestFetchPoolPreservesIDNAAuthority(t *testing.T) {
+	const (
+		namedPort  = "48233"
+		targetPath = "/idna"
+		aLabel     = "xn--caf-dma.example"
+		expected   = `<!doctype html><html><body><p>IDNA local authority payload.</p></body></html>`
+	)
+	target := "https://café.example:" + namedPort + targetPath
+
+	for _, tc := range []struct {
+		name   string
+		pooled bool
+	}{
+		{name: "single proxy control"},
+		{name: "pool with alternate", pooled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dnsAddr := newTestDNSServer(t, map[string]net.IP{aLabel: net.IPv4(127, 0, 0, 1)})
+			cert, rootPEM := testReadTLSFixtureCertFor(t, aLabel)
+			rootFile := filepath.Join(t.TempDir(), "root.pem")
+			if err := os.WriteFile(rootFile, rootPEM, 0600); err != nil {
+				t.Fatal(err)
+			}
+			emptyRootsDir := t.TempDir()
+
+			type seenRequest struct {
+				method, path, proto, host, sni string
+				header                         http.Header
+			}
+			var mu sync.Mutex
+			var seen []seenRequest
+			origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sni := ""
+				if r.TLS != nil {
+					sni = r.TLS.ServerName
+				}
+				mu.Lock()
+				seen = append(seen, seenRequest{
+					method: r.Method,
+					path:   r.URL.Path,
+					proto:  r.Proto,
+					host:   r.Host,
+					sni:    sni,
+					header: r.Header.Clone(),
+				})
+				mu.Unlock()
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = io.WriteString(w, expected)
+			}))
+			origin.EnableHTTP2 = true
+			origin.TLS = &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				NextProtos:   []string{"h2", "http/1.1"},
+			}
+			origin.StartTLS()
+			defer origin.Close()
+			_, originPort, err := net.SplitHostPort(origin.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			first := newTestSOCKS(t, "tunnel", namedPort+"="+originPort)
+			route := []string{first.endpoint}
+			var second *testSOCKS
+			secondEndpoint := ""
+			if tc.pooled {
+				second = newTestSOCKS(t, "tunnel", namedPort+"="+originPort)
+				route = append(route, second.endpoint)
+				secondEndpoint = second.endpoint
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFetchIDNChild$")
+			cmd.Env = append(os.Environ(),
+				"BLIP_TEST_READ_IDN_CHILD=1",
+				"BLIP_TEST_READ_IDN_TARGET="+target,
+				"BLIP_TEST_READ_IDN_FIRST="+first.endpoint,
+				"BLIP_TEST_READ_IDN_SECOND="+secondEndpoint,
+				"BLIP_TEST_READ_IDN_DNS="+dnsAddr,
+				"SSL_CERT_FILE="+rootFile,
+				"SSL_CERT_DIR="+emptyRootsDir,
+			)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			out, runErr := cmd.Output()
+			if runErr != nil {
+				t.Fatalf("IDNA read child failed: %v; stderr %q; stdout %q", runErr, stderr.String(), string(out))
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("IDNA read child stderr %q, want empty", stderr.String())
+			}
+			var got fetchHTTP2ChildOutcome
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("decode child output %q: %v", string(out), err)
+			}
+
+			mu.Lock()
+			observed := append([]seenRequest(nil), seen...)
+			mu.Unlock()
+			firstAccepts := first.accepts.Load()
+			firstTargets := first.connects()
+			secondAccepts := int32(0)
+			var secondTargets []string
+			if second != nil {
+				secondAccepts = second.accepts.Load()
+				secondTargets = second.connects()
+			}
+			if got.ErrorCode != "" || got.ErrorMessage != "" {
+				t.Fatalf("%s of Unicode host %q failed (%s: %s), origin requests %d, first proxy accepts %d targets %v, alternate accepts %d targets %v; want HTTP/2 success via the IDNA-normalized A-label authority %q with no alternate contact", tc.name, target, got.ErrorCode, got.ErrorMessage, len(observed), firstAccepts, firstTargets, secondAccepts, secondTargets, aLabel)
+			}
+			if got.Status != http.StatusOK || got.Body != expected {
+				t.Fatalf("%s result status %d body %q, want 200 and %q", tc.name, got.Status, got.Body, expected)
+			}
+			if got.ProxyURL != first.endpoint || got.Rotations != 0 {
+				t.Fatalf("%s route %q with %d rotations, want %q with 0", tc.name, got.ProxyURL, got.Rotations, first.endpoint)
+			}
+
+			if len(observed) != 1 {
+				t.Fatalf("%s origin requests %d, want 1", tc.name, len(observed))
+			}
+			req := observed[0]
+			if req.method != http.MethodGet || req.path != targetPath {
+				t.Fatalf("%s request %s %s, want GET %s", tc.name, req.method, req.path, targetPath)
+			}
+			if req.proto != "HTTP/2.0" {
+				t.Fatalf("%s negotiated protocol %q, want HTTP/2.0 over verified TLS", tc.name, req.proto)
+			}
+			if req.host != aLabel+":"+namedPort {
+				t.Fatalf("%s Host %q, want %s:%s", tc.name, req.host, aLabel, namedPort)
+			}
+			if req.sni != aLabel {
+				t.Fatalf("%s TLS SNI %q, want %s", tc.name, req.sni, aLabel)
+			}
+			assertReadHeaders(t, tc.name+" request", req.header, "")
+
+			if firstAccepts != 1 {
+				t.Fatalf("%s first proxy accepts %d, want 1", tc.name, firstAccepts)
+			}
+			assertNumericLoopbackTarget(t, tc.name, firstTargets, namedPort)
+			if second != nil {
+				if secondAccepts != 0 || len(secondTargets) != 0 {
+					t.Fatalf("%s alternate proxy accepts %d targets %v, want no alternate contact", tc.name, secondAccepts, secondTargets)
+				}
+			}
+		})
+	}
 }

@@ -4,7 +4,6 @@ package search
 import (
 	"context"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -108,7 +107,7 @@ func doRoute(ctx context.Context, query string, attempts []routeAttempt) (*Envel
 	rotations := 0
 	var last *Error
 	for i, attempt := range attempts {
-		env, err := doAttempt(ctx, query, attempt)
+		env, err := doAttempt(ctx, query, attempt, i+1 < len(attempts))
 		if err == nil {
 			env.ProxyURL = attempt.endpoint
 			env.ProxyRotations = rotations
@@ -132,12 +131,12 @@ func doRoute(ctx context.Context, query string, attempts []routeAttempt) (*Envel
 
 // doAttempt builds the attempt's transport and runs one search against the
 // fixed Lite endpoint.
-func doAttempt(ctx context.Context, query string, attempt routeAttempt) (*Envelope, error) {
+func doAttempt(ctx context.Context, query string, attempt routeAttempt, hasAlternate bool) (*Envelope, error) {
 	if attempt.transport != nil {
-		return do(ctx, query, attempt.transport)
+		return doRequest(ctx, query, attempt.transport, hasAlternate)
 	}
 	if attempt.endpoint == "" {
-		return do(ctx, query, newDirectTransport())
+		return doRequest(ctx, query, newDirectTransport(), hasAlternate)
 	}
 	u, err := url.Parse(attempt.endpoint)
 	if err != nil || u.Host == "" {
@@ -147,13 +146,22 @@ func doAttempt(ctx context.Context, query string, attempt routeAttempt) (*Envelo
 	if err != nil {
 		return nil, &Error{Kind: KindUnreachable}
 	}
-	return do(ctx, query, transport)
+	return doRequest(ctx, query, transport, hasAlternate)
 }
 
 func do(ctx context.Context, query string, transport *http.Transport) (*Envelope, error) {
+	return doRequest(ctx, query, transport, false)
+}
+
+func doRequest(ctx context.Context, query string, transport *http.Transport, hasAlternate bool) (*Envelope, error) {
 	req, err := egress.NewBrowserRequest(ctx, liteEndpoint+"?"+url.Values{"q": {query}}.Encode())
 	if err != nil {
 		return nil, &Error{Kind: KindUnreachable}
+	}
+	if hasAlternate {
+		// Explicit gzip keeps the response framed for layer provenance:
+		// the transport does not decode a body we may need to classify.
+		req.Header.Set("Accept-Encoding", "gzip")
 	}
 	conn, err := openOrigin(req, transport)
 	if err != nil {
@@ -188,15 +196,17 @@ func do(ctx context.Context, query string, transport *http.Transport) (*Envelope
 		return nil, &Error{Kind: KindHTTPError, Status: resp.StatusCode, rotate: true}
 	}
 
-	// The standard transport handles gzip; apply the cap to decoded bytes.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+	// The transport handles gzip normally; with an alternate the framed body
+	// is decoded here so only a framed-transfer interruption rotates. Apply
+	// the cap to decoded bytes either way.
+	body, interrupted, err := egress.ReadResponseBody(resp, int64(maxBodyBytes), hasAlternate)
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, &Error{Kind: KindUnreachable}
 		}
 		// An identified network interruption rotates; a decoding failure is
 		// a property of the answer (DESIGN §6).
-		return nil, &Error{Kind: KindInvalidResponse, Reason: "DuckDuckGo Lite response body could not be read", rotate: egress.BodyInterrupted(err)}
+		return nil, &Error{Kind: KindInvalidResponse, Reason: "DuckDuckGo Lite response body could not be read", rotate: interrupted}
 	}
 	if len(body) > maxBodyBytes {
 		return nil, &Error{Kind: KindTooLarge}

@@ -3150,6 +3150,77 @@ func TestReadPoolSamplingAndDedup(t *testing.T) {
 	})
 }
 
+func TestReadPoolMappedIPv4AliasDedup(t *testing.T) {
+	clearReadProxyEnv(t)
+	p := newReadSOCKS(t, "reject")
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(p.endpoint, "socks5://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstTrimmed := "socks5://127.0.0.1:" + port
+	pool := readProxyPool(t,
+		"  "+firstTrimmed+"  ",
+		"socks5://[::ffff:127.0.0.1]:"+port,
+	)
+	urlA := "http://192.0.2.1:80/a"
+	urlB := "http://192.0.2.1:80/b"
+	out, errOut := runReadProxy(t, 7, "--proxies", pool, urlA, urlB)
+	if errOut != "" {
+		t.Fatalf("all-failed multi-read stderr %q, want empty", errOut)
+	}
+	arr := decodeReadArray(t, out)
+	if len(arr) != 2 {
+		t.Fatalf("want two entries, got %d: %s", len(arr), out)
+	}
+	for i, wantURL := range []string{urlA, urlB} {
+		if arr[i]["url"] != wantURL {
+			t.Fatalf("entry %d url %v, want %q", i, arr[i]["url"], wantURL)
+		}
+		if arr[i]["proxy_url"] != firstTrimmed {
+			t.Fatalf("entry %d proxy_url %v, want the first trimmed IPv4 spelling %q: the mapped alias must collapse to the same endpoint (listener accepts %d)", i, arr[i]["proxy_url"], firstTrimmed, p.accepts.Load())
+		}
+		if arr[i]["proxy_rotations"] != float64(0) {
+			t.Fatalf("entry %d rotations %v, want 0 for one distinct endpoint (listener accepts %d, want 2)", i, arr[i]["proxy_rotations"], p.accepts.Load())
+		}
+		failure, _ := arr[i]["error"].(map[string]any)
+		if failure["code"] != "unreachable" {
+			t.Fatalf("entry %d error %v, want unreachable", i, arr[i]["error"])
+		}
+	}
+	if p.accepts.Load() != 2 {
+		t.Fatalf("listener accepts %d, want one per named URL (2): the mapped IPv4 alias must not spend a second pool attempt", p.accepts.Load())
+	}
+}
+
+func TestReadPoolDifferentPortsRemainDistinct(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		mappedFirst bool
+	}{
+		{name: "padded IPv4 line first"},
+		{name: "mapped alias line first", mappedFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearReadProxyEnv(t)
+			p := newReadSOCKS(t, "reject")
+			q := newReadSOCKS(t, "reject")
+			_, pport, _ := net.SplitHostPort(strings.TrimPrefix(p.endpoint, "socks5://"))
+			_, qport, _ := net.SplitHostPort(strings.TrimPrefix(q.endpoint, "socks5://"))
+			ipv4Line := "  socks5://127.0.0.1:" + pport + "  "
+			mappedLine := "socks5://[::ffff:127.0.0.1]:" + qport
+			lines := []string{ipv4Line, mappedLine}
+			if tc.mappedFirst {
+				lines = []string{mappedLine, ipv4Line}
+			}
+			out, errOut := runReadProxy(t, 4, "--proxies", readProxyPool(t, lines...), "http://192.0.2.1:80/x")
+			wantReadProxyError(t, out, errOut, "unreachable")
+			if p.accepts.Load() != 1 || q.accepts.Load() != 1 {
+				t.Fatalf("different ports attempted %d and %d times, want one each independent of pool line order", p.accepts.Load(), q.accepts.Load())
+			}
+		})
+	}
+}
+
 // The debug routing fields on every stdout entry (DESIGN §7): per-entry
 // rotations that sum to the invocation total, the winning endpoint per
 // entry, and no endpoint on direct entries.

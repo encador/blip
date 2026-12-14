@@ -1,8 +1,6 @@
 package egress_test
 
 import (
-	"compress/flate"
-	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -12,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -769,64 +766,6 @@ func TestRotateFailureRefusesLocalRefusals(t *testing.T) {
 		}
 		if !errors.Is(doErr, egress.ErrPrivate) || egress.RotateFailure(doErr) {
 			t.Fatalf("the private-address guard must stay terminal: %v", doErr)
-		}
-	})
-}
-
-// The body-failure split (DESIGN §§6/7): an identified network
-// interruption rotates, a decoding error does not. The shapes are
-// measured, not guessed: a fixed-length body cut short and a gzip stream
-// cut mid-transfer both surface as io.ErrUnexpectedEOF, while malformed
-// compression surfaces as gzip.ErrHeader or flate.CorruptInputError.
-func TestBodyInterruptedClassification(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{"incomplete body of known length", io.ErrUnexpectedEOF, true},
-		{"network operation error", &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}, true},
-		{"reset during transfer", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}, true},
-		{"malformed gzip header", gzip.ErrHeader, false},
-		{"corrupt deflate data", flate.CorruptInputError(64), false},
-		{"gzip checksum mismatch", gzip.ErrChecksum, false},
-		{"nil", nil, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := egress.BodyInterrupted(tc.err); got != tc.want {
-				t.Fatalf("BodyInterrupted(%v) = %v, want %v", tc.err, got, tc.want)
-			}
-		})
-	}
-
-	t.Run("truncated body through the real transport", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Length", "1000")
-			w.WriteHeader(http.StatusOK)
-			w.Write([]byte("cut short"))
-			hj, ok := w.(http.Hijacker)
-			if !ok {
-				t.Error("server cannot hijack")
-				return
-			}
-			conn, buf, _ := hj.Hijack()
-			_ = buf
-			conn.Close()
-		}))
-		defer srv.Close()
-		client := &http.Client{}
-		defer client.CloseIdleConnections()
-		resp, err := client.Get(srv.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, readErr := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if readErr == nil {
-			t.Fatal("truncated body read without error")
-		}
-		if !egress.BodyInterrupted(readErr) {
-			t.Fatalf("a cut body must be an identified interruption: %v", readErr)
 		}
 	})
 }

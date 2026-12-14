@@ -1,6 +1,7 @@
 package search
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/ecdsa"
@@ -21,6 +22,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1444,6 +1446,162 @@ func TestSearchEnvelopeRoutingFields(t *testing.T) {
 		}
 		if env.ProxyURL != "socks5://second.invalid:1080" || env.ProxyRotations != 1 {
 			t.Fatalf("envelope route fields %q and %d, want the second spelling and 1", env.ProxyURL, env.ProxyRotations)
+		}
+	})
+}
+
+func testGzipBytes(t *testing.T, payload string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := io.WriteString(zw, payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// testGzipReply serves the exact gzip bytes with the declared framed length.
+// When declared exceeds the bytes written, the connection is closed during
+// transfer, the wire shortfall shape.
+func testGzipReply(body []byte, declared int) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(declared))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+		if declared > len(body) {
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, buf, err := hj.Hijack()
+				if err == nil {
+					_ = buf
+					_ = conn.Close()
+				}
+			}
+		}
+	}
+}
+
+func TestSearchGzipBodyOutcomes(t *testing.T) {
+	fixtureBody := testFixture(t, "lite-organic.html")
+	complete := testGzipBytes(t, fixtureBody)
+	truncated := append([]byte(nil), complete[:len(complete)-4]...)
+	wantResults := []Result{
+		{Title: "Example HTTP package", URL: "https://docs.example/network/http?lang=en&view=short", Snippet: "Reference for the HTTP client and server."},
+		{Title: "Example web guide", URL: "https://tutorial.example/web/guide", Snippet: "A second example covering web requests."},
+	}
+	for _, tc := range []struct {
+		name          string
+		first         http.HandlerFunc
+		wantErrKind   string
+		wantReason    string
+		wantEndpoint  string
+		wantRotations int
+		wantFirst     int
+		wantSecond    int
+	}{
+		{
+			name: "valid gzip control", first: testGzipReply(complete, len(complete)),
+			wantEndpoint: "socks5://first.invalid:1080", wantRotations: 0, wantFirst: 1, wantSecond: 0,
+		},
+		{
+			name: "complete gzip missing four trailer bytes", first: testGzipReply(truncated, len(truncated)),
+			wantErrKind: "invalid_response", wantReason: "DuckDuckGo Lite response body could not be read",
+			wantFirst: 1, wantSecond: 0,
+		},
+		{
+			name: "gzip four-byte wire shortfall", first: testGzipReply(truncated, len(truncated)+4),
+			wantEndpoint: "socks5://second.invalid:1080", wantRotations: 1, wantFirst: 1, wantSecond: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, firstRec := routeAttemptServer(t, "socks5://first.invalid:1080", false, tc.first)
+			second, secondRec := routeAttemptServer(t, "socks5://second.invalid:1080", false, organicHandler(t))
+			env, err := doRoute(context.Background(), "gzip query", []routeAttempt{first, second})
+			if tc.wantErrKind != "" {
+				if env != nil {
+					t.Fatalf("got envelope %#v via %q with %d rotations after %d first and %d alternate GETs, want no envelope (decoder-only failure must not rotate)", env, env.ProxyURL, env.ProxyRotations, len(firstRec.snapshot()), len(secondRec.snapshot()))
+				}
+				se := requireTestKind(t, err, tc.wantErrKind)
+				if se.Reason != tc.wantReason {
+					t.Fatalf("reason %q, want %q", se.Reason, tc.wantReason)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("doRoute: unexpected error: %v", err)
+				}
+				if env.ProxyURL != tc.wantEndpoint || env.ProxyRotations != tc.wantRotations {
+					t.Fatalf("winning endpoint %q with %d rotations, want %q with %d", env.ProxyURL, env.ProxyRotations, tc.wantEndpoint, tc.wantRotations)
+				}
+				checkTestResults(t, env.Results, wantResults)
+			}
+			if got := len(firstRec.snapshot()); got != tc.wantFirst {
+				t.Fatalf("first endpoint received %d GETs, want %d", got, tc.wantFirst)
+			}
+			if got := len(secondRec.snapshot()); got != tc.wantSecond {
+				t.Fatalf("alternate endpoint received %d GETs, want %d", got, tc.wantSecond)
+			}
+			for _, rec := range []*testWireRecorder{firstRec, secondRec} {
+				for _, req := range rec.snapshot() {
+					if got := req.Header.Get("Accept-Encoding"); got != "gzip" {
+						t.Fatalf("Accept-Encoding %q, want Go's gzip", got)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSearchTerminalStatusPrecedesFailingBody(t *testing.T) {
+	failingStatus := func(status int) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, "this is not gzip data")
+		}
+	}
+
+	t.Run("success through alternate", func(t *testing.T) {
+		first, firstRec := routeAttemptServer(t, "socks5://first.invalid:1080", true, failingStatus(http.StatusServiceUnavailable))
+		second, secondRec := routeAttemptServer(t, "socks5://second.invalid:1080", true, organicHandler(t))
+		env, err := doRoute(context.Background(), "status query", []routeAttempt{first, second})
+		if err != nil {
+			t.Fatalf("status rotation did not recover: %v", err)
+		}
+		if env.ProxyURL != "socks5://second.invalid:1080" || env.ProxyRotations != 1 {
+			t.Fatalf("winning endpoint %q with %d rotations, want the alternate with 1", env.ProxyURL, env.ProxyRotations)
+		}
+		if len(env.Results) == 0 {
+			t.Fatal("the alternate response produced no results")
+		}
+		if len(firstRec.snapshot()) != 1 || len(secondRec.snapshot()) != 1 {
+			t.Fatalf("attempts reached origins %d and %d times, want one each", len(firstRec.snapshot()), len(secondRec.snapshot()))
+		}
+	})
+
+	t.Run("exhaustion reports last status not body", func(t *testing.T) {
+		first, firstRec := routeAttemptServer(t, "socks5://first.invalid:1080", true, failingStatus(http.StatusServiceUnavailable))
+		second, secondRec := routeAttemptServer(t, "socks5://second.invalid:1080", true, failingStatus(http.StatusTooManyRequests))
+		env, err := doRoute(context.Background(), "status query", []routeAttempt{first, second})
+		if env != nil {
+			t.Fatalf("got envelope %#v, want no envelope", env)
+		}
+		se := requireTestKind(t, err, "http_error")
+		if se.Status != http.StatusTooManyRequests {
+			t.Fatalf("exhaustion reported status %d, want the last attempt's 429", se.Status)
+		}
+		if se.Reason != "" {
+			t.Fatalf("reason %q, want no body-read substitution for a terminal status", se.Reason)
+		}
+		if len(firstRec.snapshot()) != 1 || len(secondRec.snapshot()) != 1 {
+			t.Fatalf("attempts reached origins %d and %d times, want one each", len(firstRec.snapshot()), len(secondRec.snapshot()))
 		}
 	})
 }

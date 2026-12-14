@@ -3,7 +3,6 @@
 package egress
 
 import (
-	"compress/flate"
 	"compress/gzip"
 	"context"
 	"crypto/tls"
@@ -74,35 +73,71 @@ func RotateFailure(err error) bool {
 
 // BodyInterrupted reports whether a response-body read error is an
 // identified network interruption (DESIGN §§6/7): a connection closed,
-// reset or timed out during transfer — including a body shorter than its
-// announced length, through Go's transparent gzip decoding. A decoding
-// failure such as malformed compression is not by itself an interruption.
+// reset or timed out during transfer. It accepts only affirmative transport
+// evidence — an incomplete framed body (io.ErrUnexpectedEOF) or a *net.Error.
+// Decoding failures and unknown errors are terminal, never retried.
 func BodyInterrupted(err error) bool {
 	if err == nil {
 		return false
 	}
-	// An incomplete body of known length, and a gzip stream cut mid-transfer,
-	// both surface as io.ErrUnexpectedEOF; a reset or timeout during transfer
-	// as a *net.Error. Malformed compression surfaces as gzip.ErrHeader or
-	// flate.CorruptInputError and is a decoding failure, not an interruption.
 	if errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	var netErr net.Error
-	if errors.As(err, &netErr) {
-		return true
+	return errors.As(err, &netErr)
+}
+
+// bodyTracker records the first error returned by the framed HTTP body layer.
+// Keeping the layer's own error separate from a decoder error lets callers
+// attribute an interruption to the framed transfer before gzip instead of
+// matching a merged error value either layer can produce.
+type bodyTracker struct {
+	r   io.Reader
+	err error
+}
+
+func (b *bodyTracker) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err != nil && b.err == nil {
+		b.err = err
 	}
-	var corrupt flate.CorruptInputError
-	if errors.As(err, &corrupt) {
-		return false
+	return n, err
+}
+
+// ReadResponseBody reads at most limit+1 decoded bytes from resp.Body. When
+// framedGzip is true the caller explicitly requested gzip, so the transport
+// left any Content-Encoding: gzip stream in the framed HTTP body; this
+// streams the body through compress/gzip and reports interrupted only for
+// affirmative transport evidence recorded at the framed boundary before the
+// decoder. Decoder failures and unknown errors are terminal. When framedGzip
+// is false the transport's normal transparent gzip decoding and body
+// classification helper applies.
+func ReadResponseBody(resp *http.Response, limit int64, framedGzip bool) (body []byte, interrupted bool, err error) {
+	if !framedGzip {
+		body, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		if err != nil {
+			return nil, BodyInterrupted(err), err
+		}
+		return body, false, nil
 	}
-	// A malformed header or a checksum that does not match its trailer is a
-	// decoding failure of the answer, not an interruption — a corrupt-but-
-	// complete gzip stream errors at the trailer, not at a read boundary.
-	if errors.Is(err, gzip.ErrHeader) || errors.Is(err, gzip.ErrChecksum) {
-		return false
+	framed := &bodyTracker{r: resp.Body}
+	var reader io.Reader = framed
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		zr, zerr := gzip.NewReader(framed)
+		if zerr != nil {
+			if errors.Is(zerr, io.EOF) {
+				return []byte{}, false, nil
+			}
+			return nil, BodyInterrupted(framed.err), zerr
+		}
+		defer zr.Close()
+		reader = zr
 	}
-	return true
+	body, err = io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, BodyInterrupted(framed.err), err
+	}
+	return body, false, nil
 }
 
 // SiteRule derives the read allowlist from the hosts the caller named
@@ -176,6 +211,14 @@ func NewSOCKSTransport(dial time.Duration, allowPrivate bool, proxyAddr string, 
 // one SOCKS connection attempt, even when DNS returns multiple addresses.
 func NewSOCKSConnTransport(dial time.Duration, proxyAddr string, allows func(host, port string) bool) (*http.Transport, error) {
 	return newSOCKSTransport(proxyAddr, socksTargetDialer{timeout: dial, singleAttempt: true}, allows)
+}
+
+// NewSOCKSConnTransportForTarget is the NewClientConn transport for a call
+// that applies its own private-address rule and iterates every resolved
+// target address, matching read's ordinary SOCKS transport while keeping one
+// SOCKS connection per attempt.
+func NewSOCKSConnTransportForTarget(dial time.Duration, allowPrivate bool, proxyAddr string, allows func(host, port string) bool) (*http.Transport, error) {
+	return newSOCKSTransport(proxyAddr, socksTargetDialer{timeout: dial, allowPrivate: allowPrivate}, allows)
 }
 
 func newSOCKSTransport(proxyAddr string, target socksTargetDialer, allows func(host, port string) bool) (*http.Transport, error) {
