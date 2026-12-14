@@ -33,6 +33,7 @@ recorded at `095a0bc`.
 | M22 | Managed search and read proxies | Explicit SOCKS5 inputs and managed refresh; read destination checks and proxy reporting; enabled-only doctor probing ([job 0413](work/0413-managed-proxies-and-doctor.architect/job.md)) | done |
 | M23 | Direct DuckDuckGo Lite | Stateless `search` and independent `read`; remove `doctor`, SearXNG, the managed instance, and associated code and tests ([job 0430](work/0430-ddg-lite.architect/job.md)) | done |
 | M24 | Local search validation and SOCKS5 pool failover | Reject `site:` before proxy resolution; rotate a winning pool for `search` and `read` on network failures, SOCKS rejections, TLS verification failures, and any detected external error — terminal HTTP statuses, challenges, unexpected redirects, and unusable search pages; expose `proxy_url` and rotation counts on stdout payloads ([job 0443](work/0443-site-and-proxy-failover.architect/job.md)) | done |
+| M25 | Pool failover repair and IDNA advisory | Enforce M24's transfer, read replay and endpoint deduplication rules; upgrade x/net to fix GO-2026-7051 ([job 0449](work/0449-pool-failover-contract.architect/job.md)) | open |
 
 ## M23 — Direct DuckDuckGo Lite
 
@@ -87,6 +88,22 @@ like read's entries, and both commands add an always-present
 fallback or replay of earlier read hops. The [job](work/0443-site-and-proxy-failover.architect/job.md) defines
 controlled acceptance without live provider traffic.
 
+## M25 — Pool failover repair and IDNA advisory
+
+[Job 0449](work/0449-pool-failover-contract.architect/job.md) repairs three
+reproduced deviations from M24: gzip decoding failure without a wire
+interruption must not rotate, read must surface a failed GET to the pool
+before a same-endpoint HTTP replay, and IPv4-mapped aliases must not spend
+an extra attempt. The existing rotation and destination rules stand.
+
+**GO-2026-7051 is reachable in existing hostname normalization.**
+[Runner 0416](work/0416-managed-search-proxies.runner/log.md) first recorded
+it; `govulncheck -show verbose ./...` on M24 close `9346718` confirmed exit 3
+for `golang.org/x/net` v0.63.0, with a call from `egress.normaliseHost` to
+`idna.Profile.ToASCII`. Task 2 upgrades x/net to v0.64.0 and verifies that
+the advisory is gone without changing Unicode/punycode and site-rule
+behavior. The issue is unresolved until the milestone verifies the fix.
+
 ## Open Issues
 
 Confirmed issues not yet assigned to a milestone. Record what was observed,
@@ -94,14 +111,7 @@ link the evidence, and note any constraint a fix must preserve. An entry
 neither schedules work nor authorizes a fix. Move it into milestone scope
 when an approved job takes it on.
 
-- **GO-2026-7051 is reachable in existing hostname normalization.**
-  [Runner 0416](work/0416-managed-search-proxies.runner/log.md) reproduced
-  `govulncheck ./...` exit 3 before and after Task 2: `golang.org/x/net`
-  v0.63.0 through `internal/egress`'s `normaliseHost` → `idna.Profile.ToASCII`.
-  The advisory describes excessive CPU on long invalid labels and lists
-  v0.64.0 as fixed. Proxy endpoint validation adds no IDNA conversion.
-  A dependency fix must preserve existing Unicode/punycode and site-rule
-  behavior and pass the gate and vulnerability scan.
+The IDNA advisory formerly tracked here is assigned to [M25](#m25--pool-failover-repair-and-idna-advisory).
 
 ## M1 — Skeleton & configuration
 
