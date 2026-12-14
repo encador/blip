@@ -66,10 +66,16 @@ func TestComposedHelp(t *testing.T) {
 			t.Errorf("header missing %q", want)
 		}
 	}
-	for _, want := range []string{"DuckDuckGo Lite", "blip search [flags] -", "0 success", "2 bad arguments", "3 no results", "4 unreachable", "5 upstream"} {
+	for _, want := range []string{"DuckDuckGo Lite", "blip search [flags] -", "0 success", "2 bad arguments", "3 no results", "4 unreachable", "5 upstream", siteHelpLine} {
 		if !strings.Contains(search, want) {
 			t.Errorf("search help missing %q", want)
 		}
+	}
+	// The search section states the site: limitation, and the same section
+	// appears verbatim in the composed top-level help — exactly once, so no
+	// other section grows a duplicate limitation line.
+	if got := strings.Count(text, siteHelpLine); got != 1 {
+		t.Errorf("composed help carries the site: limitation %d times, want exactly 1", got)
 	}
 	for _, retired := range []string{"SearXNG", "doctor", "instance up", "instance down", "--url", "--limit", "--time-range", "--query"} {
 		if strings.Contains(text, retired) {
@@ -102,6 +108,9 @@ func TestComposedHelp(t *testing.T) {
 }
 
 var proxyPrecedence = regexp.MustCompile(`(?i)--no-proxy\s*>\s*--proxies(?:\s+FILE)?\s*>\s*--proxy(?:\s+URL)?\s*>\s*BLIP_PROXIES\s*>\s*BLIP_PROXY\s*>\s*direct`)
+
+// siteHelpLine is the composed search-help sentence for the site: operator.
+const siteHelpLine = "Specifying a site with site: is not supported."
 
 func TestCommandErrors(t *testing.T) {
 	for _, tc := range []struct {

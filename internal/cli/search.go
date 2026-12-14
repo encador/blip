@@ -58,6 +58,9 @@ func runSearch(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if utf8.RuneCountInString(query) > maxQueryRunes {
 		return fail(stderr, codeInvalidFlag, "query exceeds the 500 rune cap")
 	}
+	if hasSiteOperator(query) {
+		return fail(stderr, codeInvalidFlag, "specifying a site with site: is not supported")
+	}
 
 	endpoint, err := resolveProxy()
 	if err != nil {
@@ -76,6 +79,20 @@ func runSearch(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return exitNoResults
 	}
 	return exitOK
+}
+
+// hasSiteOperator reports whether any whitespace-delimited field of the
+// query begins with "site:" case-insensitively, including after one
+// leading "-" and including a bare "site:". Words and URLs that merely
+// contain "site:" are not operators.
+func hasSiteOperator(query string) bool {
+	for _, field := range strings.Fields(query) {
+		field = strings.TrimPrefix(field, "-")
+		if strings.HasPrefix(strings.ToLower(field), "site:") {
+			return true
+		}
+	}
+	return false
 }
 
 // proxyFlags registers the shared flags. Resolve only after parsing and any

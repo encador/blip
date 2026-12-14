@@ -49,6 +49,7 @@ const helpSearch = `Usage:
 Search DuckDuckGo Lite with one request and no setup. Words are joined
 with spaces and sent literally. A lone "-" reads stdin (64 KiB cap) and
 trims surrounding whitespace. The query must be 1–500 runes.
+Specifying a site with site: is not supported.
 
 Search flags:
 ` + proxyFlagsHelp + `

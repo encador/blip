@@ -303,3 +303,136 @@ func TestSearchInvalidQueryBeforeHTTP(t *testing.T) {
 		t.Fatalf("trap saw %d requests", hits.Load())
 	}
 }
+
+// siteOperatorMsg is the fixed diagnostic for rejected site: queries (DESIGN §6).
+const siteOperatorMsg = "specifying a site with site: is not supported"
+
+// Help wins over a site-tainted query, as over any invalid query input.
+func TestSearchSiteOperatorHelpWins(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "absent")
+	clearReadProxyEnv(t)
+	stdinOf(t, "")
+	code, out, errOut := runSearchCanceledRaw(t, "--proxies", missing, "site:example.org", "--help")
+	if code != 0 || errOut != "" || !strings.HasPrefix(out, "Usage:") {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want help with empty stderr", code, out, errOut)
+	}
+	if !strings.Contains(out, siteHelpLine) {
+		t.Fatalf("help missing the site: limitation %q", siteHelpLine)
+	}
+}
+
+// A site: query is rejected locally: validation fails before proxy
+// resolution and any egress rather than sending a request the provider
+// answers with a challenge.
+func TestSearchSiteOperatorRejected(t *testing.T) {
+	p := newReadSOCKS(t, "")
+	pool := readProxyPool(t, p.endpoint)
+	missing := filepath.Join(t.TempDir(), "absent")
+	for _, tc := range []struct {
+		name  string
+		pool  string
+		args  []string
+		stdin string
+	}{
+		// A missing winning pool still gives the query diagnostic, not a
+		// proxy error, so the check runs before proxy validation.
+		{name: "positional alone", pool: missing, args: []string{"site:example.org"}},
+		{name: "positional after a word", pool: missing, args: []string{"ducks", "site:example.org"}},
+		{name: "mixed case", pool: missing, args: []string{"Site:EXAMPLE.ORG"}},
+		{name: "bare operator", pool: missing, args: []string{"site:"}},
+		{name: "exclusion after --", pool: missing, args: []string{"--", "-site:example.org"}},
+		{name: "dash mixed case", pool: missing, args: []string{"--", "-SITE:example.org"}},
+		{name: "stdin alone", pool: missing, args: []string{"-"}, stdin: "site:example.org"},
+		{name: "stdin padded", pool: missing, args: []string{"-"}, stdin: " \r\nsite:example.org\t "},
+		{name: "stdin after a tab", pool: missing, args: []string{"-"}, stdin: "ducks\n\tsite:example.org\n"},
+		{name: "stdin after a newline", pool: missing, args: []string{"-"}, stdin: "ducks\r\nsite:example.org"},
+		// A usable winning pool gives the same rejection with no SOCKS
+		// contact, DNS or HTTP.
+		{name: "positional with a usable pool", pool: pool, args: []string{"site:example.org"}},
+		{name: "stdin with a usable pool", pool: pool, args: []string{"-"}, stdin: "ducks\nsite:example.org\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdinOf(t, tc.stdin)
+			clearReadProxyEnv(t)
+			before := p.accepts.Load()
+			code, out, errOut := runSearchCanceledRaw(t, append([]string{"--proxies", tc.pool}, tc.args...)...)
+			if code != 2 || out != "" {
+				t.Fatalf("exit %d, stdout %q, stderr %q; want invalid_flag with empty stdout", code, out, errOut)
+			}
+			kind, msg := decodeErr(t, strings.TrimSpace(errOut))
+			if kind != "invalid_flag" || msg != siteOperatorMsg {
+				t.Fatalf("error (%q, %q), want invalid_flag with the fixed diagnostic %q", kind, msg, siteOperatorMsg)
+			}
+			if strings.Contains(msg, "example.org") {
+				t.Fatalf("diagnostic %q echoes the site value", msg)
+			}
+			if p.accepts.Load() != before {
+				t.Fatalf("rejected query reached the trap %d times", p.accepts.Load()-before)
+			}
+		})
+	}
+}
+
+// The existing stdin and size diagnostics still win over the site: check.
+func TestSearchSiteOperatorOrdering(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "absent")
+	for _, tc := range []struct {
+		name  string
+		args  []string
+		stdin string
+		want  string
+	}{
+		{name: "rune cap wins", args: []string{strings.Repeat("é", 501) + " site:x"}, want: "500"},
+		{name: "stdin cap wins", args: []string{"-"}, stdin: strings.Repeat("site:x ", (64<<10)/7+1), want: "64 KiB"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdinOf(t, tc.stdin)
+			clearReadProxyEnv(t)
+			code, out, errOut := runSearchCanceledRaw(t, append([]string{"--proxies", missing}, tc.args...)...)
+			if code != 2 || out != "" {
+				t.Fatalf("exit %d, stdout %q, stderr %q; want invalid_flag with empty stdout", code, out, errOut)
+			}
+			kind, msg := decodeErr(t, strings.TrimSpace(errOut))
+			if kind != "invalid_flag" || !strings.Contains(msg, tc.want) {
+				t.Fatalf("error (%q, %q), want the existing diagnostic containing %q", kind, msg, tc.want)
+			}
+		})
+	}
+}
+
+// Ordinary words and URLs that merely contain site: pass the new check and
+// reach existing proxy validation, proven without egress by a missing pool.
+func TestSearchSiteOperatorPassedThrough(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "absent")
+	for _, tc := range []struct {
+		name  string
+		args  []string
+		stdin string
+	}{
+		{name: "embedded word", args: []string{"website:ducks"}},
+		{name: "hyphenated word", args: []string{"on-site:ducks"}},
+		{name: "site inside a url path", args: []string{"https://example.org/site:ducks"}},
+		{name: "site inside a url query", args: []string{"https://example.org/?q=site:ducks"}},
+		{name: "bare word without colon", args: []string{"site"}},
+		{name: "dashed word without colon", args: []string{"--", "-site"}},
+		// One leading "-" is stripped; two dashes are not the exclusion form.
+		{name: "two leading dashes", args: []string{"--", "--site:ducks"}},
+		{name: "stdin embedded word", args: []string{"-"}, stdin: "website:ducks"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdinOf(t, tc.stdin)
+			clearReadProxyEnv(t)
+			code, out, errOut := runSearchCanceledRaw(t, append([]string{"--proxies", missing}, tc.args...)...)
+			if code != 2 || out != "" {
+				t.Fatalf("exit %d, stdout %q, stderr %q; want invalid_flag with empty stdout", code, out, errOut)
+			}
+			kind, msg := decodeErr(t, strings.TrimSpace(errOut))
+			if kind != "invalid_flag" || !strings.Contains(msg, "invalid --proxies: cannot open") {
+				t.Fatalf("error (%q, %q), want the missing-pool proxy diagnostic", kind, msg)
+			}
+			if strings.Contains(msg, "not supported") {
+				t.Fatalf("ordinary query was rejected by the site: check: %q", msg)
+			}
+		})
+	}
+}
