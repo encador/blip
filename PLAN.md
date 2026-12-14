@@ -2,8 +2,8 @@
 
 One row per milestone. A milestone closes when the [project gate](AGENTS.md)
 and its milestone-specific acceptance checks pass and the closing commit is made.
-M23 is the active redesign milestone on `redesign`; M1–M22 are historical
-records of the previous app, not requirements to retain. See
+M23 delivered the redesign on `redesign`; M1–M22 are historical records of
+the previous app, not requirements to retain. See
 [DESIGN.md](DESIGN.md) for the redesign contract. The previous app is
 recorded at `095a0bc`.
 
@@ -31,7 +31,7 @@ recorded at `095a0bc`.
 | M20 | Dev VM install task | Manually update the PATH binary using Go's install directory and best-effort teardown (job 0395) | done |
 | M21 | Explicit managed instance lifecycle | Explicit teardown and creation; validate managed requests; document `task check` as the gate ([job 0399](work/0399-managed-instance-output.architect/job.md)) | done |
 | M22 | Managed search and read proxies | Explicit SOCKS5 inputs and managed refresh; read destination checks and proxy reporting; enabled-only doctor probing ([job 0413](work/0413-managed-proxies-and-doctor.architect/job.md)) | done |
-| M23 | Direct DuckDuckGo Lite | Stateless `search` and independent `read`; remove `doctor`, SearXNG, the managed instance, and associated code and tests ([job 0430](work/0430-ddg-lite.architect/job.md)) | open |
+| M23 | Direct DuckDuckGo Lite | Stateless `search` and independent `read`; remove `doctor`, SearXNG, the managed instance, and associated code and tests ([job 0430](work/0430-ddg-lite.architect/job.md)) | done |
 
 ## M23 — Direct DuckDuckGo Lite
 

@@ -1,13 +1,13 @@
 ---
-status: working
+status: done
 ---
 ## State
 
 Base: 5fcad96500d7f503a3350dcc5727adf052853dd3
 Integration: redesign
 Active: -
-Done: 1, 2
-Remaining: milestone close
+Done: 1, 2, milestone close
+Remaining: -
 Blocked: -
 
 ## Work
@@ -17,6 +17,9 @@ Blocked: -
 - Audited and integrated Task 1.
 - Dispatched Task 2 to runner 0438.
 - Audited and integrated Task 2.
+- Reran `task check` on integration `151f779`; build, vet, formatting and uncached tests passed.
+- Built the integrated CLI and ran the separate live smoke: direct pass on attempt 1 and proxy pass on attempt 1; exact one-line schema, usable organic destinations and empty stderr on both.
+- Verified composed help, discarded private smoke scratch and marked M23 done.
 
 ## Decisions
 
