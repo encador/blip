@@ -32,6 +32,7 @@ recorded at `095a0bc`.
 | M21 | Explicit managed instance lifecycle | Explicit teardown and creation; validate managed requests; document `task check` as the gate ([job 0399](work/0399-managed-instance-output.architect/job.md)) | done |
 | M22 | Managed search and read proxies | Explicit SOCKS5 inputs and managed refresh; read destination checks and proxy reporting; enabled-only doctor probing ([job 0413](work/0413-managed-proxies-and-doctor.architect/job.md)) | done |
 | M23 | Direct DuckDuckGo Lite | Stateless `search` and independent `read`; remove `doctor`, SearXNG, the managed instance, and associated code and tests ([job 0430](work/0430-ddg-lite.architect/job.md)) | done |
+| M24 | Local search validation and SOCKS5 pool failover | Reject `site:` before proxy resolution; rotate a winning pool for `search` and `read` on network failures, SOCKS rejections, TLS verification failures, and any detected external error — terminal HTTP statuses, challenges, unexpected redirects, and unusable search pages; expose `proxy_url` and rotation counts on stdout payloads ([job 0443](work/0443-site-and-proxy-failover.architect/job.md)) | open |
 
 ## M23 — Direct DuckDuckGo Lite
 
@@ -64,6 +65,28 @@ and runner evidence on `task/0427-ddg-cutover` at `e916861`.
 additional direct no-results request. It also returned an HTTP/2 202
 challenge, not empty-page HTML. No code landed. See the [architect log](work/0428-ddg-saved-empty.architect/log.md)
 and runner evidence on `task/0429-ddg-cutover` at `10f1fa6`.
+
+## M24 — Local search validation and SOCKS5 pool failover
+
+Reject the `site:` operator locally and document it in search help. A winning
+SOCKS5 pool allows one random initial choice and up to three distinct random
+alternates per invocation, shared by every qualifying failure. Retry the
+failed GET after a network failure reaching the proxy or making the request
+through it, an explicit SOCKS CONNECT rejection, a TLS verification failure,
+or any detected external error with a chance a different exit changes the
+answer: terminal HTTP error statuses (including the search HTTP 202
+challenge), search's unexpected redirects from the fixed origin, and any
+200 search cannot use, recognized challenge form or unrecognized markup
+alike — retrying an upstream markup change is accepted as a bounded cost.
+Route-independent local refusals — the site rule, the private-address
+guard, redirect refusals and local target DNS failures — stay terminal,
+as do size bounds, unsupported content types, and extraction outcomes.
+Both payloads expose debug routing: search's envelope gains `proxy_url`
+like read's entries, and both commands add an always-present
+`proxy_rotations` count; stderr error bodies stay unchanged. No direct
+fallback or replay of earlier read hops. The [job](work/0443-site-and-proxy-failover.architect/job.md) defines
+controlled acceptance without live provider traffic. M23 remains the shipped
+contract until the new work is delivered.
 
 ## Open Issues
 

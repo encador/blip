@@ -9,8 +9,9 @@ blip is a stateless Go CLI for AI agents: search the web through
 DuckDuckGo Lite, or read a named resource as Markdown or verbatim text
 according to its media type. Every invocation is one short-lived
 process. There is no service to start, no managed state, no cache or history,
-and no prompts. Search has one provider and one endpoint. It neither falls
-back nor tries to work around upstream challenges.
+and no prompts. Search has one provider and one fixed origin. It never falls
+back to direct or another provider, but a winning proxy pool may retry
+through its alternates on qualifying failures (§6).
 
 ## 1. Platform scope
 
@@ -90,6 +91,17 @@ userinfo, path, query, fragment, or internal whitespace/control characters.
 Invalid selected input is exit 2 `invalid_flag`: name the source and bad
 entry's line number where applicable, without echoing invalid endpoint text.
 
+When a pool wins, the invocation draws an ordered random selection
+without replacement from the distinct endpoints: one initial endpoint plus
+at most three alternates, shared by every command and URL of the
+invocation. `socks5` and `socks5h` spellings of the same host and numeric
+port are one endpoint, ignoring DNS case and equivalent numeric port or
+IP spellings; names are not resolved for deduplication, and the first
+trimmed spelling is kept for reporting. Fewer distinct endpoints mean
+fewer attempts; endpoints are never revisited. Only a winning pool can
+rotate — a single `--proxy` and direct modes make one attempt, and no
+mode ever falls back to direct.
+
 ## 5. Exit codes
 
 | code | meaning |
@@ -110,17 +122,37 @@ blip search -
 
 A lone `-` argument reads the query from stdin and trims surrounding
 whitespace. Otherwise positional words are joined with spaces, including
-any `-` among them. A blank query, a query over 500 runes, or stdin over
-64 KiB is exit 2 before any request. The query is otherwise sent as text,
+any `-` among them. A blank query, a query over 500 runes, stdin over
+64 KiB, or any whitespace-delimited query field beginning with `site:`
+(case-insensitively, including after one leading `-`; a bare `site:` too,
+for argv and stdin alike, with no substring test inside other words or
+URLs) is exit 2 before any request and before any proxy validation; the
+fixed diagnostic is `specifying a site with site: is not supported`, never
+echoing the query or site value. The query is otherwise sent as text,
 percent-encoded; no client-side engine, language, category or bang special
 cases. The only search-specific flags are `--no-proxy`, `--proxy URL` and
 `--proxies FILE` (§4).
 
-Search is direct unless a proxy input wins. When a pool wins, draw one
-entry uniformly at random per invocation. Use only the selected endpoint;
-no retry with another proxy or direct fallback. Routing does not add any
-fields to the search payload. Proxy connection or handshake failure exits
-4 (`unreachable`).
+Search is direct unless a proxy input wins. When a pool wins, the ordered
+selection of §4 is the invocation's rotation budget. Retry only the failed
+GET on the next distinct endpoint after a qualifying failure: a proxy
+address resolution or connection failure; a network failure during SOCKS
+negotiation, TLS I/O, before response headers, or in the transfer of an
+otherwise successful body (only when the transport identifies a network
+interruption, such as an incomplete body of known length); an explicit
+SOCKS CONNECT rejection; a TLS verification failure; a terminal HTTP error
+status including 202; an unexpected redirect from the fixed origin; or any
+200 the parser cannot use, recognized challenge form or unrecognized
+markup alike — retrying an upstream markup change is accepted as a bounded
+cost (2026-12-14, DECISIONS). A local target DNS failure, a destination
+or redirect refusal, an oversized body, an unsupported content type or an
+extraction outcome never rotates: these are route-independent or
+properties of the answer, so another endpoint only repeats them. An
+exhausted rotation reports the last attempt's existing classification and
+exit. The 30 s request budget includes every retry, each connection keeping
+the 1 s connect budget clipped to the time remaining; cancellation and
+deadline expiry start no further attempt. A single `--proxy` and direct
+modes never retry.
 
 Issue one HTTPS GET to `https://lite.duckduckgo.com/lite/?q=…` using the
 shared Chrome-shaped navigation profile (§11), without `Referer`. Use
@@ -130,7 +162,7 @@ cookies, redirects, retries or fetching result links or page assets.
 To check whether search works, run a small search, not a separate probe.
 
 ```json
-{"query":"example","results":[{"title":"Example","url":"https://example.com/","snippet":"Example description.","truncated":false}]}
+{"query":"example","proxy_rotations":0,"results":[{"title":"Example","url":"https://example.com/","snippet":"Example description.","truncated":false}]}
 ```
 
 - `query` is the submitted text. Return the first ten usable organic results
@@ -153,6 +185,12 @@ To check whether search works, run a small search, not a separate probe.
   case-sensitively after normalizing whitespace. Exit 3 emits `results: []`.
   Unknown empty layouts and pages with only unusable result candidates
   are errors, not empty successes.
+- `proxy_url` is present only when proxied: the endpoint whose attempt
+  completed the response, in its first trimmed spelling. It is not an
+  exit IP or proof of a successful connection. Recognized emptiness
+  carries it like any success.
+- `proxy_rotations` is always present and counts pool advances during
+  the request (0 = none). A single `--proxy` and direct report 0.
 
 Failures below leave stdout empty. Search diagnostics do not echo the query,
 response body, or redirect location. For HTTP 200, `form#challenge-form`
@@ -183,18 +221,40 @@ blip read <url…>                # 1..N URLs, or - (one URL per line)
 | `--links` | main-content links only (`{text, url}`); navigation and footer excluded |
 | `--allow-private` | permit the §11.3 non-public set (default refused — SSRF guard) |
 | `--proxy URL` | use one SOCKS5 endpoint (§4) |
-| `--proxies FILE` | use one random endpoint from the pool (§4) |
+| `--proxies FILE` | use the pool's ordered random selection (§4) |
 | `--no-proxy` | use no Blip SOCKS5 proxy for this invocation, regardless of other proxy settings (§4) |
 
-`read` is direct by default. If a pool wins, draw one entry uniformly at
-random per invocation and use it for every URL and redirect. No alternate
-proxy or direct fallback on failure. Connection or handshake failure is
-`unreachable`; destination refusals retain their existing classifications.
-Each object in the stdout array of a proxied invocation, including failed
-multi-URL entries, adds `proxy_url` with the selected endpoint. The field
-is absent on direct reads. It is not an exit IP or proof of a successful
-connection. Single-URL failures retain empty stdout and the existing stderr
-error object.
+`read` is direct by default. If a pool wins, the ordered selection of §4
+is the invocation's rotation budget, shared across URLs: each fetch uses
+the current endpoint until a qualifying failure advances the pool, and
+later URLs inherit the remaining budget; once it is spent, later URLs run
+on the last selected endpoint. Qualifying failures are search's §6 list
+minus the search-specific classes: a proxy address resolution or
+connection failure; a network failure during SOCKS negotiation, TLS I/O,
+before response headers, or in the transfer of an otherwise successful
+body (only on an identified network interruption); an explicit SOCKS
+CONNECT rejection; a TLS verification failure; and a terminal HTTP error
+status. A local target DNS failure, a destination or redirect refusal (the
+site rule and the private-address guard), an oversized body, an
+unsupported content type or an extraction outcome never rotates, and read
+has no content-level challenge detection; an HTTP status terminates its
+attempt even if its body would also fail to read. A retry repeats only the
+failed hop of the current URL — completed URLs and earlier redirects are
+never replayed, and the redirect count and `Referer` rule are unchanged —
+within the 30 s chain budget, each connection keeping the 5 s connect
+budget clipped to the time remaining. No direct fallback; a single
+`--proxy` and direct modes never retry. An exhausted rotation reports the
+last attempt's existing classification; connection or handshake failure
+exhausting the pool is `unreachable`, and destination refusals retain
+their existing classifications. Each object in the stdout array of a
+proxied invocation, including failed multi-URL entries, carries
+`proxy_url` naming the endpoint selected when that entry completed,
+never rewriting earlier entries, and every object carries
+`proxy_rotations` counting the pool advances during that entry's own fetch
+(0 = none; the invocation total is the sum across entries). `proxy_url`
+is absent on direct reads and is not an exit IP or proof of a successful
+connection. Single-URL failures retain empty stdout and the existing
+stderr error object, which carries no addresses and no new fields.
 
 **The view flags (`--outline`, `--section`, `--for`, `--links`) are mutually
 exclusive.** Any two in one call is exit `2`; an explicitly false view flag
@@ -414,13 +474,19 @@ instead of guessing):
 
 1. The only `search` origin is `https://lite.duckduckgo.com` on port 443;
    no redirects. The connection is direct or tunneled through one explicit
-   SOCKS5 endpoint. Resolve the origin locally and reject the non-public
-   destinations in §11.3; the proxy, if configured, may itself be private.
-   Send only checked IP literals to SOCKS even with `socks5h://`, and retain
-   the original hostname for HTTP Host and TLS verification. DNS, proxy
-   connection and negotiation fit within the connect and total request
-   budgets. A refusal is terminal. DuckDuckGo sees the query and the direct
-   or proxy egress IP; blip does not anonymize search.
+   SOCKS5 endpoint — or, when a pool wins, through its ordered selection of
+   at most four distinct endpoints (§4), every attempt applying this
+   invariant in full: the origin resolved locally, non-public §11.3
+   destinations refused, only checked IP literals to SOCKS even with
+   `socks5h://`, the original hostname kept for HTTP Host and TLS
+   verification. The proxy, if configured, may itself be private. DNS,
+   proxy connection and negotiation fit within the connect and total
+   request budgets. A destination or security-policy refusal is terminal
+   for the whole invocation: no later endpoint is used to pursue it; only
+   §6's qualifying failures advance a winning pool, and a single-proxy or
+   direct route never retries and never falls back to direct. DuckDuckGo
+   sees the query and the direct or proxy egress IP of each attempt; blip
+   does not anonymize search.
 2. `read` contacts the caller's named targets and same-site redirect hops
    allowed by §7. Ambient proxy environment variables cannot add a
    destination. The optional SOCKS5 proxy is separately authorized by the
@@ -428,8 +494,9 @@ instead of guessing):
    (including with `socks5h://`), enforce the destination rules, then pass
    only checked IP literals to the proxy. Keep the original hostname for
    HTTP Host and TLS verification. DNS and SOCKS negotiation remain within
-   the connect and chain budgets. No alternate proxy or direct fallback,
-   no cookies, and `Referer` only on same-origin hops.
+   the connect and chain budgets. No direct fallback; a winning pool may
+   advance on §7's qualifying failures while local policy refusals stay
+   terminal. No cookies, and `Referer` only on same-origin hops.
 3. The destination check refuses non-global-unicast addresses (including
    loopback, link-local and multicast), RFC1918/ULA private addresses, and
    the pinned special-purpose ranges: CGNAT `100.64.0.0/10`, benchmarking `198.18.0.0/15`,
