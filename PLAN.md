@@ -31,9 +31,9 @@ recorded at `095a0bc`.
 | M20 | Dev VM install task | Manually update the PATH binary using Go's install directory and best-effort teardown (job 0395) | done |
 | M21 | Explicit managed instance lifecycle | Explicit teardown and creation; validate managed requests; document `task check` as the gate ([job 0399](work/0399-managed-instance-output.architect/job.md)) | done |
 | M22 | Managed search and read proxies | Explicit SOCKS5 inputs and managed refresh; read destination checks and proxy reporting; enabled-only doctor probing ([job 0413](work/0413-managed-proxies-and-doctor.architect/job.md)) | done |
-| M23 | Direct DuckDuckGo HTML | Stateless `search` and independent `read`; remove `doctor`, SearXNG, the managed instance, and associated code and tests ([job 0428](work/0428-ddg-saved-empty.architect/job.md)) | open (blocked) |
+| M23 | Direct DuckDuckGo Lite | Stateless `search` and independent `read`; remove `doctor`, SearXNG, the managed instance, and associated code and tests ([job 0430](work/0430-ddg-lite.architect/job.md)) | open |
 
-## M23 — Direct DuckDuckGo HTML
+## M23 — Direct DuckDuckGo Lite
 
 Search has one fixed destination and no fallback. It returns up to ten
 usable results as JSON and is direct without configuration. `search` and
@@ -44,15 +44,17 @@ compatibility surface or automatic teardown of old resources. A small search rep
 `doctor` as the live check. The known IDNA advisory below still applies to
 existing read destination rules and remains outside M23.
 
-Job 0428 divides M23 into two tasks: (1) cut over to direct search, share
-read's existing Chrome-shaped request and guarded transport, remove the
-managed stack, and simplify install; (2) add search SOCKS routing and adopt
-the shared proxy defaults using the existing SOCKS dialer. The first task
-proves direct search and an install that doesn't invoke the old binary. The second task and milestone
-close require a direct live search and, if `./proxies.txt` is present, one
-live search through the pool. If absent, record the skip. Both tasks use
-`task check` and controlled regression cases, including mandatory local
-SOCKS tests in Task 2. See job 0428 for exact acceptance.
+Job 0430 has two tasks: (1) cut over to direct Lite search, share read's
+existing Chrome-shaped request and guarded transport, remove the managed
+stack, and simplify install; (2) add search SOCKS routing and shared proxy
+defaults. Both use `task check` and controlled regression cases. Task 1
+proves direct search, the reduced empty-page fixture and an install that
+does not invoke the old binary, without live provider traffic. Local SOCKS
+tests are mandatory in Task 2. At Task 2 and milestone close, try direct once
+and sample up to three distinct proxies if `./proxies.txt` exists; otherwise
+record the proxy skip. Recognized upstream challenges alone make the smoke
+inconclusive, not blocking, if the controlled cases and gate pass. See job
+0430 for exact acceptance.
 
 Under job 0426, Task 1 stopped before implementation: the direct organic sample returned
 10 usable results (HTTP/2 200), but the approved no-results sample returned

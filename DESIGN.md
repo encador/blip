@@ -1,13 +1,13 @@
 # blip — design contract
 
 This is the M23 redesign contract. See [PLAN.md](PLAN.md) for its delivery
-status and [job 0426](work/0426-direct-ddg.architect/job.md) for acceptance.
+status and [job 0430](work/0430-ddg-lite.architect/job.md) for acceptance.
 The previous app is recorded at `095a0bc`. Sections 8–10 are retired; section
 numbers are retained for references in code and history.
 
 blip is a stateless Go CLI for AI agents: search the web through
-DuckDuckGo's HTML endpoint, or read a named resource as Markdown or verbatim
-text according to its media type. Every invocation is one short-lived
+DuckDuckGo Lite, or read a named resource as Markdown or verbatim text
+according to its media type. Every invocation is one short-lived
 process. There is no service to start, no managed state, no cache or history,
 and no prompts. Search has one provider and one endpoint. It neither falls
 back nor tries to work around upstream challenges.
@@ -122,7 +122,7 @@ no retry with another proxy or direct fallback. Routing does not add any
 fields to the search payload. Proxy connection or handshake failure exits
 4 (`unreachable`).
 
-Issue one HTTPS GET to `https://html.duckduckgo.com/html/?q=…` using the
+Issue one HTTPS GET to `https://lite.duckduckgo.com/lite/?q=…` using the
 shared Chrome-shaped navigation profile (§11), without `Referer`. Use
 normal TLS verification, a 1 s connect budget and a 30 s total request
 budget. Cap the decoded response body at 8 MiB. Honor cancellation. No
@@ -137,22 +137,28 @@ To check whether search works, run a small search, not a separate probe.
   in page order, or all usable results if there are fewer. Ads, navigation
   and unusable URLs do not count toward ten. Do not pad or fetch another page.
 - If an organic result uses DuckDuckGo's `/l/` wrapper, extract its `uddg`
-  destination locally and validate it as a URL. Only recognize the wrapper
-  on DuckDuckGo's own web and HTML hosts; do not decode arbitrary redirects
-  or follow wrappers.
+  destination locally and validate it as a URL. Recognize the wrapper only
+  on `duckduckgo.com`, `www.duckduckgo.com`, or `lite.duckduckgo.com`,
+  including scheme-relative and Lite-origin-relative links. Do not decode
+  other sites' redirects or follow wrappers.
 - Return only parseable absolute HTTP(S) destination URLs with a host, no
   userinfo, no literal whitespace/control characters, and at most 4096 runes.
   A missing snippet is an empty string.
 - Extract visible title and snippet text, decoding HTML entities once.
   Remove ANSI sequences and control characters. Cap each field at 500 runes;
   `truncated` is true when either was capped.
-- Exit 0 with usable results; exit 3 only for a recognized no-results page
-  with no result candidates. Exit 3 emits `results: []`. If the page cannot
-  be recognized, or result cards were found but none can be used, exit 5
-  rather than silently returning no results.
+- Exit 0 with usable results. Exit 3 requires no organic result candidates,
+  no known challenge structure, and visible text in `.no-results__message`
+  beginning with `No results found for` followed by nonblank text. Match
+  case-sensitively after normalizing whitespace. Exit 3 emits `results: []`.
+  Unknown empty layouts and pages with only unusable result candidates
+  are errors, not empty successes.
 
 Failures below leave stdout empty. Search diagnostics do not echo the query,
-response body, or redirect location.
+response body, or redirect location. For HTTP 200, `form#challenge-form`
+or `.anomaly-modal__modal` takes precedence over results and empty text:
+`invalid_response` with the fixed message
+`DuckDuckGo Lite returned a challenge page`.
 
 | code | meaning | exit |
 |---|---|---|
@@ -406,7 +412,7 @@ instead of guessing):
 
 ## 11. Egress and privacy invariants
 
-1. The only `search` origin is `https://html.duckduckgo.com` on port 443;
+1. The only `search` origin is `https://lite.duckduckgo.com` on port 443;
    no redirects. The connection is direct or tunneled through one explicit
    SOCKS5 endpoint. Resolve the origin locally and reject the non-public
    destinations in §11.3; the proxy, if configured, may itself be private.
