@@ -83,6 +83,21 @@ func NewDirectTransport(dial time.Duration, allowPrivate bool, roots *x509.CertP
 // NewSOCKSTransport uses one explicit proxy address (host:port) and system
 // TLS roots. Only destination addresses are subject to the IP guard.
 func NewSOCKSTransport(dial time.Duration, allowPrivate bool, proxyAddr string, allows func(host, port string) bool) (http.RoundTripper, error) {
+	transport, err := newSOCKSTransport(proxyAddr, socksTargetDialer{timeout: dial, allowPrivate: allowPrivate}, allows)
+	if err != nil {
+		return nil, err
+	}
+	return socksTransport{transport}, nil
+}
+
+// NewSOCKSConnTransport is for NewClientConn, which passes the caller's
+// context directly to the dialer. It rejects private targets and makes only
+// one SOCKS connection attempt, even when DNS returns multiple addresses.
+func NewSOCKSConnTransport(dial time.Duration, proxyAddr string, allows func(host, port string) bool) (*http.Transport, error) {
+	return newSOCKSTransport(proxyAddr, socksTargetDialer{timeout: dial, singleAttempt: true}, allows)
+}
+
+func newSOCKSTransport(proxyAddr string, target socksTargetDialer, allows func(host, port string) bool) (*http.Transport, error) {
 	dialer, err := proxy.SOCKS5("tcp", proxyAddr, nil, nil)
 	if err != nil {
 		return nil, errors.New("egress: cannot configure SOCKS5 dialer")
@@ -91,7 +106,8 @@ func NewSOCKSTransport(dial time.Duration, allowPrivate bool, proxyAddr string, 
 	if !ok {
 		return nil, errors.New("egress: SOCKS5 dialer does not support context")
 	}
-	return socksTransport{newTransport(socksTargetDialer{socks, dial, allowPrivate}, nil, allows)}, nil
+	target.proxy = socks
+	return newTransport(target, nil, allows), nil
 }
 
 // net/http detaches its dial context from the request so a dial may be
@@ -107,9 +123,10 @@ func (t socksTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 type socksTargetDialer struct {
-	proxy        proxy.ContextDialer
-	timeout      time.Duration
-	allowPrivate bool
+	proxy         proxy.ContextDialer
+	timeout       time.Duration
+	allowPrivate  bool
+	singleAttempt bool
 }
 
 func (d socksTargetDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -148,8 +165,8 @@ func (d socksTargetDialer) DialContext(ctx context.Context, network, addr string
 			return nil, err
 		}
 		conn, err := d.proxy.DialContext(budget, network, net.JoinHostPort(ip.String(), port))
-		if err == nil {
-			return conn, nil
+		if err == nil || d.singleAttempt {
+			return conn, err
 		}
 		failed = err
 	}

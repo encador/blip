@@ -2017,7 +2017,7 @@ func TestReadHelpContent(t *testing.T) {
 		{
 			name: "proxy routing",
 			args: args,
-			want: []string{"--proxies FILE", "--proxy URL", "BLIP_READ_PROXIES", "BLIP_READ_PROXY", "proxy_url", "locally", "socks5h://"},
+			want: []string{"--no-proxy", "--proxies FILE", "--proxy URL", "BLIP_PROXIES", "BLIP_PROXY", "proxy_url", "locally", "socks5h://"},
 		},
 		{
 			name: "output shape",
@@ -2383,8 +2383,13 @@ func readProxyPool(t *testing.T, lines ...string) string {
 
 func clearReadProxyEnv(t *testing.T) {
 	t.Helper()
-	t.Setenv("BLIP_READ_PROXIES", "")
-	t.Setenv("BLIP_READ_PROXY", "")
+	for _, key := range []string{
+		"BLIP_PROXIES", "BLIP_PROXY",
+		"BLIP_READ_PROXIES", "BLIP_READ_PROXY",
+		"BLIP_SEARCH_PROXIES", "BLIP_SEARCH_PROXY",
+	} {
+		t.Setenv(key, "")
+	}
 }
 
 func runReadProxy(t *testing.T, want int, args ...string) (string, string) {
@@ -2424,14 +2429,18 @@ func TestReadProxySelection(t *testing.T) {
 		flags                 []string
 		proxied               bool
 	}{
-		{name: "direct ignores search and ambient", poolEnv: "  ", urlEnv: "  "},
+		{name: "direct ignores retired and ambient", poolEnv: "  ", urlEnv: "  "},
 		{name: "single flag", flags: []string{"--proxy", "endpoint"}, proxied: true},
 		{name: "single env", urlEnv: "endpoint", proxied: true},
+		{name: "pool env", poolEnv: "pool", proxied: true},
 		{name: "singleton file", flags: []string{"--proxies", "pool"}, proxied: true},
 		{name: "both flags", flags: []string{"--proxy", "bad", "--proxies", "pool"}, poolEnv: "missing", urlEnv: "bad", proxied: true},
 		{name: "both env", poolEnv: "pool", urlEnv: "bad", proxied: true},
 		{name: "URL flag over pool env", flags: []string{"--proxy", "endpoint"}, poolEnv: "missing", proxied: true},
 		{name: "pool flag over URL env", flags: []string{"--proxies", "pool"}, urlEnv: "bad", proxied: true},
+		{name: "no-proxy over invalid lower inputs", flags: []string{"--no-proxy", "--proxies", "missing", "--proxy", "bad"}, poolEnv: "missing", urlEnv: "bad"},
+		{name: "no-proxy over valid trap", flags: []string{"--no-proxy", "--proxy", "endpoint"}, poolEnv: "pool", urlEnv: "endpoint"},
+		{name: "false no-proxy selects the flag", flags: []string{"--no-proxy=false", "--proxy", "endpoint"}, poolEnv: "missing", urlEnv: "bad", proxied: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newReadSOCKS(t, "", readPort(t, origin))
@@ -2442,8 +2451,12 @@ func TestReadProxySelection(t *testing.T) {
 				}
 				return s
 			}
-			t.Setenv("BLIP_READ_PROXIES", value(tc.poolEnv))
-			t.Setenv("BLIP_READ_PROXY", value(tc.urlEnv))
+			t.Setenv("BLIP_PROXIES", value(tc.poolEnv))
+			t.Setenv("BLIP_PROXY", value(tc.urlEnv))
+			// The retired names are invalid so an app that still honors
+			// them fails instead of silently selecting their value.
+			t.Setenv("BLIP_READ_PROXIES", values["missing"])
+			t.Setenv("BLIP_READ_PROXY", "bad")
 			t.Setenv("BLIP_SEARCH_PROXIES", values["missing"])
 			t.Setenv("BLIP_SEARCH_PROXY", "bad")
 			for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
@@ -2488,17 +2501,28 @@ func TestReadProxyInvalidInputAndHelp(t *testing.T) {
 	defer origin.Close()
 	const secret = "socks5://sensitive-user@127.0.0.1:1"
 	badPool := readProxyPool(t, " ", secret)
+	missingPool := filepath.Join(t.TempDir(), "absent")
+	nonRegular := t.TempDir()
+	oversized := filepath.Join(t.TempDir(), "oversized")
+	if err := os.WriteFile(oversized, bytes.Repeat([]byte(" "), (1<<20)+1), 0600); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
-		name, env, value, diagnostic string
-		flags                        []string
+		name, env, value, diagnostic, forbidden string
+		flags                                   []string
 	}{
 		{name: "blank pool flag wins", flags: []string{"--proxies=", "--proxy", "socks5://127.0.0.1:1"}, diagnostic: "--proxies"},
 		{name: "blank pool file", flags: []string{"--proxies", readProxyPool(t, "", "  ", "\t")}, diagnostic: "--proxies: pool file has no endpoints"},
+		{name: "empty pool file", flags: []string{"--proxies", readProxyPool(t)}, diagnostic: "--proxies: pool file has no endpoints"},
 		{name: "blank URL", flags: []string{"--proxy="}, diagnostic: "--proxy"},
 		{name: "invalid URL", flags: []string{"--proxy", secret}, diagnostic: "--proxy"},
-		{name: "invalid pool entry", env: "BLIP_READ_PROXIES", value: badPool, diagnostic: "BLIP_READ_PROXIES: bad SOCKS5 endpoint on line 2"},
-		{name: "invalid env URL", env: "BLIP_READ_PROXY", value: secret, diagnostic: "BLIP_READ_PROXY"},
-		{name: "missing pool", flags: []string{"--proxies", filepath.Join(t.TempDir(), "absent")}, diagnostic: "--proxies: cannot open"},
+		{name: "non-regular pool", flags: []string{"--proxies", nonRegular}, diagnostic: "--proxies: expected a regular pool file", forbidden: nonRegular},
+		{name: "oversized pool", flags: []string{"--proxies", oversized}, diagnostic: "--proxies: pool file exceeds 1 MiB", forbidden: oversized},
+		{name: "bad pool line flag", flags: []string{"--proxies", badPool}, diagnostic: "--proxies: bad SOCKS5 endpoint on line 2"},
+		{name: "invalid pool entry", env: "BLIP_PROXIES", value: badPool, diagnostic: "BLIP_PROXIES: bad SOCKS5 endpoint on line 2"},
+		{name: "invalid env URL", env: "BLIP_PROXY", value: secret, diagnostic: "BLIP_PROXY"},
+		{name: "missing pool", flags: []string{"--proxies", missingPool}, diagnostic: "--proxies: cannot open", forbidden: missingPool},
+		{name: "missing env pool", env: "BLIP_PROXIES", value: missingPool, diagnostic: "BLIP_PROXIES: cannot open", forbidden: missingPool},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearReadProxyEnv(t)
@@ -2509,15 +2533,121 @@ func TestReadProxyInvalidInputAndHelp(t *testing.T) {
 			args := append([]string{"--allow-private", origin.URL}, tc.flags...)
 			out, errOut := runReadProxy(t, 2, args...)
 			msg := wantReadProxyError(t, out, errOut, "invalid_flag")
-			if !strings.Contains(msg, "invalid "+tc.diagnostic) || strings.Contains(msg, "sensitive-user") || strings.Contains(msg, badPool) || hits.Load() != before {
+			if !strings.Contains(msg, "invalid "+tc.diagnostic) || strings.Contains(msg, "sensitive-user") || strings.Contains(msg, badPool) || (tc.forbidden != "" && strings.Contains(msg, tc.forbidden)) || hits.Load() != before {
 				t.Fatalf("expected redacted error for %s and no origin hit, got %q and %d hits", tc.diagnostic, msg, hits.Load())
 			}
 			out, _ = runReadProxy(t, 0, append(args, "--help")...)
-			if !strings.HasPrefix(out, "Usage:") || hits.Load() != before {
-				t.Fatalf("expected help without fetching, got %q and %d hits", out, hits.Load())
+			if !strings.HasPrefix(out, "Usage:") || hits.Load() != before || strings.Contains(out, "sensitive-user") || strings.Contains(out, badPool) || (tc.forbidden != "" && strings.Contains(out, tc.forbidden)) {
+				t.Fatalf("expected help without fetching or disclosure, got %q and %d hits", out, hits.Load())
 			}
 		})
 	}
+}
+
+func TestReadProxyRetiredNamesIgnored(t *testing.T) {
+	var hits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, readBodyPage)
+	}))
+	defer origin.Close()
+	p := newReadSOCKS(t, "", readPort(t, origin))
+	pool := readProxyPool(t, p.endpoint)
+	for _, tc := range []struct{ name, key, value string }{
+		{"read pool", "BLIP_READ_PROXIES", pool},
+		{"read single", "BLIP_READ_PROXY", p.endpoint},
+		{"search pool", "BLIP_SEARCH_PROXIES", pool},
+		{"search single", "BLIP_SEARCH_PROXY", p.endpoint},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearReadProxyEnv(t)
+			t.Setenv(tc.key, tc.value)
+			beforeHits, beforeAccepts := hits.Load(), p.accepts.Load()
+			out, _ := runReadProxy(t, 0, "--allow-private", origin.URL)
+			arr := decodeReadArray(t, out)
+			if len(arr) != 1 || !strings.Contains(fmt.Sprint(arr[0]["content"]), "## Service") || hits.Load() != beforeHits+1 {
+				t.Fatalf("retired %s changed the direct read: %s", tc.key, out)
+			}
+			if got, present := arr[0]["proxy_url"]; present || p.accepts.Load() != beforeAccepts {
+				t.Fatalf("retired %s selected %v (present %v), SOCKS accepted %d", tc.key, got, present, p.accepts.Load()-beforeAccepts)
+			}
+		})
+	}
+}
+
+func TestReadProxyPerCallOverride(t *testing.T) {
+	var hits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, readBodyPage)
+	}))
+	defer origin.Close()
+	envProxy := newReadSOCKS(t, "", readPort(t, origin))
+	flagProxy := newReadSOCKS(t, "", readPort(t, origin))
+	clearReadProxyEnv(t)
+	t.Setenv("BLIP_PROXY", envProxy.endpoint)
+
+	out, _ := runReadProxy(t, 0, "--allow-private", "--proxy", flagProxy.endpoint, origin.URL)
+	arr := decodeReadArray(t, out)
+	if len(arr) != 1 || arr[0]["proxy_url"] != flagProxy.endpoint || flagProxy.accepts.Load() == 0 || envProxy.accepts.Load() != 0 {
+		t.Fatalf("a flag must override the environment for this call only: %s", out)
+	}
+
+	out, _ = runReadProxy(t, 0, "--allow-private", origin.URL)
+	arr = decodeReadArray(t, out)
+	if len(arr) != 1 || arr[0]["proxy_url"] != envProxy.endpoint || envProxy.accepts.Load() == 0 {
+		t.Fatalf("the next call must use the shared environment again: %s", out)
+	}
+}
+
+func TestReadProxyNoProxyValidation(t *testing.T) {
+	var hits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, readBodyPage)
+	}))
+	defer origin.Close()
+	p := newReadSOCKS(t, "", readPort(t, origin))
+
+	t.Run("false validates the winning flag", func(t *testing.T) {
+		clearReadProxyEnv(t)
+		before := hits.Load()
+		out, errOut := runReadProxy(t, 2, "--allow-private", "--no-proxy=false", "--proxy", "bad", origin.URL)
+		msg := wantReadProxyError(t, out, errOut, "invalid_flag")
+		if !strings.Contains(msg, "--proxy") || strings.Contains(strings.ToLower(msg), "unknown flag") || hits.Load() != before {
+			t.Fatalf("false must leave normal validation in effect, got %q and %d hits", msg, hits.Load())
+		}
+	})
+
+	t.Run("false applies normal precedence", func(t *testing.T) {
+		clearReadProxyEnv(t)
+		t.Setenv("BLIP_PROXIES", filepath.Join(t.TempDir(), "absent"))
+		out, _ := runReadProxy(t, 0, "--allow-private", "--no-proxy=false", "--proxy", p.endpoint, origin.URL)
+		arr := decodeReadArray(t, out)
+		if len(arr) != 1 || arr[0]["proxy_url"] != p.endpoint || p.accepts.Load() == 0 {
+			t.Fatalf("false must keep normal precedence and use the valid flag: %s", out)
+		}
+	})
+
+	t.Run("malformed bool is still parsed", func(t *testing.T) {
+		clearReadProxyEnv(t)
+		before := hits.Load()
+		out, errOut := runReadProxy(t, 2, "--allow-private", "--no-proxy=maybe", origin.URL)
+		msg := wantReadProxyError(t, out, errOut, "invalid_flag")
+		if !strings.Contains(msg, "--no-proxy") || strings.Contains(strings.ToLower(msg), "unknown flag") || hits.Load() != before {
+			t.Fatalf("malformed --no-proxy must remain a syntax error, got %q", msg)
+		}
+	})
+
+	t.Run("malformed lower flag is still parsed", func(t *testing.T) {
+		clearReadProxyEnv(t)
+		before := hits.Load()
+		out, errOut := runReadProxy(t, 2, "--allow-private", "--no-proxy", "--proxies")
+		msg := wantReadProxyError(t, out, errOut, "invalid_flag")
+		if !strings.Contains(msg, "--proxies") || strings.Contains(strings.ToLower(msg), "unknown flag") || hits.Load() != before {
+			t.Fatalf("--no-proxy must not hide malformed lower flag syntax, got %q", msg)
+		}
+	})
 }
 
 func TestReadProxyPoolUsesOneEndpoint(t *testing.T) {

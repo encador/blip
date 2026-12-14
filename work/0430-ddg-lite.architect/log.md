@@ -6,8 +6,8 @@ status: working
 Base: 5fcad96500d7f503a3350dcc5727adf052853dd3
 Integration: redesign
 Active: -
-Done: 1
-Remaining: 2, milestone close
+Done: 1, 2
+Remaining: milestone close
 Blocked: -
 
 ## Work
@@ -15,7 +15,10 @@ Blocked: -
 - Accepted explicit execution of job 0430 for M23 only.
 - Dispatched Task 1 to runner 0431.
 - Audited and integrated Task 1.
+- Dispatched Task 2 to runner 0438.
+- Audited and integrated Task 2.
 
 ## Decisions
 
 - Task 1 delivered: controlled Lite/HTTPS and disposable install passed, no live provider request; tracked GO-2026-7051 unchanged and GO-2026-7052 module-only on base and candidate; no new issue. Scratch-copy incident contained as recorded by 0431; use tracked-only scratch for Task 2 (`5174e72`).
+- Task 2 delivered: controlled shared SOCKS cases and gate passed; task live smoke passed direct and on the second proxy after one HTTP 202; GO-2026-7051 remains tracked, GO-2026-7052 unchanged module-only. Over-budget exploratory invocations excluded from acceptance (`8609816`).

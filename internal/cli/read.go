@@ -8,13 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"os"
 	"strings"
 
 	"github.com/spf13/pflag"
 
-	"github.com/encador/blip/internal/proxyconfig"
 	"github.com/encador/blip/internal/read"
 )
 
@@ -51,8 +49,7 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	sections := fs.StringArray("section", nil, "one section by id or heading text; repeatable")
 	forQuery := fs.String("for", "", "rank passages against the query")
 	links := fs.Bool("links", false, "main-content links only")
-	proxy := fs.String("proxy", "", "use one SOCKS5 endpoint")
-	proxies := fs.String("proxies", "", "draw one SOCKS5 endpoint from a pool file")
+	resolveProxy := proxyFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
@@ -75,17 +72,8 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, codeInvalidFlag, viewMsg)
 	}
 
-	if !fs.Changed("proxy") {
-		proxy = nil
-	}
-	if !fs.Changed("proxies") {
-		proxies = nil
-	}
-	source, err := proxyconfig.Select(proxies, proxy, "BLIP_READ_PROXIES", "BLIP_READ_PROXY")
-	if err != nil {
-		return fail(stderr, codeInvalidFlag, err.Error())
-	}
-	endpoints, err := source.Endpoints()
+	// One route and one site rule are shared across the invocation.
+	endpoint, err := resolveProxy()
 	if err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
@@ -95,11 +83,6 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, codeInvalidFlag, usageMsg)
 	}
 
-	// Draw once and share the route and site rule across the invocation.
-	var endpoint string
-	if len(endpoints) != 0 {
-		endpoint = endpoints[rand.IntN(len(endpoints))]
-	}
 	fetcher, err := read.NewFetcherWithProxy(*allowPrivate, endpoint, urls...)
 	if err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())

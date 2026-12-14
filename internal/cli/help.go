@@ -18,6 +18,10 @@ Global flags:
   --help          show this help; on every command
   --version       print build information (top-level only)
 
+Proxy environment (search and read):
+  BLIP_PROXIES    SOCKS5 pool file
+  BLIP_PROXY      one SOCKS5 URL
+
 Bounding output:
   Search returns up to ten results. Bound read content with --max-chars.
   Piping blip through head or wc can mask blip's exit status.
@@ -39,12 +43,19 @@ Per-command details:
 `
 
 const helpSearch = `Usage:
-  blip search <query…>
-  blip search -
+  blip search [flags] <query…>
+  blip search [flags] -
 
-Search DuckDuckGo Lite directly with one request and no setup. Words are
-joined with spaces and sent literally. A lone "-" reads stdin (64 KiB cap)
-and trims surrounding whitespace. The query must be 1–500 runes.
+Search DuckDuckGo Lite with one request and no setup. Words are joined
+with spaces and sent literally. A lone "-" reads stdin (64 KiB cap) and
+trims surrounding whitespace. The query must be 1–500 runes.
+
+Search flags:
+` + proxyFlagsHelp + `
+` + proxyRulesHelp + `
+Search uses one selected route: no proxy retry or direct fallback. Target
+names are resolved locally even with socks5h://; only checked IP literals
+are sent to the proxy. Search does not report the selected proxy.
 
 Output is one JSON object with the submitted query and up to ten organic
 results (title, url, snippet, truncated). No redirects, retries or paging.
@@ -69,9 +80,7 @@ Read flags:
   --section <id|heading>  one section by id or heading text; repeatable
   --for <query>           rank passages against the query
   --links                 main-content links only
-  --proxy URL             use one SOCKS5 endpoint
-  --proxies FILE          draw one SOCKS5 endpoint from a pool file
-  --allow-private         permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)
+` + proxyFlagsHelp + `  --allow-private         permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)
 
 The view flags --outline, --section, --for and --links are mutually
 exclusive: any two truthy views in one call is exit 2. --max-chars composes
@@ -85,13 +94,9 @@ mirror the stderr error; check error.code per entry. At least one URL that
 produced content is exit 0, none at all is exit 7. A single URL keeps its
 own 3/4/5.
 
-Proxy precedence: --proxies FILE > --proxy URL > BLIP_READ_PROXIES >
-BLIP_READ_PROXY > direct. Only the winning input is validated; blank env
-values are unset. Use unauthenticated socks5:// or socks5h:// URLs with a host
-and port, without paths, queries or fragments. A pool is a regular text file
-up to 1 MiB with one endpoint per line, ignoring blank lines and surrounding
-whitespace. One randomly selected entry serves every URL and redirect, with
-no proxy switching or direct fallback. Read resolves target names locally
+` + proxyRulesHelp + `
+One randomly selected entry serves every URL and redirect, with no proxy
+switching or direct fallback. Read resolves target names locally
 even with socks5h:// and applies the same destination checks as direct reads.
 Proxied stdout entries (including errors) add proxy_url naming the selected
 endpoint, not an exit IP or proof of connection. Direct reads omit it.
@@ -107,6 +112,21 @@ Bounding output:
 
 Exit codes:
   0 success · 2 bad arguments · 3 no extractable content · 4 unreachable · 5 policy error: a refused or unreadable redirect (redirect_blocked), an unsupported media type led by PDFs (unsupported_type), a non-2xx final status (http_error) or a response over the internal size or start-tag caps (too_large) · 7 no URL produced content
+`
+
+const proxyFlagsHelp = `  --no-proxy              use the host route regardless of proxy settings
+  --proxies FILE          draw one SOCKS5 endpoint from a pool file
+  --proxy URL             use one SOCKS5 endpoint
+`
+
+const proxyRulesHelp = `Proxy precedence: --no-proxy > --proxies FILE > --proxy URL >
+BLIP_PROXIES > BLIP_PROXY > direct. Only the winning input is validated;
+blank env values are unset. --no-proxy skips proxy validation and pool
+reads; --no-proxy=false leaves normal precedence. Direct uses the host
+route, including any VPN. Use unauthenticated socks5:// or socks5h:// URLs
+with a host and port, without paths, queries or fragments. A pool is a
+regular text file up to 1 MiB with one endpoint per line, ignoring blank
+lines and surrounding whitespace.
 `
 
 func helpDocument() string {

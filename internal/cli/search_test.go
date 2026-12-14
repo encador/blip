@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/encador/blip/internal/cli"
 )
 
 // stdinOf replaces process stdin for a search query or read URL list.
@@ -28,6 +31,238 @@ func stdinOf(t *testing.T, content string) {
 		os.Stdin = old
 		f.Close()
 	})
+}
+
+// runSearchCanceled exercises selection and validation without letting a valid
+// selection reach DuckDuckGo: the canceled context ends the request as
+// unreachable before any origin connection.
+func runSearchCanceledRaw(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out, errOut bytes.Buffer
+	code := cli.Run(ctx, append([]string{"search"}, args...), &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+func runSearchCanceled(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	// The query is valid so flag and proxy selection run before the canceled
+	// request; a missing query would stop earlier.
+	return runSearchCanceledRaw(t, append(args, "test")...)
+}
+
+func TestSearchProxySelectionCanceled(t *testing.T) {
+	p := newReadSOCKS(t, "")
+	pool := readProxyPool(t, p.endpoint)
+	missing := filepath.Join(t.TempDir(), "absent")
+	const secret = "socks5://sensitive-user@127.0.0.1:1"
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		args []string
+	}{
+		{name: "no setting"},
+		{name: "single flag", args: []string{"--proxy", p.endpoint}},
+		{name: "pool flag", args: []string{"--proxies", pool}},
+		{name: "pool env", env: map[string]string{"BLIP_PROXIES": pool}},
+		{name: "single env", env: map[string]string{"BLIP_PROXY": p.endpoint}},
+		{name: "pool flag over single flag", args: []string{"--proxies", pool, "--proxy", secret}},
+		{name: "pool flag over single env", args: []string{"--proxies", pool}, env: map[string]string{"BLIP_PROXY": secret}},
+		{name: "single flag over pool env", args: []string{"--proxy", p.endpoint}, env: map[string]string{"BLIP_PROXIES": missing}},
+		{name: "pool env over single env", env: map[string]string{"BLIP_PROXIES": pool, "BLIP_PROXY": secret}},
+		{name: "no-proxy over invalid flags and envs", args: []string{"--no-proxy", "--proxies", missing, "--proxy", secret}, env: map[string]string{"BLIP_PROXIES": missing, "BLIP_PROXY": secret}},
+		{name: "no-proxy over valid trap", args: []string{"--no-proxy", "--proxy", p.endpoint}, env: map[string]string{"BLIP_PROXIES": pool, "BLIP_PROXY": p.endpoint}},
+		{name: "false no-proxy uses the valid flag", args: []string{"--no-proxy=false", "--proxy", p.endpoint}, env: map[string]string{"BLIP_PROXIES": missing, "BLIP_PROXY": secret}},
+		{name: "blank env is unset", env: map[string]string{"BLIP_PROXIES": "  ", "BLIP_PROXY": "\t"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearReadProxyEnv(t)
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			before := p.accepts.Load()
+			code, out, errOut := runSearchCanceled(t, tc.args...)
+			if code != 4 || out != "" {
+				t.Fatalf("exit %d, stdout %q, stderr %q; want unreachable with empty stdout", code, out, errOut)
+			}
+			kind, _ := decodeErr(t, strings.TrimSpace(errOut))
+			if kind != "unreachable" {
+				t.Fatalf("error code %q, want unreachable", kind)
+			}
+			if p.accepts.Load() != before {
+				t.Fatalf("canceled search connected to the trap %d times", p.accepts.Load()-before)
+			}
+		})
+	}
+}
+
+func TestSearchProxyInvalidWinners(t *testing.T) {
+	p := newReadSOCKS(t, "")
+	pool := readProxyPool(t, p.endpoint)
+	missing := filepath.Join(t.TempDir(), "absent")
+	nonRegular := t.TempDir()
+	oversized := filepath.Join(t.TempDir(), "oversized")
+	if err := os.WriteFile(oversized, bytes.Repeat([]byte(" "), (1<<20)+1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const secret = "socks5://sensitive-user@127.0.0.1:1"
+	badPool := readProxyPool(t, " ", secret)
+	emptyPool := readProxyPool(t)
+	for _, tc := range []struct {
+		name, diagnostic, line string
+		env                    map[string]string
+		args                   []string
+		forbidden              []string
+	}{
+		{name: "blank pool flag", args: []string{"--proxies="}, diagnostic: "--proxies"},
+		{name: "empty pool", args: []string{"--proxies", emptyPool}, diagnostic: "--proxies: pool file has no endpoints", forbidden: []string{emptyPool}},
+		{name: "blank URL flag", args: []string{"--proxy="}, diagnostic: "--proxy"},
+		{name: "invalid URL flag", args: []string{"--proxy", secret}, diagnostic: "--proxy", forbidden: []string{secret}},
+		{name: "missing pool", args: []string{"--proxies", missing}, diagnostic: "--proxies: cannot open", forbidden: []string{missing}},
+		{name: "non-regular pool", args: []string{"--proxies", nonRegular}, diagnostic: "--proxies: expected a regular pool file", forbidden: []string{nonRegular}},
+		{name: "oversized pool", args: []string{"--proxies", oversized}, diagnostic: "--proxies: pool file exceeds 1 MiB", forbidden: []string{oversized}},
+		{name: "bad line names its number", args: []string{"--proxies", badPool}, diagnostic: "--proxies: bad SOCKS5 endpoint on line 2", line: "line 2", forbidden: []string{badPool, secret}},
+		{name: "invalid pool env", env: map[string]string{"BLIP_PROXIES": badPool}, diagnostic: "BLIP_PROXIES: bad SOCKS5 endpoint on line 2", line: "line 2", forbidden: []string{badPool, secret}},
+		{name: "invalid URL env", env: map[string]string{"BLIP_PROXY": secret}, diagnostic: "BLIP_PROXY", forbidden: []string{secret}},
+		{name: "missing env pool", env: map[string]string{"BLIP_PROXIES": missing}, diagnostic: "BLIP_PROXIES: cannot open", forbidden: []string{missing}},
+		{name: "pool flag over valid URL flag", args: []string{"--proxies", missing, "--proxy", p.endpoint}, diagnostic: "--proxies: cannot open", forbidden: []string{missing}},
+		{name: "URL flag over pool env", args: []string{"--proxy", secret}, env: map[string]string{"BLIP_PROXIES": pool}, diagnostic: "--proxy", forbidden: []string{secret}},
+		{name: "pool env over URL env", env: map[string]string{"BLIP_PROXIES": missing, "BLIP_PROXY": p.endpoint}, diagnostic: "BLIP_PROXIES: cannot open", forbidden: []string{missing}},
+		{name: "false no-proxy validates the winner", args: []string{"--no-proxy=false", "--proxy", secret}, diagnostic: "--proxy", forbidden: []string{secret}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearReadProxyEnv(t)
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			before := p.accepts.Load()
+			code, out, errOut := runSearchCanceled(t, tc.args...)
+			if code != 2 || out != "" {
+				t.Fatalf("exit %d, stdout %q, stderr %q; want invalid_flag with empty stdout", code, out, errOut)
+			}
+			kind, msg := decodeErr(t, strings.TrimSpace(errOut))
+			if kind != "invalid_flag" || !strings.Contains(msg, "invalid "+tc.diagnostic) || strings.Contains(strings.ToLower(msg), "unknown flag") {
+				t.Fatalf("error (%q, %q), want invalid %s", kind, msg, tc.diagnostic)
+			}
+			if tc.line != "" && !strings.Contains(msg, tc.line) {
+				t.Fatalf("error %q does not name %s", msg, tc.line)
+			}
+			for _, forbidden := range tc.forbidden {
+				if strings.Contains(msg, forbidden) {
+					t.Fatalf("error %q discloses %q", msg, forbidden)
+				}
+			}
+			if p.accepts.Load() != before {
+				t.Fatalf("invalid winner reached the trap %d times", p.accepts.Load()-before)
+			}
+
+			// Help wins over invalid proxy values without opening the pool or
+			// dialing, and it discloses neither the path nor the secret.
+			helpArgs := append(append([]string{}, tc.args...), "--help")
+			code, out, errOut = runSearchCanceled(t, helpArgs...)
+			if code != 0 || errOut != "" || !strings.HasPrefix(out, "Usage:") {
+				t.Fatalf("help with invalid input: exit %d, stdout %q, stderr %q", code, out, errOut)
+			}
+			for _, forbidden := range tc.forbidden {
+				if strings.Contains(out, forbidden) || strings.Contains(errOut, forbidden) {
+					t.Fatalf("help with invalid input discloses %q", forbidden)
+				}
+			}
+			if p.accepts.Load() != before {
+				t.Fatalf("help reached the trap %d times", p.accepts.Load()-before)
+			}
+		})
+	}
+}
+
+func TestSearchProxyRetiredNamesIgnored(t *testing.T) {
+	const secret = "socks5://sensitive-user@127.0.0.1:1"
+	missing := filepath.Join(t.TempDir(), "absent")
+	for _, tc := range []struct{ name, key, value string }{
+		{"search pool", "BLIP_SEARCH_PROXIES", missing},
+		{"search single", "BLIP_SEARCH_PROXY", secret},
+		{"read pool", "BLIP_READ_PROXIES", missing},
+		{"read single", "BLIP_READ_PROXY", secret},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearReadProxyEnv(t)
+			t.Setenv(tc.key, tc.value)
+			code, out, errOut := runSearchCanceled(t)
+			if code != 4 || out != "" {
+				t.Fatalf("retired %s changed search: exit %d, stdout %q, stderr %q", tc.key, code, out, errOut)
+			}
+			kind, _ := decodeErr(t, strings.TrimSpace(errOut))
+			if kind != "unreachable" {
+				t.Fatalf("retired %s produced error code %q, want unreachable", tc.key, kind)
+			}
+		})
+	}
+}
+
+func TestSearchProxyPerCallOverride(t *testing.T) {
+	p := newReadSOCKS(t, "")
+	const secret = "socks5://sensitive-user@127.0.0.1:1"
+	clearReadProxyEnv(t)
+	t.Setenv("BLIP_PROXY", secret)
+
+	code, out, errOut := runSearchCanceled(t, "--proxy", p.endpoint)
+	if code != 4 || out != "" {
+		t.Fatalf("valid flag over invalid env: exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+	kind, _ := decodeErr(t, strings.TrimSpace(errOut))
+	if kind != "unreachable" {
+		t.Fatalf("valid flag over invalid env: error code %q, want unreachable", kind)
+	}
+
+	code, out, errOut = runSearchCanceled(t)
+	if code != 2 || out != "" {
+		t.Fatalf("next call without the flag: exit %d, stdout %q, stderr %q; want the env winner validated", code, out, errOut)
+	}
+	kind, msg := decodeErr(t, strings.TrimSpace(errOut))
+	if kind != "invalid_flag" || !strings.Contains(msg, "BLIP_PROXY") || strings.Contains(strings.ToLower(msg), "unknown flag") {
+		t.Fatalf("next call without the flag: error (%q, %q), want invalid BLIP_PROXY", kind, msg)
+	}
+
+	code, out, errOut = runSearchCanceled(t, "--no-proxy")
+	if code != 4 || out != "" {
+		t.Fatalf("--no-proxy over invalid env: exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+	kind, _ = decodeErr(t, strings.TrimSpace(errOut))
+	if kind != "unreachable" {
+		t.Fatalf("--no-proxy over invalid env: error code %q, want unreachable", kind)
+	}
+}
+
+func TestSearchProxyMalformedNoProxy(t *testing.T) {
+	p := newReadSOCKS(t, "")
+	clearReadProxyEnv(t)
+	before := p.accepts.Load()
+	code, out, errOut := runSearchCanceled(t, "--no-proxy=maybe")
+	if code != 2 || out != "" {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want invalid_flag with empty stdout", code, out, errOut)
+	}
+	kind, msg := decodeErr(t, strings.TrimSpace(errOut))
+	if kind != "invalid_flag" || !strings.Contains(msg, "--no-proxy") || strings.Contains(strings.ToLower(msg), "unknown flag") {
+		t.Fatalf("error (%q, %q), want a --no-proxy syntax error", kind, msg)
+	}
+	if p.accepts.Load() != before {
+		t.Fatalf("malformed --no-proxy reached the trap")
+	}
+
+	// --no-proxy skips proxy values and pool reads, not the parser: the
+	// missing value for a lower flag still fails before any request.
+	code, out, errOut = runSearchCanceledRaw(t, "--no-proxy", "--proxies")
+	if code != 2 || out != "" {
+		t.Fatalf("malformed lower flag: exit %d, stdout %q, stderr %q; want invalid_flag", code, out, errOut)
+	}
+	kind, msg = decodeErr(t, strings.TrimSpace(errOut))
+	if kind != "invalid_flag" || !strings.Contains(msg, "--proxies") || strings.Contains(strings.ToLower(msg), "unknown flag") {
+		t.Fatalf("malformed lower flag: error (%q, %q), want a --proxies syntax error", kind, msg)
+	}
+	if p.accepts.Load() != before {
+		t.Fatalf("malformed lower flag reached the trap")
+	}
 }
 
 func TestSearchInvalidQueryBeforeHTTP(t *testing.T) {

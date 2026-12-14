@@ -15,8 +15,7 @@ import (
 
 func runCLI(t *testing.T, stdout, stderr io.Writer, args ...string) int {
 	t.Helper()
-	t.Setenv("BLIP_READ_PROXIES", "")
-	t.Setenv("BLIP_READ_PROXY", "")
+	clearReadProxyEnv(t)
 	return cli.Run(context.Background(), args, stdout, stderr)
 }
 
@@ -67,7 +66,7 @@ func TestComposedHelp(t *testing.T) {
 			t.Errorf("header missing %q", want)
 		}
 	}
-	for _, want := range []string{"DuckDuckGo Lite", "blip search -", "0 success", "2 bad arguments", "3 no results", "4 unreachable", "5 upstream"} {
+	for _, want := range []string{"DuckDuckGo Lite", "blip search [flags] -", "0 success", "2 bad arguments", "3 no results", "4 unreachable", "5 upstream"} {
 		if !strings.Contains(search, want) {
 			t.Errorf("search help missing %q", want)
 		}
@@ -77,7 +76,32 @@ func TestComposedHelp(t *testing.T) {
 			t.Errorf("help advertises retired surface %q", retired)
 		}
 	}
+
+	// Both command sections carry the shared proxy flags and their
+	// precedence; the names themselves are defined once in the whole
+	// composed document, not repeated as a definition in each section.
+	for name, help := range map[string]string{"search": search, "read": read} {
+		flat := strings.Join(strings.Fields(help), " ")
+		for _, want := range []string{"--no-proxy", "--proxies", "--proxy", "BLIP_PROXIES", "BLIP_PROXY"} {
+			if !strings.Contains(flat, want) {
+				t.Errorf("%s help missing shared proxy input %q", name, want)
+			}
+		}
+		if !proxyPrecedence.MatchString(flat) {
+			t.Errorf("%s help does not state the proxy precedence: %q", name, flat)
+		}
+	}
+	for _, definition := range []*regexp.Regexp{
+		regexp.MustCompile(`(?mi)^[ \t]*BLIP_PROXIES[ \t]+[^\n]*pool file`),
+		regexp.MustCompile(`(?mi)^[ \t]*BLIP_PROXY[ \t]+[^\n]*SOCKS5 URL`),
+	} {
+		if !definition.MatchString(header) || len(definition.FindAllString(text, -1)) != 1 {
+			t.Errorf("want one shared definition in the header matching %s", definition)
+		}
+	}
 }
+
+var proxyPrecedence = regexp.MustCompile(`(?i)--no-proxy\s*>\s*--proxies(?:\s+FILE)?\s*>\s*--proxy(?:\s+URL)?\s*>\s*BLIP_PROXIES\s*>\s*BLIP_PROXY\s*>\s*direct`)
 
 func TestCommandErrors(t *testing.T) {
 	for _, tc := range []struct {

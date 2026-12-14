@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/pflag"
 
+	"github.com/encador/blip/internal/proxyconfig"
 	"github.com/encador/blip/internal/search"
 )
 
@@ -28,6 +29,7 @@ func runSearch(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs := pflag.NewFlagSet("search", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	help := fs.Bool("help", false, "show help")
+	resolveProxy := proxyFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
@@ -57,7 +59,11 @@ func runSearch(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return fail(stderr, codeInvalidFlag, "query exceeds the 500 rune cap")
 	}
 
-	envelope, err := search.Do(ctx, query)
+	endpoint, err := resolveProxy()
+	if err != nil {
+		return fail(stderr, codeInvalidFlag, err.Error())
+	}
+	envelope, err := search.Do(ctx, query, endpoint)
 	if err != nil {
 		return failSearch(stderr, err)
 	}
@@ -70,6 +76,24 @@ func runSearch(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return exitNoResults
 	}
 	return exitOK
+}
+
+// proxyFlags registers the shared flags. Resolve only after parsing and any
+// help exit, so syntax is checked even if a lower-priority value is ignored.
+func proxyFlags(fs *pflag.FlagSet) func() (string, error) {
+	noProxy := fs.Bool("no-proxy", false, "use the host route regardless of proxy settings")
+	pool := fs.String("proxies", "", "draw one SOCKS5 endpoint from a pool file")
+	endpoint := fs.String("proxy", "", "use one SOCKS5 endpoint")
+	return func() (string, error) {
+		poolFlag, urlFlag := pool, endpoint
+		if !fs.Changed("proxies") {
+			poolFlag = nil
+		}
+		if !fs.Changed("proxy") {
+			urlFlag = nil
+		}
+		return proxyconfig.Resolve(*noProxy, poolFlag, urlFlag)
+	}
 }
 
 func failSearch(stderr io.Writer, err error) int {

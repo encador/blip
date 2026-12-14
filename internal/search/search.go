@@ -1,4 +1,4 @@
-// Package search makes one direct DuckDuckGo Lite request (DESIGN §6).
+// Package search makes one DuckDuckGo Lite request (DESIGN §6).
 package search
 
 import (
@@ -55,16 +55,30 @@ type Envelope struct {
 	Results []Result `json:"results"`
 }
 
-func newDirectTransport() *http.Transport {
-	return egress.NewDirectTransport(dialTimeout, false, nil, func(host, port string) bool {
-		return host == liteHost && port == "443"
-	})
+func allowsLite(host, port string) bool {
+	return host == liteHost && port == "443"
 }
 
-// Do searches the fixed Lite endpoint. A successful empty search has a non-nil,
-// empty Results slice; all failures are *Error values.
-func Do(ctx context.Context, query string) (*Envelope, error) {
-	return do(ctx, query, newDirectTransport())
+func newDirectTransport() *http.Transport {
+	return egress.NewDirectTransport(dialTimeout, false, nil, allowsLite)
+}
+
+// Do searches the fixed Lite endpoint, directly or using a validated SOCKS5
+// URL. A successful empty search has a non-nil, empty Results slice; all
+// failures are *Error values.
+func Do(ctx context.Context, query, endpoint string) (*Envelope, error) {
+	if endpoint == "" {
+		return do(ctx, query, newDirectTransport())
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return nil, &Error{Kind: KindUnreachable}
+	}
+	transport, err := egress.NewSOCKSConnTransport(dialTimeout, u.Host, allowsLite)
+	if err != nil {
+		return nil, &Error{Kind: KindUnreachable}
+	}
+	return do(ctx, query, transport)
 }
 
 func do(ctx context.Context, query string, transport *http.Transport) (*Envelope, error) {
