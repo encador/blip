@@ -32,7 +32,7 @@ recorded at `095a0bc`.
 | M21 | Explicit managed instance lifecycle | Explicit teardown and creation; validate managed requests; document `task check` as the gate ([job 0399](work/0399-managed-instance-output.architect/job.md)) | done |
 | M22 | Managed search and read proxies | Explicit SOCKS5 inputs and managed refresh; read destination checks and proxy reporting; enabled-only doctor probing ([job 0413](work/0413-managed-proxies-and-doctor.architect/job.md)) | done |
 | M23 | Direct DuckDuckGo Lite | Stateless `search` and independent `read`; remove `doctor`, SearXNG, the managed instance, and associated code and tests ([job 0430](work/0430-ddg-lite.architect/job.md)) | done |
-| M24 | Local search validation and SOCKS5 pool failover | Reject `site:` before proxy resolution; rotate a winning pool for `search` and `read` on network failures, SOCKS rejections, TLS verification failures, and any detected external error — terminal HTTP statuses, challenges, unexpected redirects, and unusable search pages; expose `proxy_url` and rotation counts on stdout payloads ([job 0443](work/0443-site-and-proxy-failover.architect/job.md)) | open |
+| M24 | Local search validation and SOCKS5 pool failover | Reject `site:` before proxy resolution; rotate a winning pool for `search` and `read` on network failures, SOCKS rejections, TLS verification failures, and any detected external error — terminal HTTP statuses, challenges, unexpected redirects, and unusable search pages; expose `proxy_url` and rotation counts on stdout payloads ([job 0443](work/0443-site-and-proxy-failover.architect/job.md)) | done |
 
 ## M23 — Direct DuckDuckGo Lite
 
@@ -85,8 +85,7 @@ Both payloads expose debug routing: search's envelope gains `proxy_url`
 like read's entries, and both commands add an always-present
 `proxy_rotations` count; stderr error bodies stay unchanged. No direct
 fallback or replay of earlier read hops. The [job](work/0443-site-and-proxy-failover.architect/job.md) defines
-controlled acceptance without live provider traffic. M23 remains the shipped
-contract until the new work is delivered.
+controlled acceptance without live provider traffic.
 
 ## Open Issues
 
