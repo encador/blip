@@ -1,8 +1,5 @@
 // The read command (DESIGN §7): multi-URL fetch, extraction and the
 // array-always payload.
-//
-// read names its own targets and optionally its own proxy. It never
-// resolves an instance URL; the global --url flag is validated, then ignored.
 package cli
 
 import (
@@ -43,13 +40,10 @@ type readFailure struct {
 	ProxyURL string    `json:"proxy_url,omitempty"`
 }
 
-// runRead is the read command. Global flags may appear before or after
-// the command word; read never resolves an instance URL.
-func runRead(ctx context.Context, args []string, globalURL string, globalURLSet bool, stdout, stderr io.Writer) int {
+func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := pflag.NewFlagSet("read", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.SortFlags = false
-	url := fs.String("url", "", "instance URL (unused by read; validated only)")
 	help := fs.Bool("help", false, "show help")
 	maxChars := fs.Int("max-chars", 20000, "output cap in characters")
 	allowPrivate := fs.Bool("allow-private", false, "permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)")
@@ -63,21 +57,9 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 
-	// --help is always text and wins over a bad --url. --version is
-	// top-level only, so a per-command --version is pflag's unknown-flag
-	// error, exit 2 invalid_flag.
 	if *help {
 		fmt.Fprint(stdout, helpRead)
 		return exitOK
-	}
-
-	// A post-word --url replaces the one parsed before the command word.
-	flagURL, flagURLSet := globalURL, globalURLSet
-	if fs.Changed("url") {
-		flagURL, flagURLSet = *url, true
-	}
-	if !checkURLFlag(stderr, flagURL, flagURLSet) {
-		return exitError
 	}
 
 	// 0 is the package default (Extract's own 20000); a negative cap has

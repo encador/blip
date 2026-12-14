@@ -7,7 +7,7 @@ tasks:
       - go build -o bin/blip .
 
   install:
-    desc: Install the dev CLI after attempting managed-instance teardown
+    desc: Build and copy the dev CLI to the Go install directory
     cmds:
       - task: build
       - |
@@ -20,13 +20,6 @@ tasks:
           exit 1
         fi
         dest="$install_dir/blip"
-        cli=./bin/blip
-        if [ -f "$dest" ] && [ -x "$dest" ]; then
-          cli=$dest
-        fi
-        if ! "$cli" instance down; then
-          printf 'Warning: the old managed instance may still be running\n' >&2
-        fi
         install -D -T -m 0755 -- ./bin/blip "$dest" &&
           printf 'Installed blip to %s\n' "$dest"
 

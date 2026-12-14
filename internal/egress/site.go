@@ -1,4 +1,4 @@
-// Site rule and private-address guard for `read` (DESIGN §7, §11.3).
+// Read's site rule and the shared guarded transports (DESIGN §7, §11).
 
 package egress
 
@@ -69,35 +69,20 @@ func registrableDomain(host string) (string, bool) {
 	return domain, true
 }
 
-// NewSiteWithTimeout is NewWithTimeout's shape with the read site rule and
-// the private-address guard instead of the exact rule, except that it sets
-// no client Timeout of its own (the client's Timeout stays 0): total is
-// accepted only for the shared signature and is unused, because the
-// whole-chain budget is the caller's context. The guard runs
-// post-resolution (a hostname may resolve privately) on every dial;
-// allowPrivate skips it.
-func NewSiteWithTimeout(dial, _ time.Duration, allowPrivate bool, hosts ...string) *http.Client {
-	return &http.Client{Transport: newSiteTransport(siteDialer(dial, allowPrivate), nil, false, hosts...)}
-}
-
-// NewSiteWithTLSRoot is NewSiteWithTimeout with custom TLS roots
-// (nil = system roots). Test seam so https behaviour can be pinned against
-// self-signed httptest servers.
-func NewSiteWithTLSRoot(dial, _ time.Duration, rootCAs *x509.CertPool, allowPrivate bool, hosts ...string) *http.Client {
-	return &http.Client{Transport: newSiteTransport(siteDialer(dial, allowPrivate), rootCAs, true, hosts...)}
-}
-
-func siteDialer(dial time.Duration, allowPrivate bool) *net.Dialer {
+// NewDirectTransport applies the caller's authority rule and checks resolved
+// addresses before connecting. Nil roots means the system TLS trust store.
+// The caller's context sets any budget beyond the DNS/TCP connect timeout.
+func NewDirectTransport(dial time.Duration, allowPrivate bool, roots *x509.CertPool, allows func(host, port string) bool) *http.Transport {
 	dialer := &net.Dialer{Timeout: dial}
 	if !allowPrivate {
 		dialer.Control = guardPrivate
 	}
-	return dialer
+	return newTransport(dialer, roots, allows)
 }
 
-// NewSiteWithSOCKS5 uses one explicit proxy address (host:port) and system
-// TLS roots. Only destination addresses are subject to the site's IP guard.
-func NewSiteWithSOCKS5(dial time.Duration, allowPrivate bool, proxyAddr string, hosts ...string) (*http.Client, error) {
+// NewSOCKSTransport uses one explicit proxy address (host:port) and system
+// TLS roots. Only destination addresses are subject to the IP guard.
+func NewSOCKSTransport(dial time.Duration, allowPrivate bool, proxyAddr string, allows func(host, port string) bool) (http.RoundTripper, error) {
 	dialer, err := proxy.SOCKS5("tcp", proxyAddr, nil, nil)
 	if err != nil {
 		return nil, errors.New("egress: cannot configure SOCKS5 dialer")
@@ -106,8 +91,7 @@ func NewSiteWithSOCKS5(dial time.Duration, allowPrivate bool, proxyAddr string, 
 	if !ok {
 		return nil, errors.New("egress: SOCKS5 dialer does not support context")
 	}
-	transport := newSiteTransport(socksTargetDialer{socks, dial, allowPrivate}, nil, false, hosts...)
-	return &http.Client{Transport: socksTransport{transport}}, nil
+	return socksTransport{newTransport(socksTargetDialer{socks, dial, allowPrivate}, nil, allows)}, nil
 }
 
 // net/http detaches its dial context from the request so a dial may be
@@ -178,11 +162,9 @@ func (d socksTargetDialer) DialContext(ctx context.Context, network, addr string
 	return nil, errors.New("egress: no destination addresses")
 }
 
-// newSiteTransport installs the same site check and transport in both modes.
-// The caller's context owns the chain timeout, not the client.
-func newSiteTransport(dialer proxy.ContextDialer, rootCAs *x509.CertPool, setRoots bool, hosts ...string) *http.Transport {
-	rule := SiteRule(hosts...)
-	transport := &http.Transport{
+// newTransport shares the browser transport mechanics, not authority policy.
+func newTransport(dialer proxy.ContextDialer, roots *x509.CertPool, allows func(host, port string) bool) *http.Transport {
+	return &http.Transport{
 		// HTTP/2 is part of the measured browser shape (DESIGN §7):
 		// a custom dialer otherwise leaves the transport on HTTP/1.1.
 		ForceAttemptHTTP2: true,
@@ -193,17 +175,13 @@ func newSiteTransport(dialer proxy.ContextDialer, rootCAs *x509.CertPool, setRoo
 			if err != nil {
 				return nil, fmt.Errorf("egress: bad dial address %q: %w", addr, err)
 			}
-			if !rule.Allows(host) {
+			if !allows(host, port) {
 				return nil, fmt.Errorf("egress: host %q is outside the rule", host)
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
+			return dialer.DialContext(ctx, network, addr)
 		},
+		TLSClientConfig: &tls.Config{RootCAs: roots},
 	}
-	if setRoots {
-		// RootCAs nil is the system pool, so the seam is always installed.
-		transport.TLSClientConfig = &tls.Config{RootCAs: rootCAs}
-	}
-	return transport
 }
 
 // guardPrivate is the net.Dialer.Control hook: it sees the address after

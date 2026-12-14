@@ -734,8 +734,6 @@ func TestReadHelpStaysText(t *testing.T) {
 // global block plus "Read flags" — no read usage line, and the header's
 // Commands: index is present (the old global fallback).
 func TestReadHelpIsItsOwnSection(t *testing.T) {
-	isolate(t)
-
 	text := runHelp(t, "read", "--help")
 	wantSectionUsage(t, "read --help", text, "read")
 	if !strings.Contains(text, "Read flags") {
@@ -2005,7 +2003,6 @@ func TestReadSectionNoSectionEchoBoundedMultiURL(t *testing.T) {
 // Measured at this base: the flags and budget rows redden on the old
 // whole-payload claim; every other row is green.
 func TestReadHelpContent(t *testing.T) {
-	isolate(t)
 	args := []string{"read", "--help"}
 	runHelpFactCases(t, []helpFactCase{
 		{
@@ -2107,13 +2104,12 @@ func TestReadHelpContent(t *testing.T) {
 // DECISIONS row makes every PDF exit 5), a body over the internal cap
 // (too_large), and a non-2xx final status (http_error). The case's other half,
 // `blip --help`'s 5-row naming "unsupported media type", is
-// TestHelpHeaderFiveRowNamesUnsupportedMediaType (cli_test.go). The 0303 review
+// covered by the composed-help pin in cli_test.go. The 0303 review
 // found http_error missing: fetch returns read.CodeHTTPError for a non-2xx final
 // status and read.go:266 maps that code to exit 5, so an exit-5 line that does
 // not name it omits a cause its command emits, and this case fails until the
 // writer names it.
 func TestReadHelpExitFiveNamesItsDesignCauses(t *testing.T) {
-	isolate(t)
 	entry := strings.ToLower(helpExitEntry(t, "read", runHelp(t, "read", "--help"), "5"))
 	t.Logf("measured read code-5 entry: %q", entry)
 

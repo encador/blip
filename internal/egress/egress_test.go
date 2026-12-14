@@ -11,23 +11,23 @@ import (
 	"testing"
 	"time"
 
-	"github.com/encador/blip/internal/build"
 	"github.com/encador/blip/internal/egress"
 )
 
-// recorder counts requests and captures the last User-Agent and header
-// set.
 type recorder struct {
-	hits    int64
-	ua      atomic.Value
-	headers atomic.Value
+	hits int64
 }
 
-func (rec *recorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (rec *recorder) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	atomic.AddInt64(&rec.hits, 1)
-	rec.ua.Store(r.UserAgent())
-	rec.headers.Store(r.Header.Clone())
 	w.WriteHeader(http.StatusOK)
+}
+
+func siteClient(dial time.Duration, allowPrivate bool, hosts ...string) *http.Client {
+	rule := egress.SiteRule(hosts...)
+	return &http.Client{Transport: egress.NewDirectTransport(dial, allowPrivate, nil, func(host, _ string) bool {
+		return rule.Allows(host)
+	})}
 }
 
 func TestInRuleHostSucceeds(t *testing.T) {
@@ -39,8 +39,8 @@ func TestInRuleHostSucceeds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := egress.New(u.Hostname())
-	req, err := egress.NewRequest(context.Background(), "GET", srv.URL)
+	client := siteClient(time.Second, true, u.Hostname())
+	req, err := egress.NewBrowserRequest(context.Background(), srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,8 +59,8 @@ func TestOutOfRuleHostRejectedBeforeConnect(t *testing.T) {
 	srv := httptest.NewServer(rec)
 	defer srv.Close()
 
-	client := egress.New("allowed.example")
-	req, err := egress.NewRequest(context.Background(), "GET", srv.URL)
+	client := siteClient(time.Second, true, "allowed.example")
+	req, err := egress.NewBrowserRequest(context.Background(), srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,8 +108,8 @@ func TestProxyEnvironmentIgnored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := egress.New(u.Hostname())
-	req, err := egress.NewRequest(context.Background(), "GET", srv.URL)
+	client := siteClient(time.Second, true, u.Hostname())
+	req, err := egress.NewBrowserRequest(context.Background(), srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,51 +120,6 @@ func TestProxyEnvironmentIgnored(t *testing.T) {
 	resp.Body.Close()
 }
 
-func TestUserAgentIsBlipVersion(t *testing.T) {
-	// NewRequest is the instance-facing builder: search, doctor and the
-	// instance readiness poll all call it, so it carries blip's own UA
-	// and no accept headers (DESIGN §7). Read requests are built for the
-	// browser-shaping contract and their header set is pinned on the wire
-	// in internal/read.
-	rec := &recorder{}
-	srv := httptest.NewServer(rec)
-	defer srv.Close()
-
-	u, err := url.Parse(srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := egress.New(u.Hostname())
-	req, err := egress.NewRequest(context.Background(), "GET", srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if got, _ := rec.ua.Load().(string); got != "blip/"+build.Version {
-		t.Fatalf("User-Agent %q, want %q", got, "blip/"+build.Version)
-	}
-	// Nothing else blip-shaped: an instance-facing request must not
-	// arrive browser-shaped.
-	h, _ := rec.headers.Load().(http.Header)
-	for _, name := range []string{
-		"Accept",
-		"Accept-Language",
-		"Sec-Fetch-Dest",
-		"Sec-Fetch-Mode",
-		"Sec-Fetch-Site",
-		"Sec-Fetch-User",
-		"Upgrade-Insecure-Requests",
-	} {
-		if got := h.Get(name); got != "" {
-			t.Fatalf("an instance-facing request must not carry %s, got %q", name, got)
-		}
-	}
-}
-
 // Cases pinned by review 0011 for the task 3 diff.
 
 func TestRedirectHopOutsideRuleRefused(t *testing.T) {
@@ -173,11 +128,11 @@ func TestRedirectHopOutsideRuleRefused(t *testing.T) {
 	}))
 	defer in.Close()
 
-	req, err := egress.NewRequest(context.Background(), "GET", in.URL)
+	req, err := egress.NewBrowserRequest(context.Background(), in.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := egress.New("127.0.0.1")
+	client := siteClient(time.Second, true, "127.0.0.1")
 	_, doErr := client.Do(req)
 	if doErr == nil {
 		t.Fatal("a redirect hop outside the rule must fail")
@@ -201,11 +156,11 @@ func TestEmptyRuleRefusesEverything(t *testing.T) {
 	rec := &recorder{}
 	srv := httptest.NewServer(rec)
 	defer srv.Close()
-	req, err := egress.NewRequest(context.Background(), "GET", srv.URL)
+	req, err := egress.NewBrowserRequest(context.Background(), srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := egress.New() // no hosts: nothing may be dialled
+	client := siteClient(time.Second, true) // no hosts: nothing may be dialled
 	if _, doErr := client.Do(req); doErr == nil {
 		t.Fatal("a client with an empty rule must refuse every request")
 	}
@@ -310,8 +265,8 @@ func TestSiteClientRefusesLoopbackWithoutAllow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := egress.NewSiteWithTimeout(time.Second, 5*time.Second, false, u.Hostname())
-	req, err := egress.NewRequest(context.Background(), "GET", srv.URL)
+	client := siteClient(time.Second, false, u.Hostname())
+	req, err := egress.NewBrowserRequest(context.Background(), srv.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,8 +293,8 @@ func TestSiteClientRefusesPrivateByNamePostResolution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := egress.NewSiteWithTimeout(time.Second, 5*time.Second, false, "localhost")
-	req, err := egress.NewRequest(context.Background(), "GET", "http://localhost:"+u.Port()+"/")
+	client := siteClient(time.Second, false, "localhost")
+	req, err := egress.NewBrowserRequest(context.Background(), "http://localhost:"+u.Port()+"/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,8 +319,8 @@ func TestSiteClientAllowsPrivateWhenAllowed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := egress.NewSiteWithTimeout(time.Second, 5*time.Second, true, "localhost")
-	req, err := egress.NewRequest(context.Background(), "GET", "http://localhost:"+u.Port()+"/")
+	client := siteClient(time.Second, true, "localhost")
+	req, err := egress.NewBrowserRequest(context.Background(), "http://localhost:"+u.Port()+"/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,8 +347,8 @@ func TestSiteClientRefusesUnspecifiedWithoutAllow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := egress.NewSiteWithTimeout(time.Second, 5*time.Second, false, "0.0.0.0")
-	req, err := egress.NewRequest(context.Background(), "GET", "http://0.0.0.0:"+u.Port()+"/")
+	client := siteClient(time.Second, false, "0.0.0.0")
+	req, err := egress.NewBrowserRequest(context.Background(), "http://0.0.0.0:"+u.Port()+"/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -419,8 +374,8 @@ func TestSiteClientRefusesUnspecifiedIPv6(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := egress.NewSiteWithTimeout(time.Second, 5*time.Second, false, "::")
-	req, err := egress.NewRequest(context.Background(), "GET", "http://[::]:"+u.Port()+"/")
+	client := siteClient(time.Second, false, "::")
+	req, err := egress.NewBrowserRequest(context.Background(), "http://[::]:"+u.Port()+"/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,8 +414,8 @@ func TestSiteClientRefusesPinnedNonPublicSet(t *testing.T) {
 		"192.168.1.1",
 	} {
 		t.Run(host, func(t *testing.T) {
-			client := egress.NewSiteWithTimeout(250*time.Millisecond, 5*time.Second, false, host)
-			req, err := egress.NewRequest(context.Background(), "GET", "http://"+host+"/")
+			client := siteClient(250*time.Millisecond, false, host)
+			req, err := egress.NewBrowserRequest(context.Background(), "http://"+host+"/")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -488,8 +443,8 @@ func TestSiteClientRefusesPinnedSetEdges(t *testing.T) {
 		"255.255.255.255", // broadcast, inside 240/4
 	} {
 		t.Run(host, func(t *testing.T) {
-			client := egress.NewSiteWithTimeout(250*time.Millisecond, 5*time.Second, false, host)
-			req, err := egress.NewRequest(context.Background(), "GET", "http://"+host+"/")
+			client := siteClient(250*time.Millisecond, false, host)
+			req, err := egress.NewBrowserRequest(context.Background(), "http://"+host+"/")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -507,8 +462,8 @@ func TestSiteClientRefusesPinnedSetEdges(t *testing.T) {
 func TestSiteClientRefusesIPv4MappedLoopback(t *testing.T) {
 	// The IPv4-mapped form must be unmapped before the check: this is a
 	// green-today guard pin.
-	client := egress.NewSiteWithTimeout(time.Second, 5*time.Second, false, "::ffff:127.0.0.1")
-	req, err := egress.NewRequest(context.Background(), "GET", "http://[::ffff:127.0.0.1]/")
+	client := siteClient(time.Second, false, "::ffff:127.0.0.1")
+	req, err := egress.NewBrowserRequest(context.Background(), "http://[::ffff:127.0.0.1]/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,8 +481,8 @@ func TestSiteClientRefusesIPv4MappedCGNAT(t *testing.T) {
 	// address and then refused by the same block rule. Green-today guard
 	// on unmap-then-CGNAT composition; the plain form is pinned above.
 	const host = "::ffff:100.100.100.200"
-	client := egress.NewSiteWithTimeout(time.Second, 5*time.Second, false, host)
-	req, err := egress.NewRequest(context.Background(), "GET", "http://["+host+"]/")
+	client := siteClient(time.Second, false, host)
+	req, err := egress.NewBrowserRequest(context.Background(), "http://["+host+"]/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,8 +501,8 @@ func TestSiteClientDoesNotRefuseGlobalUnicast(t *testing.T) {
 	// failure rather than a private-address refusal. Green-today guard.
 	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
 	defer cancel()
-	client := egress.NewSiteWithTimeout(200*time.Millisecond, 5*time.Second, false, "192.0.2.1")
-	req, err := egress.NewRequest(ctx, "GET", "http://192.0.2.1/")
+	client := siteClient(200*time.Millisecond, false, "192.0.2.1")
+	req, err := egress.NewBrowserRequest(ctx, "http://192.0.2.1/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -572,8 +527,8 @@ func TestSiteClientDoesNotRefusePinnedSetOutsideEdges(t *testing.T) {
 		t.Run(host, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
 			defer cancel()
-			client := egress.NewSiteWithTimeout(200*time.Millisecond, 5*time.Second, false, host)
-			req, err := egress.NewRequest(ctx, "GET", "http://"+host+"/")
+			client := siteClient(200*time.Millisecond, false, host)
+			req, err := egress.NewBrowserRequest(ctx, "http://"+host+"/")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -596,8 +551,8 @@ func TestSiteClientAllowPrivatePermitsPinnedSet(t *testing.T) {
 	raw := "http://" + host + "/"
 
 	t.Run("without-allow", func(t *testing.T) {
-		client := egress.NewSiteWithTimeout(250*time.Millisecond, 5*time.Second, false, host)
-		req, err := egress.NewRequest(context.Background(), "GET", raw)
+		client := siteClient(250*time.Millisecond, false, host)
+		req, err := egress.NewBrowserRequest(context.Background(), raw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -613,8 +568,8 @@ func TestSiteClientAllowPrivatePermitsPinnedSet(t *testing.T) {
 	t.Run("with-allow", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
 		defer cancel()
-		client := egress.NewSiteWithTimeout(200*time.Millisecond, 5*time.Second, true, host)
-		req, err := egress.NewRequest(ctx, "GET", raw)
+		client := siteClient(200*time.Millisecond, true, host)
+		req, err := egress.NewBrowserRequest(ctx, raw)
 		if err != nil {
 			t.Fatal(err)
 		}
