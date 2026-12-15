@@ -35,74 +35,6 @@ recorded at `095a0bc`.
 | M24 | Local search validation and SOCKS5 pool failover | Reject `site:` before proxy resolution; rotate a winning pool for `search` and `read` on network failures, SOCKS rejections, TLS verification failures, and any detected external error — terminal HTTP statuses, challenges, unexpected redirects, and unusable search pages; expose `proxy_url` and rotation counts on stdout payloads ([job 0443](work/0443-site-and-proxy-failover.architect/job.md)) | done |
 | M25 | Pool failover repair and IDNA advisory | Enforce M24's transfer, read replay and endpoint deduplication rules; upgrade x/net to fix GO-2026-7051 ([job 0449](work/0449-pool-failover-contract.architect/job.md)) | done |
 
-## M23 — Direct DuckDuckGo Lite
-
-Search has one fixed destination and no fallback. It returns up to ten
-usable results as JSON and is direct without configuration. `search` and
-`read` share `BLIP_PROXY` and `BLIP_PROXIES`, with per-command flag
-overrides. `--no-proxy` forces the no-SOCKS route without changing host
-routing or the VPN. Use `search -` for stdin, matching `read -`. There is no
-compatibility surface or automatic teardown of old resources. A small search replaces
-`doctor` as the live check. The known IDNA advisory below still applies to
-existing read destination rules and remains outside M23.
-
-Job 0430 has two tasks: (1) cut over to direct Lite search, share read's
-existing Chrome-shaped request and guarded transport, remove the managed
-stack, and simplify install; (2) add search SOCKS routing and shared proxy
-defaults. Both use `task check` and controlled regression cases. Task 1
-proves direct search, the reduced empty-page fixture and an install that
-does not invoke the old binary, without live provider traffic. Local SOCKS
-tests are mandatory in Task 2. At Task 2 and milestone close, try direct once
-and sample up to three distinct proxies if `./proxies.txt` exists; otherwise
-record the proxy skip. Recognized upstream challenges alone make the smoke
-inconclusive, not blocking, if the controlled cases and gate pass. See job
-0430 for exact acceptance.
-
-Under job 0426, Task 1 stopped before implementation: the direct organic sample returned
-10 usable results (HTTP/2 200), but the approved no-results sample returned
-an HTTP/2 202 challenge, not no-results HTML. See the [architect log](work/0426-direct-ddg.architect/log.md)
-and runner evidence on `task/0427-ddg-cutover` at `e916861`.
-[Successor 0428](work/0428-ddg-saved-empty.architect/job.md) made one
-additional direct no-results request. It also returned an HTTP/2 202
-challenge, not empty-page HTML. No code landed. See the [architect log](work/0428-ddg-saved-empty.architect/log.md)
-and runner evidence on `task/0429-ddg-cutover` at `10f1fa6`.
-
-## M24 — Local search validation and SOCKS5 pool failover
-
-Reject the `site:` operator locally and document it in search help. A winning
-SOCKS5 pool allows one random initial choice and up to three distinct random
-alternates per invocation, shared by every qualifying failure. Retry the
-failed GET after a network failure reaching the proxy or making the request
-through it, an explicit SOCKS CONNECT rejection, a TLS verification failure,
-or any detected external error with a chance a different exit changes the
-answer: terminal HTTP error statuses (including the search HTTP 202
-challenge), search's unexpected redirects from the fixed origin, and any
-200 search cannot use, recognized challenge form or unrecognized markup
-alike — retrying an upstream markup change is accepted as a bounded cost.
-Route-independent local refusals — the site rule, the private-address
-guard, redirect refusals and local target DNS failures — stay terminal,
-as do size bounds, unsupported content types, and extraction outcomes.
-Both payloads expose debug routing: search's envelope gains `proxy_url`
-like read's entries, and both commands add an always-present
-`proxy_rotations` count; stderr error bodies stay unchanged. No direct
-fallback or replay of earlier read hops. The [job](work/0443-site-and-proxy-failover.architect/job.md) defines
-controlled acceptance without live provider traffic.
-
-## M25 — Pool failover repair and IDNA advisory
-
-[Job 0449](work/0449-pool-failover-contract.architect/job.md) repairs three
-reproduced deviations from M24: gzip decoding failure without a wire
-interruption must not rotate, read must surface a failed GET to the pool
-before a same-endpoint HTTP replay, and IPv4-mapped aliases must not spend
-an extra attempt. The existing rotation and destination rules stand.
-
-**GO-2026-7051 fixed by x/net v0.64.0.**
-[Runner 0416](work/0416-managed-search-proxies.runner/log.md) first recorded
-the reachable call from `egress.normaliseHost` to `idna.Profile.ToASCII`;
-the M24 close `9346718` still reported it. The M25 closing scan on
-`079a83b` exited 0 with no findings, and the project gate and isolated CLI
-checks preserved the existing hostname, site-rule and routing behavior.
-See the [closing log](work/0449-pool-failover-contract.architect/log.md).
 
 ## Open Issues
 
@@ -539,3 +471,72 @@ normal rootless dev-VM state; final teardown left the instance down. The
 [M17 teardown finding](work/0384-explore-pull-on-create.tester/log.md)
 did not establish ownership of historical orphaned volume directories;
 M21 does not delete them.
+
+## M23 — Direct DuckDuckGo Lite
+
+Search has one fixed destination and no fallback. It returns up to ten
+usable results as JSON and is direct without configuration. `search` and
+`read` share `BLIP_PROXY` and `BLIP_PROXIES`, with per-command flag
+overrides. `--no-proxy` forces the no-SOCKS route without changing host
+routing or the VPN. Use `search -` for stdin, matching `read -`. There is no
+compatibility surface or automatic teardown of old resources. A small search replaces
+`doctor` as the live check. The known IDNA advisory below still applies to
+existing read destination rules and remains outside M23.
+
+Job 0430 has two tasks: (1) cut over to direct Lite search, share read's
+existing Chrome-shaped request and guarded transport, remove the managed
+stack, and simplify install; (2) add search SOCKS routing and shared proxy
+defaults. Both use `task check` and controlled regression cases. Task 1
+proves direct search, the reduced empty-page fixture and an install that
+does not invoke the old binary, without live provider traffic. Local SOCKS
+tests are mandatory in Task 2. At Task 2 and milestone close, try direct once
+and sample up to three distinct proxies if `./proxies.txt` exists; otherwise
+record the proxy skip. Recognized upstream challenges alone make the smoke
+inconclusive, not blocking, if the controlled cases and gate pass. See job
+0430 for exact acceptance.
+
+Under job 0426, Task 1 stopped before implementation: the direct organic sample returned
+10 usable results (HTTP/2 200), but the approved no-results sample returned
+an HTTP/2 202 challenge, not no-results HTML. See the [architect log](work/0426-direct-ddg.architect/log.md)
+and runner evidence on `task/0427-ddg-cutover` at `e916861`.
+[Successor 0428](work/0428-ddg-saved-empty.architect/job.md) made one
+additional direct no-results request. It also returned an HTTP/2 202
+challenge, not empty-page HTML. No code landed. See the [architect log](work/0428-ddg-saved-empty.architect/log.md)
+and runner evidence on `task/0429-ddg-cutover` at `10f1fa6`.
+
+## M24 — Local search validation and SOCKS5 pool failover
+
+Reject the `site:` operator locally and document it in search help. A winning
+SOCKS5 pool allows one random initial choice and up to three distinct random
+alternates per invocation, shared by every qualifying failure. Retry the
+failed GET after a network failure reaching the proxy or making the request
+through it, an explicit SOCKS CONNECT rejection, a TLS verification failure,
+or any detected external error with a chance a different exit changes the
+answer: terminal HTTP error statuses (including the search HTTP 202
+challenge), search's unexpected redirects from the fixed origin, and any
+200 search cannot use, recognized challenge form or unrecognized markup
+alike — retrying an upstream markup change is accepted as a bounded cost.
+Route-independent local refusals — the site rule, the private-address
+guard, redirect refusals and local target DNS failures — stay terminal,
+as do size bounds, unsupported content types, and extraction outcomes.
+Both payloads expose debug routing: search's envelope gains `proxy_url`
+like read's entries, and both commands add an always-present
+`proxy_rotations` count; stderr error bodies stay unchanged. No direct
+fallback or replay of earlier read hops. The [job](work/0443-site-and-proxy-failover.architect/job.md) defines
+controlled acceptance without live provider traffic.
+
+## M25 — Pool failover repair and IDNA advisory
+
+[Job 0449](work/0449-pool-failover-contract.architect/job.md) repairs three
+reproduced deviations from M24: gzip decoding failure without a wire
+interruption must not rotate, read must surface a failed GET to the pool
+before a same-endpoint HTTP replay, and IPv4-mapped aliases must not spend
+an extra attempt. The existing rotation and destination rules stand.
+
+**GO-2026-7051 fixed by x/net v0.64.0.**
+[Runner 0416](work/0416-managed-search-proxies.runner/log.md) first recorded
+the reachable call from `egress.normaliseHost` to `idna.Profile.ToASCII`;
+the M24 close `9346718` still reported it. The M25 closing scan on
+`079a83b` exited 0 with no findings, and the project gate and isolated CLI
+checks preserved the existing hostname, site-rule and routing behavior.
+See the [closing log](work/0449-pool-failover-contract.architect/log.md).
