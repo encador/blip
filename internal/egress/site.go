@@ -1,13 +1,15 @@
-// Site rule and private-address guard for `read` (DESIGN §7, §11.3).
+// Read's site rule and the shared guarded transports (DESIGN §7, §11).
 
 package egress
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -23,6 +25,120 @@ import (
 // resolved to a non-public address in the pinned refused set (DESIGN §11.3)
 // and the call did not allow private targets.
 var ErrPrivate = errors.New("egress: private address refused")
+
+// ErrTargetDNS marks a failure to resolve the request target locally: no
+// name resolution produced a usable address. A local target resolution
+// failure is route-independent — every proxy endpoint repeats it — so it
+// is terminal for the invocation and never rotates a pool (DESIGN §§6/7).
+var ErrTargetDNS = errors.New("egress: target name could not be resolved locally")
+
+// ErrOutsideRule marks the destination allowlist's refusal: the host the
+// transport was asked to dial is outside the call's rule. Another
+// endpoint would repeat the same refusal, so it never rotates.
+var ErrOutsideRule = errors.New("egress: host is outside the rule")
+
+// ErrScopedTarget marks a target carrying an IPv6 zone: SOCKS5 cannot
+// represent one, and stripping it would send a different destination. A
+// property of the target, it never rotates.
+var ErrScopedTarget = errors.New("egress: SOCKS5 cannot dial a scoped address")
+
+// RotateFailure reports whether err is a transport failure a different
+// SOCKS5 endpoint could realistically solve (DESIGN §§4/6/7): reaching the
+// proxy — its address resolution or connection, SOCKS negotiation, an
+// explicit CONNECT rejection — or moving bytes through it, including TLS
+// verification failures, premature closes, resets and timeouts.
+// Route-independent local refusals — the private-address guard, the
+// destination rule, local target resolution, a scoped target — are
+// terminal. The failure is classified where it happens, by the sentinels
+// above; the final error kind or message text is never consulted. Callers
+// check their own budget and cancellation before advancing.
+func RotateFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	// Route-independent local refusals, marked where they are decided.
+	if errors.Is(err, ErrPrivate) || errors.Is(err, ErrOutsideRule) ||
+		errors.Is(err, ErrTargetDNS) || errors.Is(err, ErrScopedTarget) {
+		return false
+	}
+	// Everything else the transport reports is external: the proxy's own
+	// address resolution or connection, SOCKS negotiation and CONNECT
+	// rejection, TLS verification and TLS I/O, premature closes, resets,
+	// timeouts and framing — each measured to arrive as a plain wrapped
+	// error, a *net.OpError, an EOF-shaped error or a
+	// *tls.CertificateVerificationError. The caller checks its budget and
+	// cancellation before advancing on this verdict.
+	return true
+}
+
+// BodyInterrupted reports whether a response-body read error is an
+// identified network interruption (DESIGN §§6/7): a connection closed,
+// reset or timed out during transfer. It accepts only affirmative transport
+// evidence — an incomplete framed body (io.ErrUnexpectedEOF) or a *net.Error.
+// Decoding failures and unknown errors are terminal, never retried.
+func BodyInterrupted(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
+// bodyTracker records the first error returned by the framed HTTP body layer.
+// Keeping the layer's own error separate from a decoder error lets callers
+// attribute an interruption to the framed transfer before gzip instead of
+// matching a merged error value either layer can produce.
+type bodyTracker struct {
+	r   io.Reader
+	err error
+}
+
+func (b *bodyTracker) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err != nil && b.err == nil {
+		b.err = err
+	}
+	return n, err
+}
+
+// ReadResponseBody reads at most limit+1 decoded bytes from resp.Body. When
+// framedGzip is true the caller explicitly requested gzip, so the transport
+// left any Content-Encoding: gzip stream in the framed HTTP body; this
+// streams the body through compress/gzip and reports interrupted only for
+// affirmative transport evidence recorded at the framed boundary before the
+// decoder. Decoder failures and unknown errors are terminal. When framedGzip
+// is false the transport's normal transparent gzip decoding and body
+// classification helper applies.
+func ReadResponseBody(resp *http.Response, limit int64, framedGzip bool) (body []byte, interrupted bool, err error) {
+	if !framedGzip {
+		body, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		if err != nil {
+			return nil, BodyInterrupted(err), err
+		}
+		return body, false, nil
+	}
+	framed := &bodyTracker{r: resp.Body}
+	var reader io.Reader = framed
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		zr, zerr := gzip.NewReader(framed)
+		if zerr != nil {
+			if errors.Is(zerr, io.EOF) {
+				return []byte{}, false, nil
+			}
+			return nil, BodyInterrupted(framed.err), zerr
+		}
+		defer zr.Close()
+		reader = zr
+	}
+	body, err = io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, BodyInterrupted(framed.err), err
+	}
+	return body, false, nil
+}
 
 // SiteRule derives the read allowlist from the hosts the caller named
 // (DESIGN §7/§11.3): an IP literal is allowed by exact host; a name-host
@@ -69,35 +185,43 @@ func registrableDomain(host string) (string, bool) {
 	return domain, true
 }
 
-// NewSiteWithTimeout is NewWithTimeout's shape with the read site rule and
-// the private-address guard instead of the exact rule, except that it sets
-// no client Timeout of its own (the client's Timeout stays 0): total is
-// accepted only for the shared signature and is unused, because the
-// whole-chain budget is the caller's context. The guard runs
-// post-resolution (a hostname may resolve privately) on every dial;
-// allowPrivate skips it.
-func NewSiteWithTimeout(dial, _ time.Duration, allowPrivate bool, hosts ...string) *http.Client {
-	return &http.Client{Transport: newSiteTransport(siteDialer(dial, allowPrivate), nil, false, hosts...)}
-}
-
-// NewSiteWithTLSRoot is NewSiteWithTimeout with custom TLS roots
-// (nil = system roots). Test seam so https behaviour can be pinned against
-// self-signed httptest servers.
-func NewSiteWithTLSRoot(dial, _ time.Duration, rootCAs *x509.CertPool, allowPrivate bool, hosts ...string) *http.Client {
-	return &http.Client{Transport: newSiteTransport(siteDialer(dial, allowPrivate), rootCAs, true, hosts...)}
-}
-
-func siteDialer(dial time.Duration, allowPrivate bool) *net.Dialer {
+// NewDirectTransport applies the caller's authority rule and checks resolved
+// addresses before connecting. Nil roots means the system TLS trust store.
+// The caller's context sets any budget beyond the DNS/TCP connect timeout.
+func NewDirectTransport(dial time.Duration, allowPrivate bool, roots *x509.CertPool, allows func(host, port string) bool) *http.Transport {
 	dialer := &net.Dialer{Timeout: dial}
 	if !allowPrivate {
 		dialer.Control = guardPrivate
 	}
-	return dialer
+	return newTransport(dialer, roots, allows)
 }
 
-// NewSiteWithSOCKS5 uses one explicit proxy address (host:port) and system
-// TLS roots. Only destination addresses are subject to the site's IP guard.
-func NewSiteWithSOCKS5(dial time.Duration, allowPrivate bool, proxyAddr string, hosts ...string) (*http.Client, error) {
+// NewSOCKSTransport uses one explicit proxy address (host:port) and system
+// TLS roots. Only destination addresses are subject to the IP guard.
+func NewSOCKSTransport(dial time.Duration, allowPrivate bool, proxyAddr string, allows func(host, port string) bool) (http.RoundTripper, error) {
+	transport, err := newSOCKSTransport(proxyAddr, socksTargetDialer{timeout: dial, allowPrivate: allowPrivate}, allows)
+	if err != nil {
+		return nil, err
+	}
+	return socksTransport{transport}, nil
+}
+
+// NewSOCKSConnTransport is for NewClientConn, which passes the caller's
+// context directly to the dialer. It rejects private targets and makes only
+// one SOCKS connection attempt, even when DNS returns multiple addresses.
+func NewSOCKSConnTransport(dial time.Duration, proxyAddr string, allows func(host, port string) bool) (*http.Transport, error) {
+	return newSOCKSTransport(proxyAddr, socksTargetDialer{timeout: dial, singleAttempt: true}, allows)
+}
+
+// NewSOCKSConnTransportForTarget is the NewClientConn transport for a call
+// that applies its own private-address rule and iterates every resolved
+// target address, matching read's ordinary SOCKS transport while keeping one
+// SOCKS connection per attempt.
+func NewSOCKSConnTransportForTarget(dial time.Duration, allowPrivate bool, proxyAddr string, allows func(host, port string) bool) (*http.Transport, error) {
+	return newSOCKSTransport(proxyAddr, socksTargetDialer{timeout: dial, allowPrivate: allowPrivate}, allows)
+}
+
+func newSOCKSTransport(proxyAddr string, target socksTargetDialer, allows func(host, port string) bool) (*http.Transport, error) {
 	dialer, err := proxy.SOCKS5("tcp", proxyAddr, nil, nil)
 	if err != nil {
 		return nil, errors.New("egress: cannot configure SOCKS5 dialer")
@@ -106,8 +230,8 @@ func NewSiteWithSOCKS5(dial time.Duration, allowPrivate bool, proxyAddr string, 
 	if !ok {
 		return nil, errors.New("egress: SOCKS5 dialer does not support context")
 	}
-	transport := newSiteTransport(socksTargetDialer{socks, dial, allowPrivate}, nil, false, hosts...)
-	return &http.Client{Transport: socksTransport{transport}}, nil
+	target.proxy = socks
+	return newTransport(target, nil, allows), nil
 }
 
 // net/http detaches its dial context from the request so a dial may be
@@ -123,9 +247,10 @@ func (t socksTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 type socksTargetDialer struct {
-	proxy        proxy.ContextDialer
-	timeout      time.Duration
-	allowPrivate bool
+	proxy         proxy.ContextDialer
+	timeout       time.Duration
+	allowPrivate  bool
+	singleAttempt bool
 }
 
 func (d socksTargetDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -144,7 +269,10 @@ func (d socksTargetDialer) DialContext(ctx context.Context, network, addr string
 	}
 	ips, err := net.DefaultResolver.LookupNetIP(budget, "ip", host)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrTargetDNS, err)
+	}
+	if len(ips) == 0 {
+		return nil, ErrTargetDNS
 	}
 	var refused bool
 	var failed error
@@ -157,15 +285,15 @@ func (d socksTargetDialer) DialContext(ctx context.Context, network, addr string
 		// SOCKS5 cannot represent IPv6 zones. Passing one as a domain or
 		// removing it would send a different destination to the proxy.
 		if ip.Zone() != "" {
-			failed = errors.New("egress: SOCKS5 cannot dial a scoped address")
+			failed = ErrScopedTarget
 			continue
 		}
 		if err := budget.Err(); err != nil {
 			return nil, err
 		}
 		conn, err := d.proxy.DialContext(budget, network, net.JoinHostPort(ip.String(), port))
-		if err == nil {
-			return conn, nil
+		if err == nil || d.singleAttempt {
+			return conn, err
 		}
 		failed = err
 	}
@@ -175,14 +303,12 @@ func (d socksTargetDialer) DialContext(ctx context.Context, network, addr string
 	if refused {
 		return nil, ErrPrivate
 	}
-	return nil, errors.New("egress: no destination addresses")
+	return nil, ErrTargetDNS
 }
 
-// newSiteTransport installs the same site check and transport in both modes.
-// The caller's context owns the chain timeout, not the client.
-func newSiteTransport(dialer proxy.ContextDialer, rootCAs *x509.CertPool, setRoots bool, hosts ...string) *http.Transport {
-	rule := SiteRule(hosts...)
-	transport := &http.Transport{
+// newTransport shares the browser transport mechanics, not authority policy.
+func newTransport(dialer proxy.ContextDialer, roots *x509.CertPool, allows func(host, port string) bool) *http.Transport {
+	return &http.Transport{
 		// HTTP/2 is part of the measured browser shape (DESIGN §7):
 		// a custom dialer otherwise leaves the transport on HTTP/1.1.
 		ForceAttemptHTTP2: true,
@@ -193,17 +319,13 @@ func newSiteTransport(dialer proxy.ContextDialer, rootCAs *x509.CertPool, setRoo
 			if err != nil {
 				return nil, fmt.Errorf("egress: bad dial address %q: %w", addr, err)
 			}
-			if !rule.Allows(host) {
-				return nil, fmt.Errorf("egress: host %q is outside the rule", host)
+			if !allows(host, port) {
+				return nil, fmt.Errorf("egress: host %q is outside the rule: %w", host, ErrOutsideRule)
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
+			return dialer.DialContext(ctx, network, addr)
 		},
+		TLSClientConfig: &tls.Config{RootCAs: roots},
 	}
-	if setRoots {
-		// RootCAs nil is the system pool, so the seam is always installed.
-		transport.TLSClientConfig = &tls.Config{RootCAs: rootCAs}
-	}
-	return transport
 }
 
 // guardPrivate is the net.Dialer.Control hook: it sees the address after

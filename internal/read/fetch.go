@@ -10,12 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+
+	"golang.org/x/net/idna"
 
 	"github.com/encador/blip/internal/egress"
 )
@@ -56,52 +59,57 @@ func (e *Error) Error() string { return e.Code + ": " + e.Message }
 
 // FetchResult is one successful fetch: the URL after following
 // policy-allowed redirect hops, the final status, the response
-// Content-Type and the body (bounded by the 5 MiB cap).
+// Content-Type and the body (bounded by the 5 MiB cap). ProxyURL and
+// Rotations are the entry's debug routing (DESIGN §7): the endpoint
+// selected when the fetch ended and the pool advances during it. On a
+// fetch error the returned result carries only those two fields.
 type FetchResult struct {
 	FinalURL    string
 	Status      int
 	ContentType string
 	Body        []byte
+	ProxyURL    string
+	Rotations   int
 }
 
 // Fetcher applies one call's egress rule: the sites of every URL the
 // caller named, plus redirect hops within those sites. It is built once
-// per `read` invocation.
+// per `read` invocation and carries that invocation's ordered route: the
+// current endpoint serves every hop until a qualifying failure advances
+// the pool (DESIGN §7).
 type Fetcher struct {
-	rule   egress.Rule
-	client *http.Client
+	rule           egress.Rule
+	client         *http.Client
+	transports     []http.RoundTripper
+	connTransports []*http.Transport
+	endpoints      []string
+	idx            int
 }
 
-// NewFetcher builds the fetcher for one call. namedURLs are every URL the
-// caller named in that call; a malformed named URL (not a parseable
+// NewFetcher builds the fetcher for one direct call. namedURLs are every
+// URL the caller named in that call; a malformed named URL (not a parseable
 // http(s) URL with a non-empty host) is an error, not a skip.
 func NewFetcher(allowPrivate bool, namedURLs ...string) (*Fetcher, error) {
-	return newFetcher(nil, false, allowPrivate, "", namedURLs)
+	return newFetcher(nil, allowPrivate, nil, namedURLs)
 }
 
-// NewFetcherWithProxy builds the fetcher for one call using a single
-// validated SOCKS5 endpoint URL, or direct if endpoint is empty. Both SOCKS5
-// schemes resolve targets locally.
-func NewFetcherWithProxy(allowPrivate bool, endpoint string, namedURLs ...string) (*Fetcher, error) {
-	if endpoint == "" {
-		return NewFetcher(allowPrivate, namedURLs...)
-	}
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Host == "" {
-		return nil, errors.New("read: invalid SOCKS5 endpoint")
-	}
-	return newFetcher(nil, false, allowPrivate, u.Host, namedURLs)
+// NewFetcherWithProxy builds the fetcher for one call using the ordered
+// route of validated SOCKS5 endpoint URLs: one entry is a single explicit
+// proxy, several are a pool's ordered selection, and an empty route is
+// direct. Both SOCKS5 schemes resolve targets locally.
+func NewFetcherWithProxy(allowPrivate bool, route []string, namedURLs ...string) (*Fetcher, error) {
+	return newFetcher(nil, allowPrivate, route, namedURLs)
 }
 
 // NewFetcherWithTLSRoot is NewFetcher with custom TLS roots (nil = system).
 // Test seam for self-signed httptest servers.
 func NewFetcherWithTLSRoot(rootCAs *x509.CertPool, allowPrivate bool, namedURLs ...string) (*Fetcher, error) {
-	return newFetcher(rootCAs, true, allowPrivate, "", namedURLs)
+	return newFetcher(rootCAs, allowPrivate, nil, namedURLs)
 }
 
 // newFetcher parses the named URLs, derives the call's site rule from their
-// hosts and builds the one client every fetch of the call shares.
-func newFetcher(rootCAs *x509.CertPool, useTLSRoot, allowPrivate bool, proxyAddr string, namedURLs []string) (*Fetcher, error) {
+// hosts and builds the ordered route every fetch of the call shares.
+func newFetcher(rootCAs *x509.CertPool, allowPrivate bool, route []string, namedURLs []string) (*Fetcher, error) {
 	hosts := make([]string, 0, len(namedURLs))
 	for i, raw := range namedURLs {
 		u, err := parseHTTPURL(raw)
@@ -113,26 +121,43 @@ func newFetcher(rootCAs *x509.CertPool, useTLSRoot, allowPrivate bool, proxyAddr
 		hosts = append(hosts, u.Hostname())
 	}
 
-	var client *http.Client
-	switch {
-	case proxyAddr != "":
-		var err error
-		client, err = egress.NewSiteWithSOCKS5(dialTimeout, allowPrivate, proxyAddr, hosts...)
-		if err != nil {
-			return nil, err
+	rule := egress.SiteRule(hosts...)
+	allows := func(host, _ string) bool { return rule.Allows(host) }
+	transports := make([]http.RoundTripper, 0, max(len(route), 1))
+	connTransports := make([]*http.Transport, 0, max(len(route), 1))
+	endpoints := make([]string, 0, max(len(route), 1))
+	if len(route) == 0 {
+		transports = append(transports, egress.NewDirectTransport(dialTimeout, allowPrivate, rootCAs, allows))
+		connTransports = append(connTransports, nil)
+		endpoints = append(endpoints, "")
+	} else {
+		for _, endpoint := range route {
+			u, err := url.Parse(endpoint)
+			if err != nil || u.Host == "" {
+				return nil, errors.New("read: invalid SOCKS5 endpoint")
+			}
+			transport, terr := egress.NewSOCKSTransport(dialTimeout, allowPrivate, u.Host, allows)
+			if terr != nil {
+				return nil, terr
+			}
+			var connTransport *http.Transport
+			if len(route) > 1 {
+				connTransport, terr = egress.NewSOCKSConnTransportForTarget(dialTimeout, allowPrivate, u.Host, allows)
+				if terr != nil {
+					return nil, terr
+				}
+			}
+			transports = append(transports, transport)
+			connTransports = append(connTransports, connTransport)
+			endpoints = append(endpoints, endpoint)
 		}
-	case useTLSRoot:
-		client = egress.NewSiteWithTLSRoot(dialTimeout, chainTimeout, rootCAs, allowPrivate, hosts...)
-	default:
-		client = egress.NewSiteWithTimeout(dialTimeout, chainTimeout, allowPrivate, hosts...)
 	}
-	// Redirects are followed by Fetch under the per-hop policy, never by
-	// the client (the search client's precedent).
-	client.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
+	client := &http.Client{
+		Transport: transports[0],
+		// Fetch follows redirects manually under the per-hop policy.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-
-	return &Fetcher{rule: egress.SiteRule(hosts...), client: client}, nil
+	return &Fetcher{rule: rule, client: client, transports: transports, connTransports: connTransports, endpoints: endpoints}, nil
 }
 
 // parseHTTPURL accepts only a parseable http(s) URL with a host.
@@ -153,40 +178,58 @@ func parseHTTPURL(raw string) (*url.URL, error) {
 // Fetch fetches one URL, following at most five redirect hops, each hop
 // within the named sites (exact IP literal or eTLD+1), http→https only,
 // Referer on same-origin hops only, the private-address guard on every
-// dial, the 5 MiB body cap.
+// dial, the 5 MiB body cap. The returned result carries the entry's route
+// metadata; on error only ProxyURL and Rotations are meaningful.
 func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error) {
 	u, err := parseHTTPURL(rawURL)
 	if err != nil {
 		// The input cannot be rendered safely, so no URL text is echoed.
-		return nil, &Error{Code: CodeUnreachable, Message: "unusable URL: it is not an http(s) URL with a host"}
+		return f.routeMeta(0), &Error{Code: CodeUnreachable, Message: "unusable URL: it is not an http(s) URL with a host"}
 	}
 
 	// One budget for the whole chain: the redirect hops are one fetch.
 	ctx, cancel := context.WithTimeout(ctx, chainTimeout)
 	defer cancel()
 
+	// rotations counts this entry's pool advances; the selected endpoint
+	// persists into later URLs, which inherit the remaining alternates
+	// (DESIGN §7).
+	rotations := 0
 	hops := 0
 	referer := ""
 	for {
 		req, err := egress.NewBrowserRequest(ctx, u.String())
 		if err != nil {
-			return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: the request could not be built", targetName(u))}
+			return f.routeMeta(rotations), &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: the request could not be built", targetName(u))}
 		}
 		if referer != "" {
 			req.Header.Set("Referer", referer)
 		}
+		hasAlternate := f.canAdvance()
+		if hasAlternate {
+			// Explicit gzip keeps the response framed so an interruption
+			// can be attributed to the framed body before decoding.
+			req.Header.Set("Accept-Encoding", "gzip")
+		}
 
-		resp, err := f.client.Do(req)
+		resp, err := f.doHop(req, hasAlternate)
 		if err != nil {
-			// The client parses Location before consulting CheckRedirect,
-			// so a malformed one surfaces here instead of below.
+			// A malformed Location header line surfaces as a transport
+			// error before any response exists, so classify it here.
 			if isBadLocationError(err) {
-				return nil, badLocationRefusal(u)
+				return f.routeMeta(rotations), badLocationRefusal(u)
 			}
 			if errors.Is(err, egress.ErrPrivate) {
-				return nil, &Error{Code: CodeBlockedTarget, Message: fmt.Sprintf("target %s is a private address", targetName(u))}
+				return f.routeMeta(rotations), &Error{Code: CodeBlockedTarget, Message: fmt.Sprintf("target %s is a private address", targetName(u))}
 			}
-			return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: the request failed", targetName(u))}
+			// A transport failure a different endpoint could realistically
+			// solve advances the pool and retries only this hop; local
+			// refusals and an expired budget stay terminal (DESIGN §7).
+			if f.canAdvance() && ctx.Err() == nil && egress.RotateFailure(err) {
+				rotations += f.advance()
+				continue
+			}
+			return f.routeMeta(rotations), &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: the request failed", targetName(u))}
 		}
 
 		location := resp.Header.Get("Location")
@@ -194,14 +237,14 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 			next, perr := u.Parse(location)
 			resp.Body.Close()
 			if perr != nil || next.Hostname() == "" {
-				return nil, badLocationRefusal(u)
+				return f.routeMeta(rotations), badLocationRefusal(u)
 			}
 			hops++
 			if hops > maxHops {
-				return nil, &Error{Code: CodeRedirectBlocked, Target: targetName(next), Message: fmt.Sprintf("refused hop %d to %s: at most %d redirects are followed", hops, targetName(next), maxHops)}
+				return f.routeMeta(rotations), &Error{Code: CodeRedirectBlocked, Target: targetName(next), Message: fmt.Sprintf("refused hop %d to %s: at most %d redirects are followed", hops, targetName(next), maxHops)}
 			}
 			if reason := f.refuseHop(u, next); reason != "" {
-				return nil, &Error{Code: CodeRedirectBlocked, Target: targetName(next), Message: reason}
+				return f.routeMeta(rotations), &Error{Code: CodeRedirectBlocked, Target: targetName(next), Message: reason}
 			}
 			referer = ""
 			if sameOrigin(u, next) {
@@ -216,23 +259,106 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 		// never buffered and the cap never applies to it.
 		if resp.StatusCode < 200 || resp.StatusCode > 299 {
 			resp.Body.Close()
-			return nil, &Error{Code: CodeHTTPError, Status: resp.StatusCode, Message: fmt.Sprintf("%s: status %d", targetName(u), resp.StatusCode)}
+			// A terminal HTTP answer is exit-dependent: the failed hop is
+			// retried through the next distinct endpoint while one remains
+			// and time is left; the last attempt's status is reported on
+			// exhaustion (DESIGN §7).
+			if f.canAdvance() && ctx.Err() == nil {
+				rotations += f.advance()
+				continue
+			}
+			return f.routeMeta(rotations), &Error{Code: CodeHTTPError, Status: resp.StatusCode, Message: fmt.Sprintf("%s: status %d", targetName(u), resp.StatusCode)}
 		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, bodyCap+1))
+		body, interrupted, err := egress.ReadResponseBody(resp, int64(bodyCap), hasAlternate)
 		resp.Body.Close()
 		if err != nil {
-			return nil, &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: the response body could not be read", targetName(u))}
+			// Only an identified network interruption advances: a decoding
+			// failure is a property of the answer (DESIGN §7).
+			if f.canAdvance() && ctx.Err() == nil && interrupted {
+				rotations += f.advance()
+				continue
+			}
+			return f.routeMeta(rotations), &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: the response body could not be read", targetName(u))}
 		}
 		if len(body) > bodyCap {
-			return nil, &Error{Code: CodeTooLarge, Message: fmt.Sprintf("%s: body exceeds %d bytes", targetName(u), bodyCap)}
+			return f.routeMeta(rotations), &Error{Code: CodeTooLarge, Message: fmt.Sprintf("%s: body exceeds %d bytes", targetName(u), bodyCap)}
 		}
 		return &FetchResult{
 			FinalURL:    finalURLName(u),
 			Status:      resp.StatusCode,
 			ContentType: resp.Header.Get("Content-Type"),
 			Body:        body,
+			ProxyURL:    f.endpoints[f.idx],
+			Rotations:   rotations,
 		}, nil
 	}
+}
+
+// doHop runs one request on the current endpoint. With an alternate
+// remaining it uses a single-exchange ClientConn (HTTP/1.1 and HTTP/2) so no
+// same-route replay can hide a failed exchange from the rotation loop; the
+// dedicated connection closes when the response body closes or before a
+// response is produced. Without an alternate the normal http.Client.Do path
+// is preserved.
+func (f *Fetcher) doHop(req *http.Request, hasAlternate bool) (*http.Response, error) {
+	if !hasAlternate || f.connTransports[f.idx] == nil {
+		return f.client.Do(req)
+	}
+	u := req.URL
+	if u.User != nil && req.Header.Get("Authorization") == "" {
+		password, _ := u.User.Password()
+		req.SetBasicAuth(u.User.Username(), password)
+	}
+	conn, err := f.connTransports[f.idx].NewClientConn(req.Context(), u.Scheme, net.JoinHostPort(dialHost(u), effectivePort(u)))
+	if err != nil {
+		return nil, err
+	}
+	resp, err := conn.RoundTrip(req)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if resp.Body == nil {
+		conn.Close()
+		return resp, nil
+	}
+	resp.Body = &connBody{ReadCloser: resp.Body, conn: conn}
+	return resp, nil
+}
+
+// connBody closes its dedicated ClientConn when the response body is closed.
+type connBody struct {
+	io.ReadCloser
+	conn *http.ClientConn
+}
+
+func (b *connBody) Close() error {
+	err := b.ReadCloser.Close()
+	if cerr := b.conn.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// routeMeta is the result that accompanies a fetch failure: only the
+// entry's route metadata is set, naming the endpoint selected when the
+// fetch ended and the pool advances during it (DESIGN §7).
+func (f *Fetcher) routeMeta(rotations int) *FetchResult {
+	return &FetchResult{ProxyURL: f.endpoints[f.idx], Rotations: rotations}
+}
+
+// canAdvance reports whether an untried distinct endpoint remains in the
+// invocation's route. Direct and single-proxy routes never advance.
+func (f *Fetcher) canAdvance() bool {
+	return f.idx+1 < len(f.transports)
+}
+
+// advance selects the next distinct endpoint for every later hop and URL
+// of the invocation and reports one pool advance.
+func (f *Fetcher) advance() int {
+	f.idx++
+	f.client.Transport = f.transports[f.idx]
+	return 1
 }
 
 // refuseHop applies the redirect policy to one hop before it is requested:
@@ -356,11 +482,17 @@ func badLocationRefusal(cur *url.URL) *Error {
 // other header breaks the response before any redirect exists to refuse, so
 // it stays the transport failure.
 func isBadLocationError(err error) bool {
-	var uerr *url.Error
-	if !errors.As(err, &uerr) || uerr.Err == nil {
+	if err == nil {
 		return false
 	}
-	msg := uerr.Err.Error()
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		if uerr.Err == nil {
+			return false
+		}
+		err = uerr.Err
+	}
+	msg := err.Error()
 	return strings.HasPrefix(msg, "failed to parse Location header ") || isMalformedLocationLine(msg)
 }
 
@@ -412,6 +544,32 @@ func sameOrigin(a, b *url.URL) bool {
 	return a.Scheme == b.Scheme &&
 		strings.EqualFold(a.Hostname(), b.Hostname()) &&
 		effectivePort(a) == effectivePort(b)
+}
+
+// dialHost returns the host name net/http uses for the canonical dial
+// address: an ASCII host is preserved as written, while a non-ASCII host is
+// mapped to its IDNA A-label, falling back to the original on conversion
+// error (net/http's canonicalAddr/idnaASCIIFromURL). The request URL itself
+// keeps its original spelling.
+func dialHost(u *url.URL) string {
+	host := u.Hostname()
+	if isASCII(host) {
+		return host
+	}
+	if ascii, err := idna.Lookup.ToASCII(host); err == nil {
+		return ascii
+	}
+	return host
+}
+
+// isASCII reports whether s contains only ASCII bytes.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // effectivePort returns the URL's explicit port or its scheme default.
