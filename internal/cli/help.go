@@ -89,15 +89,29 @@ Read flags:
   --max-chars int         character budget per URL (default 20000; 0 means the default)
   --outline               only the heading outline
   --section <id|heading>  one section by id or heading text; repeatable
-  --for <query>           rank passages against the query
   --links                 main-content links only
 ` + proxyFlagsHelp + `  --allow-private         permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)
 
-The view flags --outline, --section, --for and --links are mutually
-exclusive: any two truthy views in one call is exit 2. --max-chars composes
-with each of them. The budget is shared by content and the view's arrays
-(outline entries, section metadata and links, as applicable). Omission notices
-do not count against the budget and can put output over it.
+The three view flags --outline, --section and --links are mutually
+exclusive: any two truthy views in one call is exit 2, and explicitly false
+boolean flags select nothing. --max-chars composes with each of them as a
+per-URL rune budget (not a JSON size limit), 20000 by default and 0 selecting
+the default.
+
+Each view carries the common metadata and only its selected data keys: the
+default view returns content and chars from the full body cascade; --outline
+returns only outline, the whole-entry prefix by the existing entry weights;
+--section returns sections, content and chars, drawing only the selected
+section metadata first by entry weights and giving the body cascade the
+remainder; --links returns only links, the longest document-order whole-entry
+prefix weighed by text plus URL runes, with no clipping and no skip-ahead. An
+applicable array is [] when empty, never null or absent; an unselected data
+key is absent. Array-only views report omission only through truncated (true
+when nonempty data was cut or none fit, false when there was nothing to omit)
+and emit no marker prose. Body views count chars as the runes in emitted
+content, including markers; omission markers do not count against the budget
+and can put output over it. truncated is true exactly when selected data was
+cut or omitted by the cap.
 
 Multi-URL semantics: every URL is processed even if some fail. A failed URL
 is an entry pairing its url with an error object whose code and message keys

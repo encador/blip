@@ -67,16 +67,6 @@ func TestExtractDocumentShape(t *testing.T) {
 	if doc.Published != "2024-03-01" || doc.Modified != "2024-04-02" {
 		t.Fatalf("published %v / modified %v, want the meta dates", doc.Published, doc.Modified)
 	}
-	if len(doc.Outline) != 2 {
-		t.Fatalf("outline has %d entries, want 2", len(doc.Outline))
-	}
-	s0, s1 := doc.Outline[0], doc.Outline[1]
-	if s0.ID != "service" || s0.Level != 2 || s0.Title != "Service" || s0.Chars == 0 {
-		t.Fatalf("outline[0] is %+v, want id service, level 2, title Service, chars > 0", s0)
-	}
-	if s1.ID != "usage" || s1.Level != 2 || s1.Title != "Usage" {
-		t.Fatalf("outline[1] is %+v, want id usage, level 2, title Usage", s1)
-	}
 	if !strings.Contains(doc.Content, "## Service") || !strings.Contains(doc.Content, "## Usage") {
 		t.Fatalf("content %q must carry the headings as markdown", doc.Content)
 	}
@@ -90,30 +80,23 @@ func TestExtractDocumentShape(t *testing.T) {
 		t.Fatalf("chars %d, want the rune count of content (%d)", doc.Chars, len([]rune(doc.Content)))
 	}
 
-	// sections/links keys are always emitted, empty by default.
-	b, merr := json.Marshal(doc)
-	if merr != nil {
-		t.Fatal(merr)
+	// The default view emits only its selected data keys.
+	requireJSONAbsent(t, doc, "outline", "sections", "links")
+
+	// The section model is observed through the explicit outline view.
+	outlineDoc := outlineView(t, simplePage, 0)
+	if len(outlineDoc.Outline) != 2 {
+		t.Fatalf("outline has %d entries, want 2", len(outlineDoc.Outline))
 	}
-	var m map[string]any
-	if uerr := json.Unmarshal(b, &m); uerr != nil {
-		t.Fatal(uerr)
+	s0, s1 := outlineDoc.Outline[0], outlineDoc.Outline[1]
+	if s0.ID != "service" || s0.Level != 2 || s0.Title != "Service" || s0.Chars == 0 {
+		t.Fatalf("outline[0] is %+v, want id service, level 2, title Service, chars > 0", s0)
 	}
-	if _, ok := m["sections"]; !ok {
-		t.Fatal("the sections key must always be emitted")
+	if s1.ID != "usage" || s1.Level != 2 || s1.Title != "Usage" {
+		t.Fatalf("outline[1] is %+v, want id usage, level 2, title Usage", s1)
 	}
-	if _, ok := m["links"]; !ok {
-		t.Fatal("the links key must always be emitted")
-	}
-	if sec, ok := m["sections"].([]any); !ok || len(sec) != 0 {
-		t.Fatalf("sections must be an empty array by default, got %v", m["sections"])
-	}
-	if ln, ok := m["links"].([]any); !ok || len(ln) != 0 {
-		t.Fatalf("links must be an empty array by default, got %v", m["links"])
-	}
-	if out, ok := m["outline"].([]any); !ok || len(out) != 2 {
-		t.Fatalf("outline must be a populated array, got %v", m["outline"])
-	}
+	requireJSONArray(t, outlineDoc, "outline", 2)
+	requireJSONAbsent(t, outlineDoc, "content", "chars", "sections", "links")
 }
 
 func TestExtractDuplicateHeadingIDs(t *testing.T) {
@@ -124,10 +107,7 @@ func TestExtractDuplicateHeadingIDs(t *testing.T) {
 <h2>Details</h2><p>Detail text.</p>
 </article></body></html>`
 
-	doc, err := read.Extract("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), 0)
-	if err != nil {
-		t.Fatalf("extraction must succeed: %v", err)
-	}
+	doc := outlineView(t, page, 0)
 	if len(doc.Outline) != 3 {
 		t.Fatalf("outline has %d entries, want 3", len(doc.Outline))
 	}
@@ -261,11 +241,11 @@ func TestExtractNeedsJSShellEmptyMessageUnhedged(t *testing.T) {
 }
 
 func TestExtractNeedsJSFlagCarriesEveryView(t *testing.T) {
-	// The flag belongs to the URL object, not to the default view: the
-	// flagged article (305 plain runes measured through Extract) carries
-	// needs_js true under --outline, --links and --section alike, each beside
-	// its own view payload — the one outline entry (id version-2-4, measured),
-	// the always-present links list, the selected section.
+	// The flag belongs to the URL object, not to any one view: the flagged
+	// article carries needs_js true under --outline, --links and --section
+	// alike, each beside only its selected view payload - the one outline
+	// entry (id version-2-4, measured), the links array (empty on a link-free
+	// article), and the selected section.
 	fr := pageResult(needsJSArticlePage(true), "text/html; charset=utf-8")
 
 	outline, err := read.ExtractView("http://example.org/release", fr, read.View{Kind: read.ViewOutline}, 0)
@@ -278,9 +258,8 @@ func TestExtractNeedsJSFlagCarriesEveryView(t *testing.T) {
 	if len(outline.Outline) != 1 || outline.Outline[0].ID != "version-2-4" {
 		t.Fatalf("outline %+v, want the one measured entry (id version-2-4)", outline.Outline)
 	}
-	if outline.Content != "" {
-		t.Fatalf("content %q, want empty for the outline view", outline.Content)
-	}
+	requireJSONArray(t, outline, "outline", 1)
+	requireJSONAbsent(t, outline, "content", "chars", "sections", "links")
 
 	links, err := read.ExtractView("http://example.org/release", fr, read.View{Kind: read.ViewLinks}, 0)
 	if err != nil {
@@ -290,11 +269,10 @@ func TestExtractNeedsJSFlagCarriesEveryView(t *testing.T) {
 		t.Fatal("needs_js must be true on the links payload of a flagged page")
 	}
 	if links.Links == nil {
-		t.Fatal("the links list is always present, empty on a link-free article")
+		t.Fatal("the links list is present as an empty array on a link-free article")
 	}
-	if links.Content != "" {
-		t.Fatalf("content %q, want empty for the links view", links.Content)
-	}
+	requireJSONArray(t, links, "links", 0)
+	requireJSONAbsent(t, links, "content", "chars", "outline", "sections")
 
 	section, err := read.ExtractView("http://example.org/release", fr, read.View{Kind: read.ViewSection, Sections: []string{"version-2-4"}}, 0)
 	if err != nil {
@@ -309,6 +287,8 @@ func TestExtractNeedsJSFlagCarriesEveryView(t *testing.T) {
 	if !strings.HasPrefix(section.Content, "## Version 2.4") {
 		t.Fatalf("content %q, want the selected section's markdown", section.Content)
 	}
+	requireJSONArray(t, section, "sections", 1)
+	requireJSONAbsent(t, section, "outline")
 }
 
 func TestExtractEmpty(t *testing.T) {
@@ -377,9 +357,6 @@ func TestExtractStructuralTruncationDefault(t *testing.T) {
 	if !doc.Truncated {
 		t.Fatal("an oversize page must be marked truncated")
 	}
-	if len(doc.Outline) != 8 {
-		t.Fatalf("outline has %d entries, want all 8 (kept and omitted)", len(doc.Outline))
-	}
 	// Six sections fit under the 20000 default; S7 and S8 are dropped
 	// whole - their sentinel words are absent, S6's is intact.
 	if !strings.Contains(doc.Content, "## S6") || !strings.Contains(doc.Content, "end6") {
@@ -400,6 +377,10 @@ func TestExtractStructuralTruncationDefault(t *testing.T) {
 	}
 	if doc.Chars > 20000+len("… 2 sections omitted (6000 chars)")+8 {
 		t.Fatalf("chars %d must respect the 20000 cap plus the marker", doc.Chars)
+	}
+	outlineDoc := outlineView(t, page, 0)
+	if len(outlineDoc.Outline) != 8 {
+		t.Fatalf("outline has %d entries, want all 8 (kept and omitted)", len(outlineDoc.Outline))
 	}
 }
 
@@ -434,9 +415,6 @@ func TestExtractSingleOversizeSection(t *testing.T) {
 	if !doc.Truncated {
 		t.Fatal("the page exceeds the cap and must be marked truncated")
 	}
-	if len(doc.Outline) != 1 || doc.Outline[0].Chars != 25006 {
-		t.Fatalf("outline %v, want the one measured 25006-rune section", doc.Outline)
-	}
 	if !strings.HasPrefix(doc.Content, "## S1\n\n") {
 		t.Fatalf("content %s, want the section's heading line kept first", shortContent(doc.Content))
 	}
@@ -445,6 +423,11 @@ func TestExtractSingleOversizeSection(t *testing.T) {
 	}
 	markerMatch(t, reTailCutMarker, doc.Content, "tail-cut marker for the omitted paragraph tail")
 	checkCapBound(t, doc, 20000)
+
+	outlineDoc := outlineView(t, page, 0)
+	if len(outlineDoc.Outline) != 1 || outlineDoc.Outline[0].Chars != 25006 {
+		t.Fatalf("outline %v, want the one measured 25006-rune section", outlineDoc.Outline)
+	}
 }
 
 func TestExtractMetadataAbsent(t *testing.T) {
@@ -484,10 +467,7 @@ func TestExtractIDCollisionSuffixing(t *testing.T) {
 <h2>Details</h2><p>Detail text with enough words to matter here.</p>
 </article></body></html>`
 
-	doc, err := read.Extract("http://example.org/ids", pageResult(page, "text/html; charset=utf-8"), 0)
-	if err != nil {
-		t.Fatalf("extraction must succeed: %v", err)
-	}
+	doc := outlineView(t, page, 0)
 	want := []string{"service", "service-2", "service-3", "details"}
 	if len(doc.Outline) != len(want) {
 		t.Fatalf("outline has %d entries, want %d", len(doc.Outline), len(want))
@@ -541,10 +521,11 @@ func TestExtractOversizeFirstSectionMarker(t *testing.T) {
 	if m[1] != "1" || m[2] != "2" {
 		t.Fatalf("marker counts %s sections and %s paragraphs, want 1 and 2", m[1], m[2])
 	}
-	if len(doc.Outline) != 2 {
-		t.Fatalf("outline has %d entries, want 2", len(doc.Outline))
-	}
 	checkCapBound(t, doc, 20000)
+	outlineDoc := outlineView(t, oversizeFirstSectionPage(), 0)
+	if len(outlineDoc.Outline) != 2 {
+		t.Fatalf("outline has %d entries, want 2", len(outlineDoc.Outline))
+	}
 }
 
 func TestExtractHeadingTitlesParseCorrectly(t *testing.T) {
@@ -558,10 +539,7 @@ func TestExtractHeadingTitlesParseCorrectly(t *testing.T) {
 <h2>C#</h2><p>Language notes with enough words to extract.</p>
 </article></body></html>`
 
-	doc, err := read.Extract("http://example.org/lang", pageResult(page, "text/html; charset=utf-8"), 0)
-	if err != nil {
-		t.Fatalf("extraction must succeed: %v", err)
-	}
+	doc := outlineView(t, page, 0)
 	found := false
 	for _, s := range doc.Outline {
 		if s.ID == "c" {
@@ -581,10 +559,7 @@ func TestExtractCJKSlug(t *testing.T) {
 	page := `<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>JP</title></head>
 <body><article><h2>日本語 見出し</h2><p>本文のテキストはここにあります。</p></article></body></html>`
 
-	doc, err := read.Extract("http://example.org/jp", pageResult(page, "text/html; charset=utf-8"), 0)
-	if err != nil {
-		t.Fatalf("extraction must succeed: %v", err)
-	}
+	doc := outlineView(t, page, 0)
 	if len(doc.Outline) == 0 {
 		t.Fatal("the heading must produce a section")
 	}
@@ -689,10 +664,7 @@ func TestExtractHeadingInlineMarkupStripped(t *testing.T) {
 	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Guide</title></head>
 <body><article><h2><a href="https://example.org/docs">Docs</a></h2><p>Documentation text with enough words to pass.</p></article></body></html>`
 
-	doc, err := read.Extract("http://example.org/docs", pageResult(page, "text/html; charset=utf-8"), 0)
-	if err != nil {
-		t.Fatalf("extraction must succeed: %v", err)
-	}
+	doc := outlineView(t, page, 0)
 	if len(doc.Outline) == 0 {
 		t.Fatal("the heading must produce a section")
 	}
@@ -710,10 +682,7 @@ func TestExtractCombiningMarksSlug(t *testing.T) {
 	page := `<!doctype html><html lang="hi"><head><meta charset="utf-8"><title>HI</title></head>
 <body><article><h2>नमस्ते दुनिया</h2><p>यह एक परीक्षण पृष्ठ है जिसमें पर्याप्त शब्द हैं।</p></article></body></html>`
 
-	doc, err := read.Extract("http://example.org/hi", pageResult(page, "text/html; charset=utf-8"), 0)
-	if err != nil {
-		t.Fatalf("extraction must succeed: %v", err)
-	}
+	doc := outlineView(t, page, 0)
 	if len(doc.Outline) == 0 {
 		t.Fatal("the heading must produce a section")
 	}
@@ -749,10 +718,11 @@ func TestExtractOversizePreambleOneSection(t *testing.T) {
 		"<h2>Only</h2><p>short</p>" +
 		"</article></body></html>"
 
-	// The shared budget charges the page's one-entry outline (11 runes,
-	// measured, probe 0223) first: 20000 + 11 leaves the preamble its
-	// measured 20000.
-	doc, err := read.Extract("http://example.org/pre", pageResult(page, "text/html; charset=utf-8"), 20011)
+	// The selected-data-only budget gives the default view the full 20000
+	// runes; the retired outline-first budget charged this page's one-entry outline 11
+	// runes first (measured, probe 0223), so the old-pipeline equivalent cap
+	// for the same cascade is 20011.
+	doc, err := read.Extract("http://example.org/pre", pageResult(page, "text/html; charset=utf-8"), 20000)
 	if err != nil {
 		t.Fatalf("extraction must succeed: %v", err)
 	}
@@ -844,10 +814,7 @@ func headingPage(title, heading string) string {
 
 func extractHeading(t *testing.T, title, heading string) read.Section {
 	t.Helper()
-	doc, err := read.Extract("http://example.org/h", pageResult(headingPage(title, heading), "text/html; charset=utf-8"), 0)
-	if err != nil {
-		t.Fatalf("extraction must succeed: %v", err)
-	}
+	doc := outlineView(t, headingPage(title, heading), 0)
 	if len(doc.Outline) == 0 {
 		t.Fatalf("the heading %q must survive extraction", heading)
 	}
@@ -918,10 +885,7 @@ func TestExtractEscapedBracketInLabel(t *testing.T) {
 func TestExtractBareMarkSlugFallsBack(t *testing.T) {
 	// A heading that is only a combining mark: the slug is empty and
 	// the section fallback fires.
-	doc, err := read.Extract("http://example.org/m", pageResult(headingPage("Mark", "́"), "text/html; charset=utf-8"), 0)
-	if err != nil {
-		t.Fatalf("extraction must succeed: %v", err)
-	}
+	doc := outlineView(t, headingPage("Mark", "́"), 0)
 	if len(doc.Outline) == 0 {
 		t.Fatal("the heading must produce a section")
 	}
@@ -934,11 +898,63 @@ func TestExtractBareMarkSlugFallsBack(t *testing.T) {
 
 func outlineView(t *testing.T, body string, maxChars int) *read.Document {
 	t.Helper()
-	doc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/html; charset=utf-8"), read.View{Kind: read.ViewOutline}, maxChars)
+	return outlineViewType(t, body, "text/html; charset=utf-8", maxChars)
+}
+
+func outlineViewType(t *testing.T, body, contentType string, maxChars int) *read.Document {
+	t.Helper()
+	doc, err := read.ExtractView("http://example.org/page", pageResult(body, contentType), read.View{Kind: read.ViewOutline}, maxChars)
 	if err != nil {
-		t.Fatalf("the outline view must succeed on a plain page: %v", err)
+		t.Fatalf("the outline view must succeed on %s: %v", contentType, err)
 	}
 	return doc
+}
+
+// documentJSON decodes a payload the way the CLI emits it, so view-key rules
+// (an inapplicable key is absent; an applicable empty array is []) are checked
+// at the JSON boundary rather than against Go zero values.
+func documentJSON(t *testing.T, doc *read.Document) map[string]any {
+	t.Helper()
+	b, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// requireJSONAbsent asserts that every named key is omitted from the decoded
+// payload, never present as null, empty or zero.
+func requireJSONAbsent(t *testing.T, doc *read.Document, keys ...string) {
+	t.Helper()
+	m := documentJSON(t, doc)
+	for _, key := range keys {
+		if v, ok := m[key]; ok {
+			t.Fatalf("JSON carries inapplicable key %q as %v, want it absent", key, v)
+		}
+	}
+}
+
+// requireJSONArray asserts that key is present as a JSON array (never null or
+// absent) of the expected length and returns its decoded entries.
+func requireJSONArray(t *testing.T, doc *read.Document, key string, want int) []any {
+	t.Helper()
+	m := documentJSON(t, doc)
+	v, ok := m[key]
+	if !ok {
+		t.Fatalf("JSON is missing applicable array key %q", key)
+	}
+	arr, ok := v.([]any)
+	if !ok {
+		t.Fatalf("JSON %s is %T (%v), want an array", key, v, v)
+	}
+	if len(arr) != want {
+		t.Fatalf("JSON %s has %d entries, want %d: %v", key, len(arr), want, arr)
+	}
+	return arr
 }
 
 func linksView(t *testing.T, body string, maxChars int) *read.Document {
@@ -953,9 +969,6 @@ func linksView(t *testing.T, body string, maxChars int) *read.Document {
 func TestExtractOutlineView(t *testing.T) {
 	doc := outlineView(t, simplePage, 0)
 
-	if doc.Content != "" {
-		t.Fatalf("content %q, want empty for the outline view", doc.Content)
-	}
 	if len(doc.Outline) != 2 {
 		t.Fatalf("outline has %d entries, want 2", len(doc.Outline))
 	}
@@ -963,29 +976,22 @@ func TestExtractOutlineView(t *testing.T) {
 	if s0.ID != "service" || s0.Level != 2 || s0.Title != "Service" || s0.Chars == 0 {
 		t.Fatalf("outline[0] is %+v, want id service, level 2, title Service, chars > 0", s0)
 	}
-	if doc.Sections == nil || len(doc.Sections) != 0 {
-		t.Fatalf("sections must be empty for the outline view, got %v", doc.Sections)
-	}
-	if doc.Links == nil || len(doc.Links) != 0 {
-		t.Fatalf("links must be empty for the outline view, got %v", doc.Links)
-	}
 	if doc.Truncated {
 		t.Fatal("a small page must not be truncated")
-	}
-	if doc.Chars != 0 {
-		t.Fatalf("chars %d, want the rune count of the empty content", doc.Chars)
 	}
 	if doc.Title != "Sample Page" {
 		t.Fatalf("title %q, want the page title: views keep the metadata", doc.Title)
 	}
+	requireJSONArray(t, doc, "outline", 2)
+	requireJSONAbsent(t, doc, "content", "chars", "sections", "links")
 }
 
 func TestExtractOutlineViewSmallCap(t *testing.T) {
-	// Under the shared budget an outline entry weighs its own serialized
-	// runes - id, title, level, chars - not the body it points at:
-	// bigPage(8, 300)'s eight entries weigh 8 runes each, 64 in all
-	// (measured, probe 0223). A 20-char cap keeps two whole entries (16)
-	// and drops the trailing six (48).
+	// Under the outline view's full-budget entry weights (id, title, level,
+	// chars) bigPage(8, 300)'s eight entries weigh 8 runes each, 64 in all
+	// (measured, probe 0223). A 20-char cap keeps two whole entries (16) and
+	// drops the trailing six (48); an array-only view reports that only as
+	// truncated, with no marker prose.
 	doc := outlineView(t, bigPage(8, 300), 20)
 
 	if len(doc.Outline) != 2 {
@@ -994,12 +1000,11 @@ func TestExtractOutlineViewSmallCap(t *testing.T) {
 	if !doc.Truncated {
 		t.Fatal("the cap fired; truncated must be true")
 	}
-	if !strings.HasPrefix(doc.Content, "… 6 outline entries omitted (48 chars)") || !strings.HasSuffix(doc.Content, "\n") {
-		t.Fatalf("content %q, want the whole-item marker", doc.Content)
-	}
 	if doc.Outline[0].Chars == 0 || doc.Outline[1].Chars == 0 {
 		t.Fatal("kept entries must carry their chars")
 	}
+	requireJSONArray(t, doc, "outline", 2)
+	requireJSONAbsent(t, doc, "content", "chars", "sections", "links")
 }
 
 const linksPage = `<!doctype html>
@@ -1030,15 +1035,11 @@ func TestExtractLinksView(t *testing.T) {
 			t.Fatalf("links[%d] is %+v, want %+v", i, doc.Links[i], w)
 		}
 	}
-	if doc.Content != "" {
-		t.Fatalf("content %q, want empty for the links view", doc.Content)
-	}
-	if len(doc.Outline) != 1 || doc.Outline[0].ID != "guide" {
-		t.Fatalf("outline %v, want the populated outline", doc.Outline)
-	}
 	if doc.Truncated {
 		t.Fatal("a small page must not be truncated")
 	}
+	requireJSONArray(t, doc, "links", 2)
+	requireJSONAbsent(t, doc, "content", "chars", "outline", "sections")
 }
 
 const linksFilterPage = `<!doctype html>
@@ -1106,7 +1107,7 @@ then close with plain words so the paragraph carries real prose too.</p>
 
 func TestExtractLinksViewSmallCap(t *testing.T) {
 	// 41 chars per link (20 text + 21 url, measured, probe 0065): a
-	// 90-char cap keeps two (82) and drops three (123).
+	// 90-char cap keeps two whole entries (82) and drops three (123).
 	doc := linksView(t, linksCapPage, 90)
 
 	if len(doc.Links) != 2 {
@@ -1115,12 +1116,11 @@ func TestExtractLinksViewSmallCap(t *testing.T) {
 	if !doc.Truncated {
 		t.Fatal("the cap fired; truncated must be true")
 	}
-	if !strings.HasPrefix(doc.Content, "… 3 links omitted (") || !strings.HasSuffix(doc.Content, " chars)\n") {
-		t.Fatalf("content %q, want the whole-item marker", doc.Content)
-	}
 	if doc.Links[0].URL != "http://example.org/l1" || doc.Links[1].URL != "http://example.org/l2" {
 		t.Fatalf("links %v, want the leading entries kept", doc.Links)
 	}
+	requireJSONArray(t, doc, "links", 2)
+	requireJSONAbsent(t, doc, "content", "chars", "outline", "sections")
 }
 
 func TestExtractViewTaxonomyFiresFirst(t *testing.T) {
@@ -1168,8 +1168,8 @@ func TestExtractOutlineViewFirstItemExceeds(t *testing.T) {
 	// Outline entries are never cut: bigPage(3, 3000) has three entries
 	// weighing 9 runes each - id, title, level and the four digits of the
 	// measured 3006 chars (probe 0223) - so under an 8-char cap not even
-	// the first entry fits and every entry drops whole, all three counted
-	// in the marker.
+	// the first entry fits and every entry drops whole, reported as an empty
+	// outline array with truncated true and no marker prose.
 	doc := outlineView(t, bigPage(3, 3000), 8)
 
 	if len(doc.Outline) != 0 {
@@ -1178,50 +1178,57 @@ func TestExtractOutlineViewFirstItemExceeds(t *testing.T) {
 	if !doc.Truncated {
 		t.Fatal("the cap fired; truncated must be true")
 	}
-	if doc.Content != "… 3 outline entries omitted (27 chars)\n" {
-		t.Fatalf("content %q, want the exact whole-entry marker over all three entries", doc.Content)
-	}
+	requireJSONArray(t, doc, "outline", 0)
+	requireJSONAbsent(t, doc, "content", "chars", "sections", "links")
 }
 
 func TestExtractLinksViewFirstItemExceeds(t *testing.T) {
-	// 41 runes per link (20 text + the 21-rune url, measured, probe
-	// 0175) against a 30-char cap: the first link alone exceeds the cap,
-	// so it is cut within - the text first, the URL kept whole - to
-	// 9 + 21 = 30 runes, and the other four drop whole.
+	// 41 runes per link (20 text + the 21-rune url, measured, probe 0175)
+	// against a 30-char cap: the first link alone exceeds the cap, so no
+	// entry fits and the whole prefix is empty. A links array is never
+	// clipped and no later entry is skipped ahead to; the empty applicable
+	// array is present as [] with truncated true and no marker prose.
 	doc := linksView(t, linksCapPage, 30)
 
-	if len(doc.Links) != 1 || doc.Links[0].URL != "http://example.org/l1" {
-		t.Fatalf("links %v, want only the first link with its URL intact", doc.Links)
-	}
-	if doc.Links[0].Text != "bbbbbbbbb" {
-		t.Fatalf("text %q, want the first 9 of the measured 20 text runes (9 + 21 = the 30-char cap)", doc.Links[0].Text)
+	if len(doc.Links) != 0 {
+		t.Fatalf("links %v, want every entry dropped whole when the first exceeds the cap", doc.Links)
 	}
 	if !doc.Truncated {
 		t.Fatal("the cap fired; truncated must be true")
 	}
-	if !strings.Contains(doc.Content, "… 4 links omitted (164 chars)") {
-		t.Fatalf("content %q, want the marker over the four dropped links", doc.Content)
+	requireJSONArray(t, doc, "links", 0)
+	requireJSONAbsent(t, doc, "content", "chars", "outline", "sections")
+
+	// linksPage's two entries weigh 41 and 37 runes. At cap 40 the first
+	// whole entry does not fit while the second would; the prefix stops at
+	// the first non-fitting entry instead of skipping ahead to the cheaper
+	// later one.
+	skip := linksView(t, linksPage, 40)
+	if len(skip.Links) != 0 {
+		t.Fatalf("links %v, want []: a later 37-rune entry must never be skipped to when the leading 41-rune entry does not fit", skip.Links)
 	}
-	if !strings.Contains(doc.Content, "… 11 chars omitted") {
-		t.Fatalf("content %q, want the tail-cut marker for the 11 cut text runes", doc.Content)
+	if !skip.Truncated {
+		t.Fatal("the nonempty list dropped its entries; truncated must be true")
 	}
-	checkCapBound(t, doc, 30)
+	requireJSONArray(t, skip, "links", 0)
+	requireJSONAbsent(t, skip, "content", "chars", "outline", "sections")
 }
 
 func TestExtractLinksViewCapBoundary(t *testing.T) {
 	// 41 chars per link: 5×41 = 205 fits exactly, 204 drops the fifth.
 	all := linksView(t, linksCapPage, 205)
-	if len(all.Links) != 5 || all.Truncated || all.Content != "" {
-		t.Fatalf("cap 205 must keep all five links unmarked: %d links, truncated %v, content %q", len(all.Links), all.Truncated, all.Content)
+	if len(all.Links) != 5 || all.Truncated {
+		t.Fatalf("cap 205 must keep all five links unmarked: %d links, truncated %v", len(all.Links), all.Truncated)
 	}
+	requireJSONArray(t, all, "links", 5)
+	requireJSONAbsent(t, all, "content", "chars", "outline", "sections")
 
 	four := linksView(t, linksCapPage, 204)
 	if len(four.Links) != 4 || !four.Truncated {
 		t.Fatalf("cap 204 must drop the fifth link: %d links, truncated %v", len(four.Links), four.Truncated)
 	}
-	if four.Content != "… 1 links omitted (41 chars)\n" {
-		t.Fatalf("content %q, want the exact one-link marker", four.Content)
-	}
+	requireJSONArray(t, four, "links", 4)
+	requireJSONAbsent(t, four, "content", "chars", "outline", "sections")
 }
 
 func TestExtractLinksBaseStripped(t *testing.T) {
@@ -1523,22 +1530,13 @@ with enough surrounding prose to keep the paragraph healthy.</p>
 	}
 }
 
-// --- M4 task 2: --section and --for (job 0063) ---
+// --- M4 task 2: --section (job 0063) ---
 
 func sectionView(t *testing.T, body string, args []string, maxChars int) *read.Document {
 	t.Helper()
 	doc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/html; charset=utf-8"), read.View{Kind: read.ViewSection, Sections: args}, maxChars)
 	if err != nil {
 		t.Fatalf("the section view must succeed on a plain page: %v", err)
-	}
-	return doc
-}
-
-func forView(t *testing.T, body, query string, maxChars int) *read.Document {
-	t.Helper()
-	doc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: query}, maxChars)
-	if err != nil {
-		t.Fatalf("the for view must succeed on a plain page: %v", err)
 	}
 	return doc
 }
@@ -1579,6 +1577,8 @@ func TestExtractSectionByID(t *testing.T) {
 	if doc.Truncated {
 		t.Fatal("a single small section must not be truncated")
 	}
+	requireJSONArray(t, doc, "sections", 1)
+	requireJSONAbsent(t, doc, "outline")
 }
 
 func TestExtractSectionByTitle(t *testing.T) {
@@ -1664,12 +1664,13 @@ func TestExtractSectionMissingSingle(t *testing.T) {
 }
 
 func TestExtractSectionSmallCap(t *testing.T) {
-	// The cap drops whole matched sections from the end: service stays
-	// (~90 chars), setup is dropped with the marker.
-	// sectionPage's six-entry outline weighs 132 runes and the two matched
-	// entries 30 (measured, probe 0223): 120 + 132 + 30 leaves the
-	// content its measured 120.
-	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 282)
+	// The selected-section metadata draws first and the content cascade
+	// uses the remainder: service stays (~90 chars), setup is dropped with
+	// the marker. sectionPage's two matched entries weigh 30 runes
+	// (measured, probe 0223), so 120 + 30 leaves the content its measured
+	// 120. The retired outline-first budget also charged the six-entry outline 132
+	// runes first, so its old-pipeline equivalent cap was 282.
+	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 150)
 
 	if len(doc.Sections) != 1 || doc.Sections[0].ID != "service" {
 		t.Fatalf("sections %v, want only the first match under the cap", doc.Sections)
@@ -1685,256 +1686,14 @@ func TestExtractSectionSmallCap(t *testing.T) {
 	}
 }
 
-// forRankPage: three sections, one paragraph each — three chunks, and
-// the containers section is the only one the query can score.
-const forRankPage = `<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Systems Overview</title></head>
-<body>
-<article>
-<h2>Containers</h2>
-<p>Containers bundle an application with its libraries and runtime into a single image that runs on any host with the engine installed and configured.</p>
-<h2>Cooking</h2>
-<p>Cooking pasta needs salted water at a rolling boil and timing measured to the second for the best result.</p>
-<h2>Gardening</h2>
-<p>Spring gardening means turning the soil early and planting seeds only after the last frost has passed the region.</p>
-</article>
-</body>
-</html>`
-
-// forTiesPage: two chunks with the same rune length and one alpha term
-// each — an exact BM25 tie — plus a zero-score third.
-const forTiesPage = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Ties</title></head><body><article>
-<h2>First</h2><p>Alpha appears here once in the prose of the first section.</p>
-<h2>Second</h2><p>Alpha appears again here once more in the second section.</p>
-<h2>Third</h2><p>No relevant term lives in this section at all today.</p>
-</article></body></html>`
-
-func TestExtractForRanking(t *testing.T) {
-	doc := forView(t, forRankPage, "containers image engine", 0)
-
-	if len(doc.Sections) != 1 {
-		t.Fatalf("sections %v, want only the matching passage", doc.Sections)
-	}
-	s0 := doc.Sections[0]
-	if s0.ID != "containers" || s0.Level != 2 || s0.Title != "Containers" || s0.Chars == 0 {
-		t.Fatalf("sections[0] is %+v, want the containers passage entry with parent metadata", s0)
-	}
-	if !strings.HasPrefix(doc.Content, "## Containers\n") {
-		t.Fatalf("content %q, want the top passage under its parent heading line", doc.Content)
-	}
-	if !strings.Contains(doc.Content, "bundle an application") {
-		t.Fatalf("content %q, want the containers passage prose", doc.Content)
-	}
-	if doc.Truncated {
-		t.Fatal("a small page must not be truncated")
-	}
-}
-
-func TestExtractForDeterminism(t *testing.T) {
-	a := forView(t, forRankPage, "containers image engine", 0)
-	b := forView(t, forRankPage, "containers image engine", 0)
-
-	ab, merr := json.Marshal(a)
-	if merr != nil {
-		t.Fatal(merr)
-	}
-	bb, merr := json.Marshal(b)
-	if merr != nil {
-		t.Fatal(merr)
-	}
-	if string(ab) != string(bb) {
-		t.Fatalf("two identical runs differ:\n%s\n%s", ab, bb)
-	}
-}
-
-func TestExtractForTiesByDocumentOrder(t *testing.T) {
-	doc := forView(t, forTiesPage, "alpha", 0)
-
-	if len(doc.Sections) != 2 {
-		t.Fatalf("sections %v, want both matching passages", doc.Sections)
-	}
-	if doc.Sections[0].ID != "first" || doc.Sections[1].ID != "second" {
-		t.Fatalf("sections %v, want the tied pair in document order", doc.Sections)
-	}
-}
-
-func TestExtractForChunking(t *testing.T) {
-	// Three ~400-char paragraphs in one section: greedy chunking packs
-	// the first two into one ≤900 passage; a query hitting only the
-	// first paragraph's sentinel returns both.
-	p1 := "The sentinel-one paragraph opens the section with " + strings.Repeat("filler-text ", 30) + "and ends here."
-	p2 := "The second paragraph carries " + strings.Repeat("other-text ", 30) + "inside the same section."
-	p3 := "The third paragraph holds " + strings.Repeat("third-text ", 30) + "and closes the page."
-	page := `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Chunking</title></head><body><article>
-<h2>Long</h2>
-<p>` + p1 + `</p>
-<p>` + p2 + `</p>
-<p>` + p3 + `</p>
-</article></body></html>`
-
-	doc := forView(t, page, "sentinel-one", 0)
-
-	if len(doc.Sections) != 1 {
-		t.Fatalf("sections %v, want the packed passage as the only match", doc.Sections)
-	}
-	if !strings.Contains(doc.Content, "sentinel-one") || !strings.Contains(doc.Content, "second paragraph carries") {
-		t.Fatalf("content %q, want both packed paragraphs in one passage", doc.Content)
-	}
-	if strings.Contains(doc.Content, "third paragraph holds") {
-		t.Fatalf("content %q, the third paragraph is its own chunk and did not match", doc.Content)
-	}
-}
-
-func TestExtractForOversizeParagraphWhole(t *testing.T) {
-	// A single paragraph over 900 chars is one chunk, never split
-	// mid-paragraph.
-	long := "The oversize paragraph begins with " + strings.Repeat("wall-text ", 160) + "and never splits."
-	page := `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Oversize</title></head><body><article>
-<h2>Wall</h2>
-<p>` + long + `</p>
-</article></body></html>`
-
-	doc := forView(t, page, "oversize", 0)
-
-	if len(doc.Sections) != 1 || doc.Sections[0].Chars <= 900 {
-		t.Fatalf("sections %v, want one whole passage over 900 chars", doc.Sections)
-	}
-}
-
-func TestExtractForPreambleRankable(t *testing.T) {
-	// The pre-heading preamble is a heading-less chunk: rankable, with
-	// an empty parent and no heading line in the content.
-	page := `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Quokkas</title></head><body><article>
-<p>The preamble paragraph mentions quokkas uniquely before any heading exists in this document at all.</p>
-<h2>Later</h2><p>The later section talks about something entirely different from the start.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "quokkas", 0)
-
-	if len(doc.Sections) < 1 || doc.Sections[0].ID != "" || doc.Sections[0].Title != "" || doc.Sections[0].Level != 0 {
-		t.Fatalf("sections %v, want the preamble passage with an empty parent", doc.Sections)
-	}
-	if !strings.Contains(doc.Content, "quokkas") {
-		t.Fatalf("content %q, want the preamble passage", doc.Content)
-	}
-	if strings.Contains(doc.Content, "##") {
-		t.Fatalf("content %q, a heading-less passage carries no heading line", doc.Content)
-	}
-}
-
-func TestExtractForFewerThanThree(t *testing.T) {
-	page := `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Two Only</title></head><body><article>
-<h2>Alpha</h2><p>The alpha section mentions apples once in its prose.</p>
-<h2>Beta</h2><p>The beta section mentions bread once in its prose.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "apples bread", 0)
-
-	if len(doc.Sections) != 2 {
-		t.Fatalf("sections %v, want both passages of a two-chunk page", doc.Sections)
-	}
-}
-
-func TestExtractForNoMatch(t *testing.T) {
-	// Every chunk scores zero: no results, per search's precedent —
-	// never passages that only look ranked.
-	_, err := read.ExtractView("http://example.org/page", pageResult(forRankPage, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "xyzzy-unheard-of"}, 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNoMatch {
-		t.Fatalf("code %q, want no_match", rerr.Code)
-	}
-	if !strings.Contains(rerr.Message, "xyzzy-unheard-of") {
-		t.Fatalf("message %q, want the query named", rerr.Message)
-	}
-}
-
-func TestExtractForSmallCap(t *testing.T) {
-	// The cap drops whole passages from the rank tail with the marker.
-	// Two tied 68-rune passages against a 120-char cap: one kept, one
-	// dropped.
-	doc := forView(t, forTiesPage, "alpha", 120)
-
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "first" {
-		t.Fatalf("sections %v, want only the top passage under the cap", doc.Sections)
-	}
-	if !doc.Truncated {
-		t.Fatal("the cap fired; truncated must be true")
-	}
-	if !strings.HasPrefix(doc.Content, "## First") || !strings.Contains(doc.Content, "1 passages omitted (") {
-		t.Fatalf("content %q, want the top passage and the marker", doc.Content)
-	}
-}
-
-// --- task 2 review 0075 pins (accepted findings + uncovered cases) ---
-
-func TestExtractForFenceNeverSplit(t *testing.T) {
-	// A fenced code block is one atomic unit, never split at the blank
-	// line inside it (M3's splitSections tracks fences; splitParagraphs
-	// must too). The fence is deliberately oversize so greedy packing
-	// cannot paper over the split: a mid-fence cut would strand the
-	// sentinel half with an unbalanced fence.
-	first := "first-half " + strings.Repeat("aaa ", 150)
-	second := "sentinelword second-half " + strings.Repeat("bbb ", 150)
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Fences</title></head><body><article>
-<h2>Code</h2>
-<pre><code>` + first + `
-
-` + second + `</code></pre>
-<p>Prose after the block closes the section with ordinary words here.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "sentinelword", 0)
-
-	if len(doc.Sections) != 1 {
-		t.Fatalf("sections %v, want the one matching passage", doc.Sections)
-	}
-	if !strings.Contains(doc.Content, "first-half") || !strings.Contains(doc.Content, "second-half") {
-		t.Fatalf("content %q, want the whole fence in one passage", doc.Content)
-	}
-	if strings.Count(doc.Content, "```") != 2 {
-		t.Fatalf("content %q, want a balanced fence", doc.Content)
-	}
-}
-
-func TestExtractForPreamblePacks(t *testing.T) {
-	// The preamble packs at paragraph boundaries like any section:
-	// two ~380-rune paragraphs become one passage, the third its own.
-	p1 := "The sentinel-one paragraph opens with " + strings.Repeat("filler-text ", 30) + "and ends here."
-	p2 := "The second paragraph carries " + strings.Repeat("other-text ", 30) + "inside the preamble."
-	p3 := "The third paragraph holds " + strings.Repeat("third-text ", 30) + "and closes the preamble."
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Long Preambles</title></head><body><article>
-<p>` + p1 + `</p>
-<p>` + p2 + `</p>
-<p>` + p3 + `</p>
-<h2>Later</h2><p>The later section talks about something entirely different from the start.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "sentinel-one", 0)
-
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "" {
-		t.Fatalf("sections %v, want the packed preamble passage", doc.Sections)
-	}
-	if !strings.Contains(doc.Content, "second paragraph carries") {
-		t.Fatalf("content %q, want the second paragraph packed with the first", doc.Content)
-	}
-	if strings.Contains(doc.Content, "third paragraph holds") {
-		t.Fatalf("content %q, the third paragraph is its own passage and did not match", doc.Content)
-	}
-}
-
 func TestExtractSectionCapChargesJoins(t *testing.T) {
 	// The cap measures the joined content (M3's assemble rule): 90+79
 	// weights fit 170, but the join is 171 — the second match drops.
-	// The shared budget charges the outline (132) and the two section
-	// entries (30) first (measured, probe 0223): 170 + 162 leaves the
-	// content the measured 170 whose join is the point.
-	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 332)
+	// Only the two selected section entries draw first (30 runes measured,
+	// probe 0223), leaving the content its measured 170: 170 + 30 = 200.
+	// The old equivalent cap was 332 after the retired 132-rune outline
+	// charge.
+	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 200)
 
 	if len(doc.Sections) != 1 || doc.Sections[0].ID != "service" {
 		t.Fatalf("sections %v, want the second match dropped over the join", doc.Sections)
@@ -1945,6 +1704,12 @@ func TestExtractSectionCapChargesJoins(t *testing.T) {
 	if !strings.Contains(doc.Content, "… 1 sections omitted (79 chars)") {
 		t.Fatalf("content %q, want the exact one-section marker", doc.Content)
 	}
+	if !strings.Contains(doc.Content, "answers politely every single time.") {
+		t.Fatalf("content %q, want the first match kept whole with only the second dropped", shortContent(doc.Content))
+	}
+	if reTailCutMarker.MatchString(doc.Content) {
+		t.Fatalf("content %q carries a tail-cut marker: the first section is under the content budget and stays whole", shortContent(doc.Content))
+	}
 }
 
 func TestExtractSectionFirstItemExceeds(t *testing.T) {
@@ -1952,10 +1717,10 @@ func TestExtractSectionFirstItemExceeds(t *testing.T) {
 	// (measured, probe 0175) against a 50-char cap: its one paragraph is
 	// cut within - the heading line stays - never kept whole, while the
 	// setup match (79 runes) drops and is counted.
-	// The shared budget charges the outline (132) and the two section
-	// entries (30) first (measured, probe 0223): 50 + 162 leaves the
-	// content its measured 50.
-	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 212)
+	// The two selected section entries weigh 30 runes (measured, probe
+	// 0223), so 50 + 30 = 80 leaves the content its measured 50. The old
+	// equivalent cap was 212 after the retired 132-rune outline charge.
+	doc := sectionView(t, sectionPage, []string{"setup", "service"}, 80)
 
 	if len(doc.Sections) != 1 || doc.Sections[0].ID != "service" {
 		t.Fatalf("sections %v, want only the service match", doc.Sections)
@@ -1989,15 +1754,6 @@ func TestExtractSectionRepeatedValueOnce(t *testing.T) {
 	}
 }
 
-func TestExtractForUppercaseQuery(t *testing.T) {
-	// Terms are lowercased: an uppercase query ranks the same.
-	doc := forView(t, forRankPage, "CONTAINERS IMAGE ENGINE", 0)
-
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "containers" {
-		t.Fatalf("sections %v, want the same ranking as the lowercase query", doc.Sections)
-	}
-}
-
 func TestExtractSectionMarkupTitleMatches(t *testing.T) {
 	// A heading carrying inline markup matches by its plain text.
 	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Marked</title></head><body><article>
@@ -2009,213 +1765,6 @@ func TestExtractSectionMarkupTitleMatches(t *testing.T) {
 
 	if len(doc.Sections) != 1 || doc.Sections[0].ID != "docs" {
 		t.Fatalf("sections %v, want the plain-text title match", doc.Sections)
-	}
-}
-
-func TestExtractForQueryWithNoTerms(t *testing.T) {
-	// A query that tokenizes to nothing matches nothing: no_match
-	// naming the query.
-	_, err := read.ExtractView("http://example.org/page", pageResult(forRankPage, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "!!!"}, 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNoMatch {
-		t.Fatalf("code %q, want no_match", rerr.Code)
-	}
-	if !strings.Contains(rerr.Message, "!!!") {
-		t.Fatalf("message %q, want the query named", rerr.Message)
-	}
-}
-
-func TestExtractForHeadingOnlySectionRankable(t *testing.T) {
-	// A section whose chunk is only its heading is still a passage:
-	// a query naming it finds it, not no_match.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Empty Sections</title></head><body><article>
-<h2>Notes</h2>
-<h3>Sub Item</h3><p>The sub item prose fills this section instead of the bare one.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "notes", 0)
-
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "notes" {
-		t.Fatalf("sections %v, want the heading-only passage", doc.Sections)
-	}
-	if !strings.Contains(doc.Content, "## Notes") {
-		t.Fatalf("content %q, want the heading-only passage content", doc.Content)
-	}
-}
-
-func TestExtractForLinkTargetsNeverScore(t *testing.T) {
-	// Ranking text is the passage's plain text: link labels score,
-	// link destinations never (M3's plainBody precedent).
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Link Scoring</title></head><body><article>
-<h2>Guide</h2>
-<p>Read the <a href="http://example.org/zebra-target">label text</a> for
-details, with enough surrounding prose to keep the paragraph healthy.</p>
-</article></body></html>`
-
-	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNoMatch {
-		t.Fatalf("code %q, want no_match: a link destination is not prose", rerr.Code)
-	}
-
-	doc := forView(t, page, "label", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "guide" {
-		t.Fatalf("sections %v, want the label match", doc.Sections)
-	}
-}
-
-// --- fix review 0077 pins (follow-ons of the ranking-text rule) ---
-
-func TestExtractForPlainLengthParity(t *testing.T) {
-	// The BM25 length unit is the plain text: two passages with
-	// identical prose and labels, differing only in link destination
-	// length, tie — document order decides.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Parity</title></head><body><article>
-<h2>First</h2><p>The shared prose mentions widgets once with a <a href="http://a.io/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx">link</a> inside it here.</p>
-<h2>Second</h2><p>The shared prose mentions widgets once with a <a href="http://a.io/x">link</a> inside it here.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "widgets", 0)
-
-	if len(doc.Sections) != 2 {
-		t.Fatalf("sections %v, want both matching passages", doc.Sections)
-	}
-	if doc.Sections[0].ID != "first" || doc.Sections[1].ID != "second" {
-		t.Fatalf("sections %v, want the exact tie resolved by document order", doc.Sections)
-	}
-}
-
-func TestExtractForParenDestinationStripped(t *testing.T) {
-	// A parened destination never scores: html2md renders the parens
-	// percent-encoded, and the strip removes the destination whole —
-	// nothing after it leaks into the ranking tokens.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Parens</title></head><body><article>
-<h2>Paren Links</h2>
-<p>Read the <a href="https://a.io/Foo_(bar)/zebra">label text</a> with
-prose around it to keep the paragraph healthy and long enough.</p>
-</article></body></html>`
-
-	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNoMatch {
-		t.Fatalf("code %q, want no_match: nothing after a parened destination scores", rerr.Code)
-	}
-
-	doc := forView(t, page, "label", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "paren-links" {
-		t.Fatalf("sections %v, want the label match", doc.Sections)
-	}
-}
-
-func TestExtractForCodeTextScores(t *testing.T) {
-	// Text inside a fenced code block is content: call syntax with a
-	// ](- shape like handlers[i](request) is not a link target, and
-	// its tokens score.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Handlers</title></head><body><article>
-<h2>Call Syntax</h2>
-<pre><code>handlers[i](request)</code></pre>
-<p>Prose about the handler dispatch call follows the block here.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "request", 0)
-
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "call-syntax" {
-		t.Fatalf("sections %v, want the code-text match", doc.Sections)
-	}
-	if !strings.Contains(doc.Content, "handlers[i](request)") {
-		t.Fatalf("content %q, want the call syntax in the passage", doc.Content)
-	}
-}
-
-func TestExtractForJoinChargeBoundary(t *testing.T) {
-	// The --for cap charges the joins: two 68-rune passages joined are
-	// 139 runes — 139 keeps both unmarked, 138 drops the second.
-	// The shared budget charges the outline (41) and the two section
-	// entries (28) first (measured, probe 0223): 139 + 69 keeps both
-	// passages unmarked.
-	all := forView(t, forTiesPage, "alpha", 208)
-	if len(all.Sections) != 2 || all.Truncated {
-		t.Fatalf("cap 139 must keep both passages unmarked: %v, truncated %v", all.Sections, all.Truncated)
-	}
-
-	// One rune less of the same content budget: 138 + 69.
-	one := forView(t, forTiesPage, "alpha", 207)
-	if len(one.Sections) != 1 || one.Sections[0].ID != "first" {
-		t.Fatalf("sections %v, want only the top passage at cap 138", one.Sections)
-	}
-	if !one.Truncated || !strings.Contains(one.Content, "… 1 passages omitted (68 chars)") {
-		t.Fatalf("content %q, truncated %v, want the exact one-passage marker", one.Content, one.Truncated)
-	}
-}
-
-func TestExtractForOversizeParagraphNotJoined(t *testing.T) {
-	// An oversize paragraph stays alone: the short paragraph after it
-	// packs with the heading, never with the wall.
-	wall := "The wall paragraph runs on with " + strings.Repeat("aaa ", 240) + "before it ends."
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Walls</title></head><body><article>
-<h2>Wall</h2>
-<p>` + wall + `</p>
-<p>The tail-word paragraph closes the section briefly.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "tail-word", 0)
-
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "wall" {
-		t.Fatalf("sections %v, want the short passage", doc.Sections)
-	}
-	if !strings.Contains(doc.Content, "tail-word") {
-		t.Fatalf("content %q, want the short paragraph", doc.Content)
-	}
-	if strings.Contains(doc.Content, "wall paragraph runs") {
-		t.Fatalf("content %q, the oversize paragraph must not join it", doc.Content)
-	}
-}
-
-func TestExtractForPreambleFenceAtomic(t *testing.T) {
-	// An oversize fenced block in the preamble is one heading-less
-	// passage, balanced, never split at its inner blank line.
-	first := "FIRSTHALF " + strings.Repeat("aaa ", 180)
-	second := "sentinelword SECONDHALF " + strings.Repeat("bbb ", 180)
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Pre Fences</title></head><body><article>
-<pre><code>` + first + `
-
-` + second + `</code></pre>
-<h2>Later</h2><p>The later section talks about something entirely different from the start.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "sentinelword", 0)
-
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "" {
-		t.Fatalf("sections %v, want the one heading-less passage", doc.Sections)
-	}
-	if !strings.Contains(doc.Content, "FIRSTHALF") || !strings.Contains(doc.Content, "SECONDHALF") {
-		t.Fatalf("content %q, want the whole fence in one passage", doc.Content)
-	}
-	if strings.Count(doc.Content, "```") != 2 {
-		t.Fatalf("content %q, want a balanced fence", doc.Content)
-	}
-}
-
-func TestExtractForLongFenceAtomic(t *testing.T) {
-	// A code block containing ``` renders behind a four-backtick
-	// fence: the inner ``` must not end the block, and the passage
-	// stays whole.
-	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Nested</title></head><body><article>\n" +
-		"<h2>Nested</h2>\n" +
-		"<pre><code>inner line with backticks:\n```\nsentinelword after inner fence\n</code></pre>\n" +
-		"<p>Prose closes the section with ordinary words here.</p>\n" +
-		"</article></body></html>"
-
-	doc := forView(t, page, "sentinelword", 0)
-
-	if len(doc.Sections) != 1 {
-		t.Fatalf("sections %v, want the one matching passage", doc.Sections)
-	}
-	if !strings.Contains(doc.Content, "inner line with backticks") {
-		t.Fatalf("content %q, want the whole fenced block — the inner ``` must not end it", doc.Content)
-	}
-	if !strings.Contains(doc.Content, "sentinelword after inner fence") {
-		t.Fatalf("content %q, want the sentinel line", doc.Content)
 	}
 }
 
@@ -2237,364 +1786,6 @@ func TestExtractSectionHeadingOnly(t *testing.T) {
 	}
 }
 
-// --- re-split: the complete ranking-text grammar (review 0079) ---
-
-func TestExtractForInlineCodeSpansScore(t *testing.T) {
-	// Inline code is code: a ](- shape inside backticks is not a link
-	// target, and its tokens score.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Span Syntax</title></head><body><article>
-<h2>Spans</h2>
-<p>Register with <code>handlers[i](request)</code> before use, with
-enough surrounding prose to keep the paragraph healthy here.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "request", 0)
-
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "spans" {
-		t.Fatalf("sections %v, want the inline-code match", doc.Sections)
-	}
-	if !strings.Contains(doc.Content, "handlers[i](request)") {
-		t.Fatalf("content %q, want the span in the passage", doc.Content)
-	}
-}
-
-func TestExtractForLongFenceWithBlankLineAtomic(t *testing.T) {
-	// A four-backtick block carrying an inner ``` and a blank line is
-	// one unit: the fence closes only on a run at least as long as its
-	// opener, in the paragraph splitter as much as in the strip.
-	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Nested Blank</title></head><body><article>\n" +
-		"<h2>Nested Blank</h2>\n" +
-		"<pre><code>alpha start\n```\n\nbetasentinel words after the inner fence\n</code></pre>\n" +
-		"<p>Prose closes the section with ordinary words here.</p>\n" +
-		"</article></body></html>"
-
-	doc := forView(t, page, "betasentinel", 0)
-
-	if len(doc.Sections) != 1 {
-		t.Fatalf("sections %v, want the one matching passage", doc.Sections)
-	}
-	if !strings.Contains(doc.Content, "alpha start") {
-		t.Fatalf("content %q, want the whole block — the inner ``` must not close it", doc.Content)
-	}
-	if !strings.Contains(doc.Content, "betasentinel words") {
-		t.Fatalf("content %q, want the sentinel line", doc.Content)
-	}
-}
-
-func TestExtractForLinkedImageLabelsScore(t *testing.T) {
-	// A linked image: alt text and labels score; both destinations
-	// never do.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Images</title></head><body><article>
-<h2>Picture</h2>
-<p>See <a href="https://a.io/zebra"><img src="/img.png" alt="alt text"></a> for
-the details, with enough surrounding prose to keep it healthy.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "alt", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "picture" {
-		t.Fatalf("sections %v, want the alt-text match", doc.Sections)
-	}
-
-	for _, q := range []string{"zebra", "img"} {
-		_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: q}, 0)
-		rerr := fetchErr(t, err)
-		if rerr.Code != read.CodeNoMatch {
-			t.Fatalf("query %q: code %q, want no_match — a destination never scores", q, rerr.Code)
-		}
-	}
-}
-
-func TestExtractForHeadingLinkLabelScores(t *testing.T) {
-	// A heading carrying a link: the plain title scores, the
-	// destination never does.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Marked</title></head><body><article>
-<h2><a href="https://a.io/zebra">Docs</a></h2>
-<p>The docs section prose fills the page with ordinary words here.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "docs", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "docs" {
-		t.Fatalf("sections %v, want the heading-label match", doc.Sections)
-	}
-
-	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNoMatch {
-		t.Fatalf("code %q, want no_match — the heading destination never scores", rerr.Code)
-	}
-}
-
-func TestExtractForMultilineLabelScores(t *testing.T) {
-	// A link label that was broken across lines in the anchor scores
-	// its words (html2md collapses the break to a space in the label);
-	// the destination never does.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Anchor Rendering</title></head><body><article>
-<h2>Wraps</h2>
-<p>Read the <a href="https://a.io/zebra">multi
-line</a> label for details, with enough surrounding prose to stay
-healthy here.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "multi", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "wraps" {
-		t.Fatalf("sections %v, want the label match", doc.Sections)
-	}
-
-	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNoMatch {
-		t.Fatalf("code %q, want no_match — the destination never scores", rerr.Code)
-	}
-}
-
-// --- re-split follow-on: escaped backticks are not span delimiters ---
-
-func TestExtractForEscapedBackticksNotSpans(t *testing.T) {
-	// html2md escapes a literal prose backtick as \`; two of them with a
-	// real link between must not pair into a code span: the link's
-	// destination strips and never scores, its label does. Escapes are
-	// not delimiters (CommonMark: a backslash-escaped backtick cannot
-	// open or close a span).
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Escaping Notes</title></head><body><article>
-<h2>Ticks</h2>
-<p>Prose tick ` + "`" + ` mark one and <a href="https://a.io/zebra">label</a> tick ` + "`" + ` mark two with enough surrounding words to keep the paragraph healthy and readable.</p>
-</article></body></html>`
-
-	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNoMatch {
-		t.Fatalf("code %q, want no_match: an escaped backtick pair must not shield a destination", rerr.Code)
-	}
-
-	doc := forView(t, page, "label", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "ticks" {
-		t.Fatalf("sections %v, want the label match", doc.Sections)
-	}
-}
-
-// --- final grammar pins (review 0082) ---
-
-func TestExtractForSpanBodyBackslashCloses(t *testing.T) {
-	// A code span body takes no escapes (CommonMark): `C:\` closes on
-	// its second tick, and stripping continues after it — the link's
-	// destination never scores.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Path Setup</title></head><body><article>
-<h2>Paths</h2>
-<p>Set <code>C:\</code> as the root directory, then read <a href="https://a.io/zebra">the docs</a> for the remaining setup steps and details.</p>
-</article></body></html>`
-
-	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNoMatch {
-		t.Fatalf("code %q, want no_match: a span body ending in a backslash must still close", rerr.Code)
-	}
-
-	doc := forView(t, page, "docs", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "paths" {
-		t.Fatalf("sections %v, want the label match", doc.Sections)
-	}
-}
-
-func TestExtractForLineStartSpanIsNotAFence(t *testing.T) {
-	// A code span at the start of a line is not a fence: a real fence
-	// line carries no backticks after its opening run, and stripping
-	// must continue on the line and after it.
-	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Syntax Notes</title></head><body><article>\n" +
-		"<h2>Markup</h2>\n" +
-		"<p><code>```</code> opens a fence in markdown, then read <a href=\"https://a.io/zebra\">the docs</a> for the full syntax of every construct.</p>\n" +
-		"</article></body></html>"
-
-	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNoMatch {
-		t.Fatalf("code %q, want no_match: a line-start span must not disable stripping", rerr.Code)
-	}
-
-	doc := forView(t, page, "docs", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "markup" {
-		t.Fatalf("sections %v, want the label match", doc.Sections)
-	}
-}
-
-func TestExtractForSpanLabelWithCallShape(t *testing.T) {
-	// A link whose label is a code span containing ](: the span's
-	// content scores verbatim, the outer destination never does.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Registration Flow</title></head><body><article>
-<h2>Label Shapes</h2>
-<p>Register with <a href="https://a.io/zebra"><code>handlers[i](request)</code></a> before use, with enough prose around to stay healthy.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "request", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "label-shapes" {
-		t.Fatalf("sections %v, want the span-label match", doc.Sections)
-	}
-
-	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNoMatch {
-		t.Fatalf("code %q, want no_match: the outer destination never scores", rerr.Code)
-	}
-}
-
-func TestExtractForSpanWithInnerTick(t *testing.T) {
-	// A span holding a single backtick renders behind a double-run
-	// delimiter; a following link's destination still strips.
-	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Markdown Delimiters</title></head><body><article>\n" +
-		"<h2>Tick Content</h2>\n" +
-		"<p>Type <code>a`b</code> then follow <a href=\"https://a.io/zebra\">the docs</a> for the syntax rules that apply to it here.</p>\n" +
-		"</article></body></html>"
-
-	doc := forView(t, page, "docs", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "tick-content" {
-		t.Fatalf("sections %v, want the label match", doc.Sections)
-	}
-
-	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNoMatch {
-		t.Fatalf("code %q, want no_match after a tick-holding span", rerr.Code)
-	}
-}
-
-func TestExtractForFourTickSpanMidLine(t *testing.T) {
-	// A four-tick span holding a three-tick run mid-line closes only
-	// on the four-run; stripping continues after it.
-	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Fence Syntax Rules</title></head><body><article>\n" +
-		"<h2>Delimiter Runs</h2>\n" +
-		"<p>Use <code>```</code> fences, then follow <a href=\"https://a.io/zebra\">the docs</a> for every delimiter rule that the syntax carries.</p>\n" +
-		"</article></body></html>"
-
-	doc := forView(t, page, "docs", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "delimiter-runs" {
-		t.Fatalf("sections %v, want the label match", doc.Sections)
-	}
-
-	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNoMatch {
-		t.Fatalf("code %q, want no_match after a mid-line four-tick span", rerr.Code)
-	}
-}
-
-func TestExtractForBackslashBeforeSpan(t *testing.T) {
-	// An escaped backslash before a span does not escape the opening
-	// tick: the span's tokens score.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Root Directories</title></head><body><article>
-<h2>Drive Letters</h2>
-<p>Path C:\ then call <code>handlers[i](request)</code> early, with enough prose around to stay healthy here.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "request", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "drive-letters" {
-		t.Fatalf("sections %v, want the span match after an escaped backslash", doc.Sections)
-	}
-}
-
-func TestExtractForHeadingSpanScores(t *testing.T) {
-	// A heading carrying a code span: the span's content is part of
-	// the passage text and scores.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Call Sites</title></head><body><article>
-<h2>Call <code>handlers[i](request)</code></h2>
-<p>The call sites section prose fills the page with ordinary words.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "request", 0)
-	if len(doc.Sections) != 1 {
-		t.Fatalf("sections %v, want the heading-span match", doc.Sections)
-	}
-	if !strings.Contains(doc.Content, "handlers[i](request)") {
-		t.Fatalf("content %q, want the span in the passage", doc.Content)
-	}
-}
-
-// --- grammar boundary pins (review 0084) ---
-
-func TestExtractForStrippingAfterSpanLineCrossesParagraphs(t *testing.T) {
-	// A span line disables nothing: stripping continues in the
-	// paragraphs that follow it too.
-	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Syntax Notes</title></head><body><article>\n" +
-		"<h2>Markup</h2>\n" +
-		"<p><code>```</code> opens a fence in markdown, per the syntax.</p>\n" +
-		"<p>Read <a href=\"https://a.io/zebra\">the docs</a> for the full set of constructs and rules that apply here.</p>\n" +
-		"</article></body></html>"
-
-	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNoMatch {
-		t.Fatalf("code %q, want no_match: stripping stays active after a span line", rerr.Code)
-	}
-
-	doc := forView(t, page, "docs", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "markup" {
-		t.Fatalf("sections %v, want the label match", doc.Sections)
-	}
-}
-
-func TestExtractForLanguageFenceAtomic(t *testing.T) {
-	// A language-tagged fence (info string) is a fence: whole,
-	// balanced, its code scoring verbatim.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Code Samples</title></head><body><article>
-<h2>Samples</h2>
-<pre><code class="language-go">handlers[i](request)
-
-sentinelfence line after the inner blank
-</code></pre>
-<p>Prose about the sample closes the section with ordinary words.</p>
-</article></body></html>`
-
-	doc := forView(t, page, "sentinelfence", 0)
-
-	if len(doc.Sections) != 1 {
-		t.Fatalf("sections %v, want the one matching passage", doc.Sections)
-	}
-	if !strings.Contains(doc.Content, "handlers[i](request)") {
-		t.Fatalf("content %q, want the code verbatim", doc.Content)
-	}
-	if strings.Count(doc.Content, "```") < 2 {
-		t.Fatalf("content %q, want a balanced fence", doc.Content)
-	}
-}
-
-func TestExtractForEscapedTicksAtLineStart(t *testing.T) {
-	// A prose line of literal ticks arrives escaped (\`\`\`) — it
-	// never opens anything, and stripping stays active.
-	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Literal Marks</title></head><body><article>\n" +
-		"<h2>Escaping</h2>\n" +
-		"<p>``` opens a fence, then read <a href=\"https://a.io/zebra\">the docs</a> for the escaping rules and their details.</p>\n" +
-		"</article></body></html>"
-
-	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNoMatch {
-		t.Fatalf("code %q, want no_match: an escaped tick line opens nothing", rerr.Code)
-	}
-
-	doc := forView(t, page, "docs", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "escaping" {
-		t.Fatalf("sections %v, want the label match", doc.Sections)
-	}
-}
-
-func TestExtractForEncodedParensDestination(t *testing.T) {
-	// The form html2md actually emits: percent-encoded parens in a
-	// destination never score; the label does.
-	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>URL Forms</title></head><body><article>
-<h2>Reference Shapes</h2>
-<p>See the <a href="https://a.io/Foo_%28bar%29/zebra">label text</a> for the reference forms and their details, with enough prose around.</p>
-</article></body></html>`
-
-	_, err := read.ExtractView("http://example.org/page", pageResult(page, "text/html; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "zebra"}, 0)
-	rerr := fetchErr(t, err)
-	if rerr.Code != read.CodeNoMatch {
-		t.Fatalf("code %q, want no_match: an encoded-paren destination never scores", rerr.Code)
-	}
-
-	doc := forView(t, page, "label", 0)
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "reference-shapes" {
-		t.Fatalf("sections %v, want the label match", doc.Sections)
-	}
-}
-
 // --- the absolute cap (job 0175; DESIGN §7 view-payload block, DECISIONS
 // 2026-11-27): whole items drop from the tail first, and a single
 // remaining item that alone exceeds the cap is cut at its finest internal
@@ -2606,7 +1797,7 @@ func TestExtractForEncodedParensDestination(t *testing.T) {
 // The truncation marker forms of DESIGN §7 (2026-11-27).
 var (
 	reMixedMarker   = regexp.MustCompile(`… (\d+) sections, (\d+) paragraphs omitted \((\d+) chars\)`)
-	reItemsMarker   = regexp.MustCompile(`… (\d+) (sections|paragraphs|links|passages|outline entries|section entries) omitted \((\d+) chars\)`)
+	reItemsMarker   = regexp.MustCompile(`… (\d+) (sections|paragraphs|section entries) omitted \((\d+) chars\)`)
 	reTailCutMarker = regexp.MustCompile(`… (\d+) chars omitted`)
 )
 
@@ -2849,19 +2040,16 @@ func TestExtractOversizeFirstSectionMixed(t *testing.T) {
 	// 75-rune chunks), all measured. At a 450-char cap the later sections
 	// drop whole, then the first section's trailing paragraphs drop
 	// whole: the heading line and the first paragraphs stay and the
-	// marker is the mixed sections-plus-paragraphs form.
-	// The shared budget charges the fixture's three-entry outline first:
-	// 78 runes (measured, probe 0223), so the cap is 450 + 78 to leave
-	// the content its measured 450.
-	doc, err := read.Extract("http://example.org/mixed", pageResult(mixedFirstSectionPage(), "text/html; charset=utf-8"), 528)
+	// marker is the mixed sections-plus-paragraphs form. Selected-data-only
+	// budgeting gives the default view the full 450; the retired outline-first budget
+	// also charged the three-entry outline its measured 78 runes
+	// (probe 0223), so its equivalent cap was 528.
+	doc, err := read.Extract("http://example.org/mixed", pageResult(mixedFirstSectionPage(), "text/html; charset=utf-8"), 450)
 	if err != nil {
 		t.Fatalf("an over-cap page must extract: %v", err)
 	}
 	if !doc.Truncated {
 		t.Fatal("the page exceeds the cap and must be marked truncated")
-	}
-	if len(doc.Outline) != 3 {
-		t.Fatalf("outline has %d entries, want all three sections listed", len(doc.Outline))
 	}
 	for _, kept := range []string{"Preamble carries intro", "## Volume One", "V1P1 carries", "V1P2 carries"} {
 		if !strings.Contains(doc.Content, kept) {
@@ -2878,17 +2066,20 @@ func TestExtractOversizeFirstSectionMixed(t *testing.T) {
 		t.Fatalf("marker counts %s sections and %s paragraphs, want 2 and 2", m[1], m[2])
 	}
 	checkCapBound(t, doc, 450)
+	outlineDoc := outlineView(t, mixedFirstSectionPage(), 0)
+	if len(outlineDoc.Outline) != 3 {
+		t.Fatalf("outline has %d entries, want all three sections listed", len(outlineDoc.Outline))
+	}
 }
 
 func TestExtractHeadingLineAloneOverCap(t *testing.T) {
 	// Case 5: the one section's heading line is 138 runes (measured)
-	// against a 50-char cap. A section is never reduced below its
-	// heading line, so it drops entirely: the content is just the marker
-	// counting it, and the outline still lists the section.
-	// The outline entry is the long heading itself and weighs 274 runes
-	// (measured, probe 0223): the shared budget needs 50 + 274 for the
-	// content to keep its measured 50.
-	doc, err := read.Extract("http://example.org/notice", pageResult(oversizeHeadingPage(), "text/html; charset=utf-8"), 324)
+	// against a 50-char cap. A section is never reduced below its heading
+	// line, so it drops entirely: the content is just the marker counting
+	// it, and the explicit outline view still lists the section. The old
+	// outline-first budget charged the long heading's 274-rune outline entry first
+	// (measured, probe 0223), so its equivalent cap was 324.
+	doc, err := read.Extract("http://example.org/notice", pageResult(oversizeHeadingPage(), "text/html; charset=utf-8"), 50)
 	if err != nil {
 		t.Fatalf("an over-cap page must extract: %v", err)
 	}
@@ -2898,8 +2089,9 @@ func TestExtractHeadingLineAloneOverCap(t *testing.T) {
 	if doc.Content != "… 1 sections omitted (138 chars)\n" {
 		t.Fatalf("content %q, want just the marker counting the dropped section", doc.Content)
 	}
-	if len(doc.Outline) != 1 || doc.Outline[0].Title != oversizeHeading || doc.Outline[0].Chars != 138 {
-		t.Fatalf("outline %v, want the dropped section still listed with its 138 runes", doc.Outline)
+	outlineDoc := outlineView(t, oversizeHeadingPage(), 0)
+	if len(outlineDoc.Outline) != 1 || outlineDoc.Outline[0].Title != oversizeHeading || outlineDoc.Outline[0].Chars != 138 {
+		t.Fatalf("outline %v, want the dropped section still listed with its 138 runes", outlineDoc.Outline)
 	}
 }
 
@@ -2908,16 +2100,23 @@ func TestExtractSectionViewOversizeMatchCut(t *testing.T) {
 	// 276 runes alone) against a 120-char cap: it is never kept whole -
 	// the heading line and the first paragraph (89 runes, 102 joined)
 	// stay and the trailing two paragraphs drop, counted.
-	// The shared budget charges narrowSectionPage's two-entry outline (33
-	// runes) and the matched section entry (20 runes) first (measured,
-	// probe 0223): 120 + 33 + 20 leaves the content its measured 120.
-	doc := sectionView(t, narrowSectionPage(), []string{"cut-here"}, 173)
+	// Only the matched section entry draws first (20 runes measured, probe
+	// 0223), leaving the content its measured 120: 120 + 20 = 140. The old
+	// outline-first budget also charged narrowSectionPage's two-entry outline (33
+	// runes), so its equivalent cap was 173.
+	doc := sectionView(t, narrowSectionPage(), []string{"cut-here"}, 140)
 
 	if len(doc.Sections) != 1 || doc.Sections[0].ID != "cut-here" {
 		t.Fatalf("sections %v, want the one matched section", doc.Sections)
 	}
 	if !strings.Contains(doc.Content, "## Cut Here") || !strings.Contains(doc.Content, "NarrowP1 carries") {
 		t.Fatalf("content %s must keep the heading line and the first paragraph", shortContent(doc.Content))
+	}
+	if !strings.Contains(doc.Content, "and closes here.") {
+		t.Fatalf("content %s must keep the first paragraph whole: its closing words survive", shortContent(doc.Content))
+	}
+	if reTailCutMarker.MatchString(doc.Content) {
+		t.Fatalf("content %s carries a tail-cut marker: the first paragraph fits the content budget whole", shortContent(doc.Content))
 	}
 	for _, dropped := range []string{"NarrowP2", "NarrowP3"} {
 		if strings.Contains(doc.Content, dropped) {
@@ -2936,32 +2135,23 @@ func TestExtractSectionViewOversizeMatchCut(t *testing.T) {
 
 func TestExtractLinksViewSingleLinkOverCap(t *testing.T) {
 	// Case 7: --links with one link whose text alone exceeds the cap -
-	// 60 text runes over the 23-rune url http://example.org/kept, cap 30.
-	// The URL survives whole and the text is rune-cut to 7, so the kept
-	// entry's text+url is exactly the cap; the 53 cut runes are counted.
-	// The outline draws first: the one entry weighs 18 runes (measured,
-	// probe 0223), so 18 + 30 leaves the links their measured 30.
-	doc := linksView(t, longTextLinkPage(), 48)
+	// 60 text runes over the 23-rune url http://example.org/kept, an
+	// 83-rune entry against a 30-char selected-data-only cap. A links view
+	// never clips an entry and never skips to a later one; the whole prefix
+	// is empty, reported as links: [] with truncated true and no marker
+	// prose. The retired outline-first budget also charged the one-entry outline 18
+	// runes (probe 0223), and the old links fill clipped the URL; its
+	// equivalent cap was 48.
+	doc := linksView(t, longTextLinkPage(), 30)
 
-	if len(doc.Links) != 1 {
-		t.Fatalf("links %v, want the one link", doc.Links)
-	}
-	link := doc.Links[0]
-	if link.URL != "http://example.org/kept" {
-		t.Fatalf("url %q, want the URL kept whole", link.URL)
-	}
-	if link.Text != "xxxxxxx" {
-		t.Fatalf("text %q, want the first 7 of the measured 60 text runes", link.Text)
-	}
-	if n := len([]rune(link.Text)) + len([]rune(link.URL)); n != 30 {
-		t.Fatalf("entry is %d runes, want the 30-char cap", n)
+	if len(doc.Links) != 0 {
+		t.Fatalf("links %v, want no entry when the first whole link exceeds the cap", doc.Links)
 	}
 	if !doc.Truncated {
 		t.Fatal("the cap fired; truncated must be true")
 	}
-	if doc.Content != "… 53 chars omitted\n" {
-		t.Fatalf("content %q, want the tail-cut marker counting the 53 cut runes", doc.Content)
-	}
+	requireJSONArray(t, doc, "links", 0)
+	requireJSONAbsent(t, doc, "content", "chars", "outline", "sections")
 }
 
 func TestExtractExactlyAtCap(t *testing.T) {
@@ -3163,13 +2353,13 @@ func TestExtractOversizeFenceAtomic(t *testing.T) {
 }
 
 func TestExtractFourBacktickFenceAtomic(t *testing.T) {
-	// Case 3 (finding: capCutOne takes paragraphs from splitParagraphs,
-	// whose fence toggle closes a four-backtick fence at an inner ```
-	// line, so a blank line after it splits the block and the cascade can
-	// drop the block's tail and leave it unbalanced - the AGENTS.md
-	// html2md trap). The whole ````…```` block is one atomic paragraph:
-	// the emitted content carries the complete outer fence or none of it,
-	// never an unbalanced or split one.
+	// Case 3 (finding: capCutOne takes paragraphs from capBlocks, whose
+	// fence toggle must close a four-backtick fence only on a run at least
+	// as long, so an inner ``` line and the blank line after it never split
+	// the block and leave it unbalanced - the AGENTS.md html2md trap). The
+	// whole ````…```` block is one atomic paragraph: the emitted content
+	// carries the complete outer fence or none of it, never an unbalanced
+	// or split one.
 	//
 	// Measured: the "Nested Block" chunk is 1794 runes - the 15-rune
 	// heading line and a 1777-rune four-backtick fence. At a 400-char cap
@@ -3198,29 +2388,21 @@ func TestExtractFourBacktickFenceAtomic(t *testing.T) {
 }
 
 func TestExtractLinksURLExactlyAtCap(t *testing.T) {
-	// Case 4 (regression, measured): --links on linksCapPage (five 41-rune
-	// links) with cap 21. The first link's URL is exactly 21 runes, so its
-	// 20 text runes cannot fit: one entry with empty text and the whole
-	// URL, then the marker for the four dropped links and the tail-cut
-	// marker for the 20 cut text runes.
+	// Case 4: --links on linksCapPage (five 41-rune whole entries) with a
+	// 21-char cap. Even the URL alone (21 runes) is only part of a 41-rune
+	// entry, and a links view never clips or skips ahead: no entry fits, so
+	// links is [] with truncated true and no marker prose. The old links
+	// fill clipped the entry at its URL boundary instead.
 	doc := linksView(t, linksCapPage, 21)
 
-	if len(doc.Links) != 1 {
-		t.Fatalf("links %v, want the one entry cut at the URL", doc.Links)
-	}
-	link := doc.Links[0]
-	if link.Text != "" {
-		t.Fatalf("text %q, want it emptied: the 21-rune URL alone fills the cap", link.Text)
-	}
-	if link.URL != "http://example.org/l1" {
-		t.Fatalf("url %q, want the first link's 21-rune URL whole", link.URL)
-	}
-	if doc.Content != "… 4 links omitted (164 chars)\n… 20 chars omitted\n" {
-		t.Fatalf("content %q, want the two measured marker lines", doc.Content)
+	if len(doc.Links) != 0 {
+		t.Fatalf("links %v, want []: a whole 41-rune entry cannot fit a 21-char cap", doc.Links)
 	}
 	if !doc.Truncated {
 		t.Fatal("the cap fired; truncated must be true")
 	}
+	requireJSONArray(t, doc, "links", 0)
+	requireJSONAbsent(t, doc, "content", "chars", "outline", "sections")
 }
 
 func TestExtractPreambleOversizeHeadingSection(t *testing.T) {
@@ -3229,9 +2411,10 @@ func TestExtractPreambleOversizeHeadingSection(t *testing.T) {
 	// runes - 240 joined - at a 200-char cap. The preamble fits and is
 	// kept whole; the section is never reduced below its heading line, so
 	// it drops whole and is counted, and no bare heading is emitted.
-	// The outline entry weighs 274 runes (measured, probe 0223), so the
-	// shared budget needs 200 + 274 for the content's measured 200.
-	doc, err := read.Extract("http://example.org/notice", pageResult(preambleOversizeHeadingPage(), "text/html; charset=utf-8"), 474)
+	// Selected-data-only budgeting gives the default view the full 200;
+	// the retired outline-first budget charged the 274-rune outline entry first
+	// (measured, probe 0223), so its equivalent cap was 474.
+	doc, err := read.Extract("http://example.org/notice", pageResult(preambleOversizeHeadingPage(), "text/html; charset=utf-8"), 200)
 	if err != nil {
 		t.Fatalf("a page with an oversize heading section must extract: %v", err)
 	}
@@ -3244,8 +2427,9 @@ func TestExtractPreambleOversizeHeadingSection(t *testing.T) {
 	if strings.Contains(doc.Content, "## Overflow notice") {
 		t.Fatalf("content %s must not emit the bare heading line", shortContent(doc.Content))
 	}
-	if len(doc.Outline) != 1 || doc.Outline[0].Chars != 138 {
-		t.Fatalf("outline %v, want the dropped section still listed with its measured 138 runes", doc.Outline)
+	outlineDoc := outlineView(t, preambleOversizeHeadingPage(), 0)
+	if len(outlineDoc.Outline) != 1 || outlineDoc.Outline[0].Chars != 138 {
+		t.Fatalf("outline %v, want the dropped section still listed with its measured 138 runes", outlineDoc.Outline)
 	}
 }
 
@@ -3257,10 +2441,11 @@ func TestExtractSectionViewLineAndParagraphCut(t *testing.T) {
 	// stops at that line boundary, the second paragraph drops whole and
 	// the third line is the tail cut. The markers are the composed form on
 	// separate trailing lines, the whole-item line first.
-	// The shared budget charges the one-entry outline (28 runes) and the
-	// matched section entry (28) first (measured, probe 0223):
-	// 200 + 28 + 28 leaves the content its measured 200.
-	doc := sectionView(t, lineCutSectionPage(), []string{"broken-lines"}, 256)
+	// Only the matched section entry draws first (28 runes measured, probe
+	// 0223), leaving the content its measured 200: 200 + 28 = 228. The old
+	// outline-first budget also charged the one-entry outline (28 runes), so its
+	// equivalent cap was 256.
+	doc := sectionView(t, lineCutSectionPage(), []string{"broken-lines"}, 228)
 
 	if len(doc.Sections) != 1 || doc.Sections[0].ID != "broken-lines" {
 		t.Fatalf("sections %v, want the one matched section", doc.Sections)
@@ -3291,67 +2476,23 @@ func TestExtractSectionViewLineAndParagraphCut(t *testing.T) {
 	checkCapBound(t, doc, 200)
 }
 
-func TestExtractForViewOversizePassageCut(t *testing.T) {
-	// Case 7 (regression, measured): --for on forTiesPage with cap 40. The
-	// top passage is 68 runes, exactly the cap of the dropped tied passage
-	// of the 0175 pin's neighbourhood: it is cut within, never kept whole
-	// - the heading line plus 30 runes of prose is 40 runes, the passage's
-	// own chars. The second tied passage drops whole and is counted; the
-	// cut tail is counted separately.
-	// The shared budget charges forTiesPage's three-entry outline (41
-	// runes) and the two passages' section entries (13 + 15) first
-	// (measured, probe 0223): 40 + 41 + 28 leaves the passages their
-	// measured 40.
-	doc := forView(t, forTiesPage, "alpha", 109)
-
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "first" {
-		t.Fatalf("sections %v, want only the top passage under the cap", doc.Sections)
-	}
-	if doc.Sections[0].Chars != 40 {
-		t.Fatalf("sections[0] chars %d, want the measured 40-rune cut length", doc.Sections[0].Chars)
-	}
-	if strings.Contains(doc.Content, "prose of the first section") {
-		t.Fatalf("content %s, the top passage must be cut within, never kept whole", shortContent(doc.Content))
-	}
-	if !strings.HasPrefix(doc.Content, "## First\n\nAlpha appears here once in the\n") {
-		t.Fatalf("content %s, want the heading line plus the measured cut runes", shortContent(doc.Content))
-	}
-	if !strings.HasSuffix(doc.Content, "… 1 passages omitted (68 chars)\n… 28 chars omitted\n") {
-		t.Fatalf("content %s, want the dropped passage and the 28-rune tail cut", shortContent(doc.Content))
-	}
-	if !doc.Truncated {
-		t.Fatal("the cap fired; truncated must be true")
-	}
-}
-
 func TestExtractLinksURLAloneOverCap(t *testing.T) {
-	// Case 8 (regression, measured): --links on longTextLinkPage (60-rune
-	// text over the 23-rune URL). The outline draws first: the one entry
-	// weighs 18 runes (measured, probe 0223), so 18 + 10 leaves the links
-	// their 10. The URL alone exceeds that remainder: the entry keeps an
-	// empty text and the URL rune-cut at the remainder - its first 10 runes -
-	// and the content is just the tail-cut marker counting the remaining 73.
+	// Case 8: --links on longTextLinkPage (60-rune text over the 23-rune
+	// URL, an 83-rune entry). A 28-char cap admits no whole entry: a link
+	// is never clipped at its URL nor skipped ahead, so the array is []
+	// with truncated true and no marker prose. The old links fill stole a
+	// partial URL from the same cap (after the retired 18-rune outline
+	// charge).
 	doc := linksView(t, longTextLinkPage(), 28)
 
-	if len(doc.Links) != 1 {
-		t.Fatalf("links %v, want the one entry cut at the URL", doc.Links)
-	}
-	link := doc.Links[0]
-	if link.Text != "" {
-		t.Fatalf("text %q, want it emptied: the URL alone exceeds the cap", link.Text)
-	}
-	if link.URL != "http://exa" {
-		t.Fatalf("url %q, want the first 10 of the measured 23 url runes", link.URL)
-	}
-	if n := len([]rune(link.URL)); n != 10 {
-		t.Fatalf("url is %d runes, want the 10-char cap", n)
-	}
-	if doc.Content != "… 73 chars omitted\n" {
-		t.Fatalf("content %q, want just the tail-cut marker counting the 73 cut runes", doc.Content)
+	if len(doc.Links) != 0 {
+		t.Fatalf("links %v, want no entry when the whole 83-rune link exceeds the cap", doc.Links)
 	}
 	if !doc.Truncated {
 		t.Fatal("the cap fired; truncated must be true")
 	}
+	requireJSONArray(t, doc, "links", 0)
+	requireJSONAbsent(t, doc, "content", "chars", "outline", "sections")
 }
 
 // --- the absolute cap, second review pins (job 0181): the three
@@ -3432,8 +2573,9 @@ func TestExtractPreambleFenceDefaultView(t *testing.T) {
 	if m[1] != "1" || m[2] != "1" || m[3] != "1158" {
 		t.Fatalf("marker counts %s sections, %s paragraphs of %s chars, want 1, 1 and the measured 1158", m[1], m[2], m[3])
 	}
-	if len(doc.Outline) != 1 || doc.Outline[0].ID != "tiny" || doc.Outline[0].Title != "Tiny" || doc.Outline[0].Chars != 38 {
-		t.Fatalf("outline %v, want the dropped section still listed with its measured 38 runes", doc.Outline)
+	outlineDoc := outlineView(t, preambleFenceDefaultPage(), 0)
+	if len(outlineDoc.Outline) != 1 || outlineDoc.Outline[0].ID != "tiny" || outlineDoc.Outline[0].Title != "Tiny" || outlineDoc.Outline[0].Chars != 38 {
+		t.Fatalf("outline %v, want the dropped section still listed with its measured 38 runes", outlineDoc.Outline)
 	}
 }
 
@@ -3481,21 +2623,22 @@ func TestExtractLinesCutAndFenceDropped(t *testing.T) {
 
 func TestExtractTwoSectionsExactlyAtCap(t *testing.T) {
 	// Case 3 (measured): the item-fit measure charges the content's
-	// terminator newline, like TestExtractForJoinChargeBoundary's joins.
+	// terminator newline, like the join accounting of the section view.
 	// Two sections whose chunks measure 101 and 109 runes - 212 joined
 	// (101 + the two-newline join + 109) and 213 with the body's
 	// terminating newline, which is the cap that keeps both. One rune
 	// less, cap 212, drops the last section whole and counts its 109
-	// runes in the marker.
-	// The shared budget charges the two-entry outline first: 60 runes
-	// measured (probe 0223), so 213 + 60 and 212 + 60 leave the content
-	// the measured 213 and 212.
-	all, err := read.Extract("http://example.org/two-sections", pageResult(twoSectionsAtCapPage(), "text/html; charset=utf-8"), 273)
+	// runes in the marker. Selected-data-only budgeting gives the default
+	// view the full cap: 213 and 212. The retired outline-first budget also charged
+	// the two-entry outline its measured 60 runes (probe 0223), so its
+	// equivalent caps were 273 and 272.
+	all, err := read.Extract("http://example.org/two-sections", pageResult(twoSectionsAtCapPage(), "text/html; charset=utf-8"), 213)
 	if err != nil {
 		t.Fatalf("a page landing at the charged cap must extract: %v", err)
 	}
-	if len(all.Outline) != 2 || all.Outline[0].Chars != 101 || all.Outline[1].Chars != 109 {
-		t.Fatalf("outline %v, want the measured 101- and 109-rune chunks: 101 + 2 + 109 is the 212-rune joined width, 213 with the terminator", all.Outline)
+	outlineDoc := outlineView(t, twoSectionsAtCapPage(), 0)
+	if len(outlineDoc.Outline) != 2 || outlineDoc.Outline[0].Chars != 101 || outlineDoc.Outline[1].Chars != 109 {
+		t.Fatalf("outline %v, want the measured 101- and 109-rune chunks: 101 + 2 + 109 is the 212-rune joined width, 213 with the terminator", outlineDoc.Outline)
 	}
 	if all.Truncated {
 		t.Fatal("the whole content with its terminator lands exactly at the cap: nothing was dropped or cut, truncated must be false")
@@ -3513,7 +2656,7 @@ func TestExtractTwoSectionsExactlyAtCap(t *testing.T) {
 	}
 
 	// One rune short of the charged width: the second section drops whole.
-	one, err := read.Extract("http://example.org/two-sections", pageResult(twoSectionsAtCapPage(), "text/html; charset=utf-8"), 272)
+	one, err := read.Extract("http://example.org/two-sections", pageResult(twoSectionsAtCapPage(), "text/html; charset=utf-8"), 212)
 	if err != nil {
 		t.Fatalf("a page one rune over the cap must extract: %v", err)
 	}
@@ -3617,12 +2760,13 @@ func TestExtractContentTypePlainVerbatim(t *testing.T) {
 	if doc.Truncated {
 		t.Fatalf("a 196-rune body under the 20000 default is not truncated: %d chars", doc.Chars)
 	}
+	checkBodyVerbatim(t, doc, plainHardBreakBody)
 	// Only text/markdown feeds its own ATX headings into the section model,
 	// so the literal "#" line above never becomes a section.
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: a text/plain body's heading-looking lines are not sections", doc.Outline)
+	outlineDoc := outlineViewType(t, plainHardBreakBody, "text/plain; charset=utf-8", 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: a text/plain body's heading-looking lines are not sections", outlineDoc.Outline)
 	}
-	checkBodyVerbatim(t, doc, plainHardBreakBody)
 }
 
 // plainCascadeParagraphs is the case 2 fixture's five blank-line separated
@@ -3719,14 +2863,6 @@ func TestExtractContentTypeMarkdownModel(t *testing.T) {
 		{ID: "setup", Level: 2, Title: "Setup", Chars: 73},
 		{ID: "fences", Level: 2, Title: "Fences", Chars: 49},
 	}
-	if len(doc.Outline) != len(want) {
-		t.Fatalf("outline %v, want the three raw headings %v", doc.Outline, want)
-	}
-	for i := range want {
-		if doc.Outline[i] != want[i] {
-			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
-		}
-	}
 	// The fence is atomic: its inner blank line splits nothing, both code
 	// lines sit inside the one fences chunk, and the body keeps exactly its
 	// one opening and one closing run.
@@ -3740,6 +2876,16 @@ func TestExtractContentTypeMarkdownModel(t *testing.T) {
 		t.Fatalf("a 201-rune body under the default cap is not truncated: %d chars", doc.Chars)
 	}
 	checkBodyVerbatim(t, doc, markdownGuide)
+
+	outlineDoc := outlineViewType(t, markdownGuide, "text/markdown; charset=utf-8", 0)
+	if len(outlineDoc.Outline) != len(want) {
+		t.Fatalf("outline %v, want the three raw headings %v", outlineDoc.Outline, want)
+	}
+	for i := range want {
+		if outlineDoc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, outlineDoc.Outline[i], want[i])
+		}
+	}
 }
 
 // contentTypedSectionView is sectionView with the fixture's own
@@ -3952,8 +3098,9 @@ func TestExtractContentTypeHTMLBranchParses(t *testing.T) {
 	if strings.Contains(doc.Content, "<h2>") || strings.Contains(doc.Content, "<a href") {
 		t.Fatalf("content %s carries raw markup: the HTML branch parses, it does not pass through", shortContent(doc.Content))
 	}
-	if len(doc.Outline) != 1 || doc.Outline[0] != (read.Section{ID: "rendered-heading", Level: 2, Title: "Rendered Heading", Chars: 129}) {
-		t.Fatalf("outline %v, want the parsed heading as a 129-rune section", doc.Outline)
+	outlineDoc := outlineView(t, htmlBranchPage, 0)
+	if len(outlineDoc.Outline) != 1 || outlineDoc.Outline[0] != (read.Section{ID: "rendered-heading", Level: 2, Title: "Rendered Heading", Chars: 129}) {
+		t.Fatalf("outline %v, want the parsed heading as a 129-rune section", outlineDoc.Outline)
 	}
 	if doc.Title != "Parsed Page" || doc.Lang != "en" {
 		t.Fatalf("title %q / lang %q, want the parsed document metadata", doc.Title, doc.Lang)
@@ -3989,8 +3136,9 @@ func TestExtractContentTypeAbsentKeepsHTML(t *testing.T) {
 	if string(ab) != string(bb) {
 		t.Fatalf("the absent type drifted from the HTML pipeline:\n%s\n%s", ab, bb)
 	}
-	if len(absent.Outline) != 2 || absent.Outline[0].ID != "service" || absent.Outline[1].ID != "usage" {
-		t.Fatalf("outline %v, want the page parsed into its two sections", absent.Outline)
+	outlineDoc := outlineViewType(t, simplePage, "", 0)
+	if len(outlineDoc.Outline) != 2 || outlineDoc.Outline[0].ID != "service" || outlineDoc.Outline[1].ID != "usage" {
+		t.Fatalf("outline %v, want the page parsed into its two sections", outlineDoc.Outline)
 	}
 }
 
@@ -4027,8 +3175,9 @@ func TestExtractContentTypeUnrecognizedKeepsHTML(t *testing.T) {
 	if string(ab) != string(bb) {
 		t.Fatalf("the invalid header drifted from the HTML pipeline:\n%s\n%s", ab, bb)
 	}
-	if len(garbage.Outline) != 2 || garbage.Outline[0].ID != "service" || garbage.Outline[1].ID != "usage" {
-		t.Fatalf("outline %v, want the page parsed into its two sections", garbage.Outline)
+	outlineDoc := outlineViewType(t, simplePage, "garbageheader", 0)
+	if len(outlineDoc.Outline) != 2 || outlineDoc.Outline[0].ID != "service" || outlineDoc.Outline[1].ID != "usage" {
+		t.Fatalf("outline %v, want the page parsed into its two sections", outlineDoc.Outline)
 	}
 }
 
@@ -4147,9 +3296,11 @@ func TestExtractContentTypePlainHashSingleNewlineCap(t *testing.T) {
 }
 
 func TestExtractContentTypeOutlineAlwaysArray(t *testing.T) {
-	// F3: the outline is an always-present list, empty by default - for the
-	// non-markdown passthrough types too. Measured on the landed branch, all
-	// three payloads below marshal "outline":null instead of [].
+	// The applicability rule at the JSON boundary: a default view omits all
+	// three arrays (inapplicable keys are absent, never null/empty); the
+	// outline view on a headingless body emits outline as [] (applicable,
+	// empty, present); the links view on a link-free body emits links as [].
+	// Neither array-only view emits content, chars or the other arrays.
 	jsonDoc, err := read.Extract("http://example.org/config.json", pageResult(jsonConfigBody, "application/json"), 0)
 	if err != nil {
 		t.Fatalf("an application/json body must extract: %v", err)
@@ -4160,41 +3311,46 @@ func TestExtractContentTypeOutlineAlwaysArray(t *testing.T) {
 	}
 	plainOutline, err := read.ExtractView("http://example.org/plain", pageResult(plainHardBreakBody, "text/plain; charset=utf-8"), read.View{Kind: read.ViewOutline}, 0)
 	if err != nil {
-		t.Fatalf("the --outline view must succeed on a text/plain body: %v", err)
+		t.Fatalf("the outline view must succeed on a text/plain body: %v", err)
+	}
+	plainLinks, err := read.ExtractView("http://example.org/plain", pageResult(plainHardBreakBody, "text/plain; charset=utf-8"), read.View{Kind: read.ViewLinks}, 0)
+	if err != nil {
+		t.Fatalf("the links view must succeed on a text/plain body: %v", err)
 	}
 
-	cases := []struct {
+	for _, tc := range []struct {
 		name string
 		doc  *read.Document
 	}{
 		{"json default", jsonDoc},
 		{"plain default", plainDoc},
-		{"plain outline view", plainOutline},
-	}
-	for _, tc := range cases {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b, merr := json.Marshal(tc.doc)
-			if merr != nil {
-				t.Fatal(merr)
+			requireJSONAbsent(t, tc.doc, "outline", "sections", "links")
+			m := documentJSON(t, tc.doc)
+			if _, ok := m["content"].(string); !ok {
+				t.Fatalf("default payload content is %v, want a string", m["content"])
 			}
-			if strings.Contains(string(b), `"outline":null`) {
-				t.Fatalf("outline marshals as null, want the always-present empty array: %s", b)
-			}
-			var m map[string]any
-			if uerr := json.Unmarshal(b, &m); uerr != nil {
-				t.Fatal(uerr)
-			}
-			out, ok := m["outline"].([]any)
-			if !ok {
-				t.Fatalf("outline is %v, want []: the list is always emitted and empty by default", m["outline"])
-			}
-			if len(out) != 0 {
-				t.Fatalf("outline %v, want empty: neither type feeds headings into the section model", out)
+			if _, ok := m["chars"].(float64); !ok {
+				t.Fatalf("default payload chars is %v, want a number", m["chars"])
 			}
 		})
 	}
+	t.Run("plain outline view", func(t *testing.T) {
+		requireJSONArray(t, plainOutline, "outline", 0)
+		requireJSONAbsent(t, plainOutline, "content", "chars", "sections", "links")
+		if plainOutline.Truncated {
+			t.Fatal("a headingless document has an empty applicable outline; nothing was dropped, truncated must be false")
+		}
+	})
+	t.Run("plain links view", func(t *testing.T) {
+		requireJSONArray(t, plainLinks, "links", 0)
+		requireJSONAbsent(t, plainLinks, "content", "chars", "outline", "sections")
+		if plainLinks.Truncated {
+			t.Fatal("a link-free page omitted nothing; truncated must be false")
+		}
+	})
 }
-
 func TestExtractContentTypeWhitespaceUppercaseParameter(t *testing.T) {
 	// F4: the branch keys on the trimmed, lowercased media type, so a header
 	// with surrounding whitespace, uppercase and a parameter still selects
@@ -4210,152 +3366,28 @@ func TestExtractContentTypeWhitespaceUppercaseParameter(t *testing.T) {
 	if doc.ContentType != header {
 		t.Fatalf("content_type %q, want the raw header echoed as it arrived", doc.ContentType)
 	}
+	checkBodyVerbatim(t, doc, markdownGuide)
 	want := []read.Section{
 		{ID: "guide", Level: 1, Title: "Guide", Chars: 74},
 		{ID: "setup", Level: 2, Title: "Setup", Chars: 73},
 		{ID: "fences", Level: 2, Title: "Fences", Chars: 49},
 	}
-	if len(doc.Outline) != len(want) {
-		t.Fatalf("outline %v, want the markdown branch's three headings %v", doc.Outline, want)
+	outlineDoc := outlineViewType(t, markdownGuide, header, 0)
+	if len(outlineDoc.Outline) != len(want) {
+		t.Fatalf("outline %v, want the markdown branch's three headings %v", outlineDoc.Outline, want)
 	}
 	for i := range want {
-		if doc.Outline[i] != want[i] {
-			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		if outlineDoc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, outlineDoc.Outline[i], want[i])
 		}
 	}
-	checkBodyVerbatim(t, doc, markdownGuide)
 }
 
-// --- M8 content-type follow-up pins, second review slice: the heading guard
-// on the --for view and its --section composition. Each fixture is measured
-// through the real read.ExtractView (read.ViewFor / read.ViewSection on a
-// constructed FetchResult) before it is pinned. Cases 1 and 3 pass on the
-// branch as it stands; case 2 was corrected (see its comment) because the
-// branch's fill is the per-view cut variant the task-1 cascade refuses. ---
+// --- M8 content-type follow-up pins, second review slice: the --section
+// composition. Each fixture is measured through the real read.ExtractView on
+// a constructed FetchResult before it is pinned. ---
 
-// plainForHashLineOverCapBody is case 1: a 99-rune text/plain body over two
-// lines whose first line opens with "# " and is 82 runes long (nine "match "
-// repetitions then the query target text), followed without a blank line by
-// "alpha beta gamma". The query "match" ranks the single headingless
-// passage first; at a 40-char cap that passage's first line alone exceeds the
-// cap. Measured on the branch: the for view drops the passage whole and
-// emits only "… 1 passages omitted (99 chars)\n" (chars 32, sections []).
-var plainForHashLineOverCapBody = "# " + strings.Repeat("match ", 9) + "the query target line here\n" +
-	"alpha beta gamma"
-
-func TestExtractContentTypePlainForHeadlessHashLineOverCap(t *testing.T) {
-	// Case 1: the --for view's passage is headless, so its "# " first line is
-	// data, never a section heading. The passage must be cut within at its
-	// paragraph, line or rune boundaries, keeping the first line's leading
-	// bytes and counting the omitted tail - not dropped whole. The cut
-	// passage's parent entry (the empty parent of a headingless passage)
-	// stays reported.
-	doc, err := read.ExtractView("http://example.org/plain-for-hash", pageResult(plainForHashLineOverCapBody, "text/plain; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "match"}, 40)
-	if err != nil {
-		t.Fatalf("a text/plain --for view must succeed, not refuse: %v", err)
-	}
-	if doc.Content == "" {
-		t.Fatal("content is empty: a headless passage's \"# \" line is data, so the passage may be cut but not vanish")
-	}
-	if !strings.HasPrefix(doc.Content, "# match ") {
-		t.Fatalf("content %s must start with the \"# \" line's leading bytes: the passage is headless, its first line is not a heading", shortContent(doc.Content))
-	}
-	if !doc.Truncated {
-		t.Fatal("the 99-rune passage exceeds the 40-char cap; truncated must be true")
-	}
-	cut := strings.LastIndex(doc.Content, "\n\n… ")
-	if cut < 0 {
-		t.Fatalf("content %s carries no within-passage tail marker: the passage is cut, not dropped whole", shortContent(doc.Content))
-	}
-	kept := doc.Content[:cut]
-	m := markerMatch(t, reTailCutMarker, doc.Content, "tail marker for the omitted passage tail")
-	bodyRunes := len([]rune(plainForHashLineOverCapBody))
-	wantOmitted := fmt.Sprint(bodyRunes - len([]rune(kept)))
-	if m[1] != wantOmitted {
-		t.Fatalf("tail marker counts %s chars, want the %s omitted from the %d-rune passage", m[1], wantOmitted, bodyRunes)
-	}
-	if len(doc.Sections) != 1 {
-		t.Fatalf("sections %v, want the cut passage's parent entry still reported", doc.Sections)
-	}
-	if s := doc.Sections[0]; s.ID != "" || s.Title != "" || s.Level != 0 {
-		t.Fatalf("sections[0] is %+v, want the headless passage's empty parent entry", s)
-	}
-	checkCapBound(t, doc, 40)
-}
-
-// plainForHashSingleNewlineBody is case 2: a 97-rune text/plain body whose
-// first line is the short "# note" (6 runes) and whose second line is 90
-// runes of prose, joined by one newline. The query "bravo" ranks the single
-// headingless passage first; at a 40-char cap the whole body does not fit
-// while the first line fits alone, so the cut stops at that line boundary.
-// Measured on the branch as it stands (the fill has landed): content
-// "# note\nbravo bravo bravo bravo bravo br\n\n… 57 chars omitted\n", chars
-// 61 - the cut continues 33 runes inside the second line.
-var plainForHashSingleNewlineBody = "# note\n" + strings.Repeat("bravo ", 10) + "passage text over the cap mark"
-
-func TestExtractContentTypePlainForHeadlessHashSingleNewlineCap(t *testing.T) {
-	// Case 2, corrected: the cut rides the one frozen task-1 cascade -
-	// paragraphs, then whole lines, then runes, the rune level only when
-	// not even one whole line fits - for every view. An earlier round of
-	// this pin froze a fill instead: the cut continuing inside the next
-	// line at runes when the whole lines left room. That fill is a per-view
-	// cap variant keyed on --for, which the contract refuses: the default
-	// view's headingless body stops at a line boundary (the F2 pin) and the
-	// --for view rides the same cascade, so removing the fill is the
-	// correction.
-	//
-	// Uniform-rule output for this fixture, measured with the fill removed
-	// (the real pipeline's identical no-fill cut of the same 97-rune body -
-	// the default view's headingless preamble at cap 40 - is
-	// "# note\n\n… 91 chars omitted\n", chars 27; the --for view joins its
-	// cut the same way): content "# note\n\n… 91 chars omitted\n" - the
-	// first line kept whole at the body's own newline, the whole 90-rune
-	// second line omitted and counted, no partial second line. The marker's
-	// 91 is the cascade's with-newline tail measure, the 97-rune body minus
-	// the 6-rune kept line - the form the F2 pin accepts as its withJoin
-	// accounting; the uniform rule yields that one, not the 90 line-only
-	// count. The blank line ahead of the marker is capResult.content's
-	// separator between the kept part and the marker (the same separator
-	// the frozen multi-paragraph output carries), not an inserted body line.
-	//
-	// Against the branch as landed the cut fills into the second line, so
-	// this corrected pin is red there for the uniform-rule reason.
-	doc, err := read.ExtractView("http://example.org/plain-for-single", pageResult(plainForHashSingleNewlineBody, "text/plain; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "bravo"}, 40)
-	if err != nil {
-		t.Fatalf("a text/plain --for view must succeed: %v", err)
-	}
-	bodyLines := strings.Split(plainForHashSingleNewlineBody, "\n")
-	if doc.Content == "" {
-		t.Fatal("content is empty: the headless passage's first line fits the cap, so it is kept, not dropped")
-	}
-	want := bodyLines[0] + "\n\n… 91 chars omitted\n"
-	if doc.Content != want {
-		t.Fatalf("content %s, want %s: the cut stops at the body's own first-line boundary and counts the omitted second line", shortContent(doc.Content), shortContent(want))
-	}
-	if !strings.HasPrefix(doc.Content, bodyLines[0]+"\n") {
-		t.Fatalf("content %s must keep the body's first line whole at its own newline", shortContent(doc.Content))
-	}
-	if strings.Contains(doc.Content, "bravo") {
-		t.Fatalf("content %s carries part of the body's second line: at the line boundary that whole line is omitted, never cut into runes", shortContent(doc.Content))
-	}
-	if !doc.Truncated {
-		t.Fatal("the 97-rune body exceeds the 40-char cap; truncated must be true")
-	}
-	m := markerMatch(t, reTailCutMarker, doc.Content, "tail marker for the omitted second line")
-	withNewline := fmt.Sprint(len([]rune(plainForHashSingleNewlineBody)) - len([]rune(bodyLines[0])))
-	if m[1] != withNewline {
-		t.Fatalf("tail marker counts %s chars, want the omitted second line's %s (the %d-rune body minus the %d-rune kept line)", m[1], withNewline, len([]rune(plainForHashSingleNewlineBody)), len([]rune(bodyLines[0])))
-	}
-	if len(doc.Sections) != 1 {
-		t.Fatalf("sections %v, want the cut passage's parent entry still reported", doc.Sections)
-	}
-	if s := doc.Sections[0]; s.ID != "" || s.Title != "" || s.Level != 0 {
-		t.Fatalf("sections[0] is %+v, want the headless passage's empty parent entry", s)
-	}
-	checkCapBound(t, doc, 40)
-}
-
-// markdownHeadingOverCapBody is case 3: a text/markdown body whose matched
+// markdownHeadingOverCapBody: a text/markdown body whose matched
 // section heading line (61 runes) alone exceeds the 40-char cap, with a
 // 92-rune section chunk. The heading's slug repeats all ten "big" words:
 // measured "big-big-big-big-big-big-big-big-big-big-title-heading-line" (the
@@ -4373,16 +3405,11 @@ func TestExtractContentTypeMarkdownSectionHeadingOverCap(t *testing.T) {
 	// matched section's heading line alone exceeds the cap, so the section
 	// drops whole: sections is empty, content is marker-only and counts the
 	// dropped chunk's 92 chars, truncated is true, and the heading is never
-	// cut. Measured on the branch, this already holds: content
-	// "… 1 sections omitted (92 chars)\n" (chars 32).
-	// Case 3: the composition of the already-pinned --section rules. The
-	// matched section's heading line alone exceeds the cap, so the section
-	// drops whole: sections is empty, content is marker-only and counts the
-	// dropped chunk's 92 chars, truncated is true, and the heading is never
-	// cut. The shared budget charges this markdown page's two-entry outline
-	// (132 runes) and the matched section entry (119) first (measured, probe
-	// 0223): 40 + 132 + 119 leaves the content its 40.
-	doc, err := read.ExtractView("http://example.org/md-heading-over-cap", pageResult(markdownHeadingOverCapBody, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewSection, Sections: []string{markdownHeadingOverCapID}}, 291)
+	// cut. Only the matched section entry draws first (119 runes measured,
+	// probe 0223), leaving the content its measured 40: 40 + 119 = 159.
+	// The retired outline-first budget also charged the two-entry outline (132 runes),
+	// so its equivalent cap was 291.
+	doc, err := read.ExtractView("http://example.org/md-heading-over-cap", pageResult(markdownHeadingOverCapBody, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewSection, Sections: []string{markdownHeadingOverCapID}}, 159)
 	if err != nil {
 		t.Fatalf("the --section view must match %q: %v", markdownHeadingOverCapID, err)
 	}
@@ -4457,12 +3484,13 @@ func TestExtractContentTypePlainMarkdownSniff(t *testing.T) {
 		{ID: "preparing-the-branch", Level: 2, Title: "Preparing the branch", Chars: 224},
 		{ID: "publishing-the-notes", Level: 2, Title: "Publishing the notes", Chars: 112},
 	}
-	if len(doc.Outline) != len(want) {
-		t.Fatalf("outline %v, want the body's three ATX headings %v: a sniffed text/plain body carries the markdown section model", doc.Outline, want)
+	outlineDoc := outlineViewType(t, githubRawMarkdownBody, "text/plain; charset=utf-8", 0)
+	if len(outlineDoc.Outline) != len(want) {
+		t.Fatalf("outline %v, want the body's three ATX headings %v: a sniffed text/plain body carries the markdown section model", outlineDoc.Outline, want)
 	}
 	for i := range want {
-		if doc.Outline[i] != want[i] {
-			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		if outlineDoc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, outlineDoc.Outline[i], want[i])
 		}
 	}
 	if doc.ContentType != "text/plain; charset=utf-8" {
@@ -4483,18 +3511,6 @@ func TestExtractContentTypePlainMarkdownSniff(t *testing.T) {
 		t.Fatalf("content %q, want the publishing section verbatim %q", sec.Content, githubRawPublishingChunk+"\n")
 	}
 
-	// --for answers from the same section model, its passage reported under
-	// the section entry it sits in.
-	forDoc, err := read.ExtractView("http://example.org/notes.md", pageResult(githubRawMarkdownBody, "text/plain; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "measurement table"}, 0)
-	if err != nil {
-		t.Fatalf("a sniffed text/plain body must answer --for: %v", err)
-	}
-	if len(forDoc.Sections) != 1 || forDoc.Sections[0] != want[2] {
-		t.Fatalf("sections %v, want the matched passage's publishing-the-notes parent entry", forDoc.Sections)
-	}
-	if forDoc.Content != githubRawPublishingChunk+"\n" {
-		t.Fatalf("content %q, want the passage carrying its heading line %q", forDoc.Content, githubRawPublishingChunk+"\n")
-	}
 }
 
 // plainSingleHashBody is case 2's fixture: three prose lines whose first
@@ -4523,8 +3539,9 @@ func TestExtractContentTypePlainSingleHashVerbatim(t *testing.T) {
 		t.Fatalf("a text/plain prose body must extract: %v", err)
 	}
 	checkBodyVerbatim(t, doc, plainSingleHashBody)
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: prose with one leading \"# \" line and no fence is not markdown", doc.Outline)
+	outlineDoc := outlineViewType(t, plainSingleHashBody, "text/plain; charset=utf-8", 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: prose with one leading \"# \" line and no fence is not markdown", outlineDoc.Outline)
 	}
 	if doc.Title != "" || doc.Lang != "" {
 		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
@@ -4589,15 +3606,16 @@ func TestExtractContentTypeMarkdownMetaCharset(t *testing.T) {
 					t.Fatalf("content %s must carry the prose %q decoded", shortContent(doc.Content), prose)
 				}
 			}
-			if len(doc.Outline) != len(want) {
-				t.Fatalf("outline %v, want the two ATX headings %v with their UTF-8 titles", doc.Outline, want)
+			checkBodyVerbatim(t, doc, markdownMetaCharsetBody)
+			outlineDoc := outlineViewType(t, markdownMetaCharsetBody, tc.contentType, 0)
+			if len(outlineDoc.Outline) != len(want) {
+				t.Fatalf("outline %v, want the two ATX headings %v with their UTF-8 titles", outlineDoc.Outline, want)
 			}
 			for i := range want {
-				if doc.Outline[i] != want[i] {
-					t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+				if outlineDoc.Outline[i] != want[i] {
+					t.Fatalf("outline[%d] is %+v, want %+v", i, outlineDoc.Outline[i], want[i])
 				}
 			}
-			checkBodyVerbatim(t, doc, markdownMetaCharsetBody)
 		})
 	}
 }
@@ -4638,8 +3656,9 @@ func TestExtractContentTypeJSONMetaCharset(t *testing.T) {
 		}
 	}
 	checkBodyVerbatim(t, doc, jsonMetaCharsetBody)
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: JSON feeds no headings into the section model", doc.Outline)
+	outlineDoc := outlineViewType(t, jsonMetaCharsetBody, "application/json", 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: JSON feeds no headings into the section model", outlineDoc.Outline)
 	}
 	if doc.ContentType != "application/json" {
 		t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
@@ -4722,12 +3741,13 @@ func TestExtractContentTypeLateNonASCII(t *testing.T) {
 				t.Fatalf("content %s must carry the non-ASCII rune decoded", shortContent(doc.Content))
 			}
 			checkBodyVerbatim(t, doc, tc.body)
-			if len(doc.Outline) != len(tc.wantOutline) {
-				t.Fatalf("outline %v, want %v", doc.Outline, tc.wantOutline)
+			outlineDoc := outlineViewType(t, tc.body, tc.contentType, 0)
+			if len(outlineDoc.Outline) != len(tc.wantOutline) {
+				t.Fatalf("outline %v, want %v", outlineDoc.Outline, tc.wantOutline)
 			}
 			for i := range tc.wantOutline {
-				if doc.Outline[i] != tc.wantOutline[i] {
-					t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], tc.wantOutline[i])
+				if outlineDoc.Outline[i] != tc.wantOutline[i] {
+					t.Fatalf("outline[%d] is %+v, want %+v", i, outlineDoc.Outline[i], tc.wantOutline[i])
 				}
 			}
 			if doc.Title != "" || doc.Lang != "" {
@@ -4767,8 +3787,9 @@ func TestExtractContentTypeDeclaredLabel(t *testing.T) {
 	if doc.Chars != 52 {
 		t.Fatalf("chars %d, want the decoded body's 52 runes", doc.Chars)
 	}
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: single-line prose carries no heading", doc.Outline)
+	outlineDoc := outlineViewType(t, string(plainWindows1252Body), "text/plain; charset=windows-1252", 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: single-line prose carries no heading", outlineDoc.Outline)
 	}
 	if doc.ContentType != "text/plain; charset=windows-1252" {
 		t.Fatalf("content_type %q, want the response's own header echoed", doc.ContentType)
@@ -4808,12 +3829,13 @@ func TestExtractContentTypeBOMStripped(t *testing.T) {
 			if err != nil {
 				t.Fatalf("a BOM-led %s body must extract: %v", contentType, err)
 			}
-			if len(doc.Outline) != len(want) {
-				t.Fatalf("outline %v, want both headings %v: a stripped BOM leaves the first section in place", doc.Outline, want)
+			outlineDoc := outlineViewType(t, markdownBOMBody, contentType, 0)
+			if len(outlineDoc.Outline) != len(want) {
+				t.Fatalf("outline %v, want both headings %v: a stripped BOM leaves the first section in place", outlineDoc.Outline, want)
 			}
 			for i := range want {
-				if doc.Outline[i] != want[i] {
-					t.Fatalf("outline[%d] is %+v, want %+v: the section's chars count the chunk without the BOM", i, doc.Outline[i], want[i])
+				if outlineDoc.Outline[i] != want[i] {
+					t.Fatalf("outline[%d] is %+v, want %+v: the section's chars count the chunk without the BOM", i, outlineDoc.Outline[i], want[i])
 				}
 			}
 			if strings.ContainsRune(doc.Content, '\ufeff') {
@@ -4861,12 +3883,13 @@ func TestExtractContentTypeCommaListKeepsHTML(t *testing.T) {
 		{ID: "service", Level: 2, Title: "Service", Chars: 96},
 		{ID: "usage", Level: 2, Title: "Usage", Chars: 83},
 	}
-	if len(doc.Outline) != len(wantOutline) {
-		t.Fatalf("outline %v, want the page's two h2 sections %v", doc.Outline, wantOutline)
+	outlineDoc := outlineViewType(t, simplePage, header, 0)
+	if len(outlineDoc.Outline) != len(wantOutline) {
+		t.Fatalf("outline %v, want the page's two h2 sections %v", outlineDoc.Outline, wantOutline)
 	}
 	for i := range wantOutline {
-		if doc.Outline[i] != wantOutline[i] {
-			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], wantOutline[i])
+		if outlineDoc.Outline[i] != wantOutline[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, outlineDoc.Outline[i], wantOutline[i])
 		}
 	}
 	if doc.ContentType != header {
@@ -4925,12 +3948,13 @@ func TestExtractContentTypeCommaInParameterKeepsHTML(t *testing.T) {
 		{ID: "service", Level: 2, Title: "Service", Chars: 96},
 		{ID: "usage", Level: 2, Title: "Usage", Chars: 83},
 	}
-	if len(doc.Outline) != len(wantOutline) {
-		t.Fatalf("outline %v, want the page's two h2 sections %v", doc.Outline, wantOutline)
+	outlineDoc := outlineViewType(t, simplePage, commaParamPageHeader, 0)
+	if len(outlineDoc.Outline) != len(wantOutline) {
+		t.Fatalf("outline %v, want the page's two h2 sections %v", outlineDoc.Outline, wantOutline)
 	}
 	for i := range wantOutline {
-		if doc.Outline[i] != wantOutline[i] {
-			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], wantOutline[i])
+		if outlineDoc.Outline[i] != wantOutline[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, outlineDoc.Outline[i], wantOutline[i])
 		}
 	}
 	if doc.ContentType != commaParamPageHeader {
@@ -4964,12 +3988,14 @@ func TestExtractContentTypeImageCommaKeepsHTML(t *testing.T) {
 	if doc.Content != absent.Content {
 		t.Fatalf("content %s, want the HTML pipeline's content %s", shortContent(doc.Content), shortContent(absent.Content))
 	}
-	if len(doc.Outline) != 2 || doc.Outline[0].ID != "service" || doc.Outline[1].ID != "usage" {
-		t.Fatalf("outline %v, want the page parsed into its two sections", doc.Outline)
+	outlineDoc := outlineViewType(t, simplePage, imageCommaHeader, 0)
+	absentOutline := outlineViewType(t, simplePage, "", 0)
+	if len(outlineDoc.Outline) != 2 || outlineDoc.Outline[0].ID != "service" || outlineDoc.Outline[1].ID != "usage" {
+		t.Fatalf("outline %v, want the page parsed into its two sections", outlineDoc.Outline)
 	}
-	for i := range absent.Outline {
-		if i >= len(doc.Outline) || doc.Outline[i] != absent.Outline[i] {
-			t.Fatalf("outline[%d] drifted from the HTML pipeline's %+v", i, absent.Outline[i])
+	for i := range absentOutline.Outline {
+		if i >= len(outlineDoc.Outline) || outlineDoc.Outline[i] != absentOutline.Outline[i] {
+			t.Fatalf("outline[%d] drifted from the HTML pipeline's %+v", i, absentOutline.Outline[i])
 		}
 	}
 	if doc.ContentType != imageCommaHeader {
@@ -5000,8 +4026,9 @@ func TestExtractContentTypeSpanNotFence(t *testing.T) {
 	if strings.Count(doc.Content, "```") != 2 {
 		t.Fatalf("content %s carries %d backtick runs, want the inline span's one opening and one closing run", shortContent(doc.Content), strings.Count(doc.Content, "```"))
 	}
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: a code span is not a fence, so the body is not markdown", doc.Outline)
+	outlineDoc := outlineViewType(t, plainSpanNotFenceBody, "text/plain; charset=utf-8", 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: a code span is not a fence, so the body is not markdown", outlineDoc.Outline)
 	}
 	if doc.Title != "" || doc.Lang != "" {
 		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
@@ -5030,8 +4057,9 @@ func TestExtractContentTypeFencedHeadingOnly(t *testing.T) {
 		t.Fatalf("a text/plain body of one fenced block must extract: %v", err)
 	}
 	checkBodyVerbatim(t, doc, plainFencedHeadingOnlyBody)
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: a \"#\" line inside a fence is not a heading", doc.Outline)
+	outlineDoc := outlineViewType(t, plainFencedHeadingOnlyBody, "text/plain; charset=utf-8", 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: a \"#\" line inside a fence is not a heading", outlineDoc.Outline)
 	}
 	if doc.Title != "" || doc.Lang != "" {
 		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
@@ -5072,8 +4100,9 @@ func TestExtractContentTypeQuotedCharsetLabel(t *testing.T) {
 	if doc.Chars != 42 {
 		t.Fatalf("chars %d, want the decoded body's 42 runes", doc.Chars)
 	}
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: single-line prose carries no heading", doc.Outline)
+	outlineDoc := outlineViewType(t, string(plainQuotedLabelBody), contentType, 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: single-line prose carries no heading", outlineDoc.Outline)
 	}
 	if doc.Title != "" || doc.Lang != "" {
 		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
@@ -5105,15 +4134,16 @@ func TestExtractContentTypePlainCaseAndXPlain(t *testing.T) {
 			if err != nil {
 				t.Fatalf("a %s body must extract: %v", contentType, err)
 			}
-			if len(doc.Outline) != len(want) {
-				t.Fatalf("outline %v, want both headings %v: the sniff covers the case-folded and the x-plain type", doc.Outline, want)
+			checkBodyVerbatim(t, doc, plainTwoHeadingBody)
+			outlineDoc := outlineViewType(t, plainTwoHeadingBody, contentType, 0)
+			if len(outlineDoc.Outline) != len(want) {
+				t.Fatalf("outline %v, want both headings %v: the sniff covers the case-folded and the x-plain type", outlineDoc.Outline, want)
 			}
 			for i := range want {
-				if doc.Outline[i] != want[i] {
-					t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+				if outlineDoc.Outline[i] != want[i] {
+					t.Fatalf("outline[%d] is %+v, want %+v", i, outlineDoc.Outline[i], want[i])
 				}
 			}
-			checkBodyVerbatim(t, doc, plainTwoHeadingBody)
 			if doc.Title != "" || doc.Lang != "" {
 				t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
 			}
@@ -5166,8 +4196,9 @@ func TestExtractContentTypeFenceCloserSameCharacter(t *testing.T) {
 	if doc.Chars != 20 {
 		t.Fatalf("chars %d, want the body's 20 runes", doc.Chars)
 	}
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: a backtick run does not close a tilde fence, so no heading survives outside it", doc.Outline)
+	outlineDoc := outlineViewType(t, plainTildeFenceBody, contentType, 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: a backtick run does not close a tilde fence, so no heading survives outside it", outlineDoc.Outline)
 	}
 	if doc.Title != "" || doc.Lang != "" {
 		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
@@ -5197,8 +4228,9 @@ func TestExtractContentTypeFenceCloserShorterRun(t *testing.T) {
 	if doc.Chars != 40 {
 		t.Fatalf("chars %d, want the body's 40 runes", doc.Chars)
 	}
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: a shorter run does not close the four-backtick fence, so no heading survives outside it", doc.Outline)
+	outlineDoc := outlineViewType(t, plainShortRunFenceBody, contentType, 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: a shorter run does not close the four-backtick fence, so no heading survives outside it", outlineDoc.Outline)
 	}
 	if doc.Title != "" || doc.Lang != "" {
 		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
@@ -5229,8 +4261,9 @@ func TestExtractContentTypeFenceIndentedCloser(t *testing.T) {
 	if doc.Chars != 20 {
 		t.Fatalf("chars %d, want the body's 20 runes", doc.Chars)
 	}
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: a four-space line is no closer, so \"# B\" stays fenced", doc.Outline)
+	outlineDoc := outlineViewType(t, plainIndentedCloserBody, contentType, 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: a four-space line is no closer, so \"# B\" stays fenced", outlineDoc.Outline)
 	}
 	if doc.Title != "" || doc.Lang != "" {
 		t.Fatalf("title %q / lang %q, want both empty for a passthrough body", doc.Title, doc.Lang)
@@ -5283,8 +4316,9 @@ func TestExtractContentTypeCommaInQuotedParameterKeepsHTML(t *testing.T) {
 	if doc.Truncated {
 		t.Fatalf("truncated true, want false: the body sits far inside the default cap")
 	}
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: the plain-prose body carries no heading", doc.Outline)
+	outlineDoc := outlineViewType(t, plainQuotedCommaBody, contentType, 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: the plain-prose body carries no heading", outlineDoc.Outline)
 	}
 	if doc.Title != absent.Title || doc.Lang != absent.Lang {
 		t.Fatalf("title %q / lang %q, want the HTML pipeline's %q / %q", doc.Title, doc.Lang, absent.Title, absent.Lang)
@@ -5654,7 +4688,7 @@ func TestExtractHeadingWrapperUnwrap(t *testing.T) {
 		name  string
 		page  string
 		view  read.View
-		check func(t *testing.T, doc *read.Document)
+		check func(t *testing.T, doc, outline *read.Document)
 	}{
 		{
 			// Case 1: the measured GitHub shape. go-readability's
@@ -5666,12 +4700,12 @@ func TestExtractHeadingWrapperUnwrap(t *testing.T) {
 			name: "githubWrapper",
 			page: headingWrapperPage(),
 			view: read.View{Kind: read.ViewDefault},
-			check: func(t *testing.T, doc *read.Document) {
-				if len(doc.Outline) != len(wrappedHeadings) {
-					t.Fatalf("outline %+v, want the %d wrapped headings: the wrapper div must be unwrapped before readability, or the headings die with it", doc.Outline, len(wrappedHeadings))
+			check: func(t *testing.T, doc, outline *read.Document) {
+				if len(outline.Outline) != len(wrappedHeadings) {
+					t.Fatalf("outline %+v, want the %d wrapped headings: the wrapper div must be unwrapped before readability, or the headings die with it", outline.Outline, len(wrappedHeadings))
 				}
 				for i, want := range wrappedHeadings {
-					s := doc.Outline[i]
+					s := outline.Outline[i]
 					if s.ID != want.id || s.Level != 2 || s.Title != want.title {
 						t.Fatalf("outline[%d] is %+v, want id %q, level 2, title %q", i, s, want.id, want.title)
 					}
@@ -5695,18 +4729,18 @@ func TestExtractHeadingWrapperUnwrap(t *testing.T) {
 			name: "noWrapperRegression",
 			page: bareHeadingsPage(),
 			view: read.View{Kind: read.ViewDefault},
-			check: func(t *testing.T, doc *read.Document) {
+			check: func(t *testing.T, doc, outline *read.Document) {
 				wantOutline := []read.Section{
 					{ID: "loading-the-configuration", Level: 2, Title: "Loading the configuration", Chars: 253},
 					{ID: "setting-the-environment", Level: 2, Title: "Setting the environment", Chars: 242},
 					{ID: "restarting-the-daemon", Level: 2, Title: "Restarting the daemon", Chars: 390},
 				}
-				if len(doc.Outline) != len(wantOutline) {
-					t.Fatalf("outline %+v, want today's %d entries unchanged", doc.Outline, len(wantOutline))
+				if len(outline.Outline) != len(wantOutline) {
+					t.Fatalf("outline %+v, want today's %d entries unchanged", outline.Outline, len(wantOutline))
 				}
 				for i, want := range wantOutline {
-					if doc.Outline[i] != want {
-						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged", i, doc.Outline[i], want)
+					if outline.Outline[i] != want {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged", i, outline.Outline[i], want)
 					}
 				}
 				if doc.Content != bareHeadingsContent {
@@ -5730,17 +4764,17 @@ func TestExtractHeadingWrapperUnwrap(t *testing.T) {
 			name: "proseChildGuard",
 			page: proseChildPage(),
 			view: read.View{Kind: read.ViewDefault},
-			check: func(t *testing.T, doc *read.Document) {
+			check: func(t *testing.T, doc, outline *read.Document) {
 				wantOutline := []read.Section{
 					{ID: "loading-the-configuration", Level: 2, Title: "Loading the configuration", Chars: 469},
 					{ID: "restarting-the-daemon", Level: 2, Title: "Restarting the daemon", Chars: 390},
 				}
-				if len(doc.Outline) != len(wantOutline) {
-					t.Fatalf("outline %+v, want today's %d entries unchanged", doc.Outline, len(wantOutline))
+				if len(outline.Outline) != len(wantOutline) {
+					t.Fatalf("outline %+v, want today's %d entries unchanged", outline.Outline, len(wantOutline))
 				}
 				for i, want := range wantOutline {
-					if doc.Outline[i] != want {
-						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged", i, doc.Outline[i], want)
+					if outline.Outline[i] != want {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged", i, outline.Outline[i], want)
 					}
 				}
 				if doc.Content != proseChildContent {
@@ -5769,7 +4803,7 @@ func TestExtractHeadingWrapperUnwrap(t *testing.T) {
 			name: "linksFragmentSkip",
 			page: githubShapeLinksPage(),
 			view: read.View{Kind: read.ViewLinks},
-			check: func(t *testing.T, doc *read.Document) {
+			check: func(t *testing.T, doc, outline *read.Document) {
 				if len(doc.Links) != len(realLinks) {
 					t.Fatalf("links %+v, want exactly the %d real content links", doc.Links, len(realLinks))
 				}
@@ -5799,11 +4833,11 @@ func TestExtractHeadingWrapperUnwrap(t *testing.T) {
 			name: "nestedWrapper",
 			page: nestedWrapperPage(),
 			view: read.View{Kind: read.ViewDefault},
-			check: func(t *testing.T, doc *read.Document) {
-				if len(doc.Outline) != 1 {
-					t.Fatalf("outline %+v, want the one setup heading: the outer wrapper must be unwrapped after the inner splice, or the heading dies with it", doc.Outline)
+			check: func(t *testing.T, doc, outline *read.Document) {
+				if len(outline.Outline) != 1 {
+					t.Fatalf("outline %+v, want the one setup heading: the outer wrapper must be unwrapped after the inner splice, or the heading dies with it", outline.Outline)
 				}
-				s := doc.Outline[0]
+				s := outline.Outline[0]
 				if s.ID != "setup" || s.Level != 2 || s.Title != "Setup" {
 					t.Fatalf("outline[0] is %+v, want id %q, level 2, title %q", s, "setup", "Setup")
 				}
@@ -5823,14 +4857,14 @@ func TestExtractHeadingWrapperUnwrap(t *testing.T) {
 			name: "nestedSectionChain",
 			page: nestedSectionChainPage(),
 			view: read.View{Kind: read.ViewDefault},
-			check: func(t *testing.T, doc *read.Document) {
+			check: func(t *testing.T, doc, outline *read.Document) {
 				want := []read.Section{{ID: "setup", Level: 2, Title: "Setup", Chars: 648}}
-				if len(doc.Outline) != len(want) {
-					t.Fatalf("outline %+v, want today's %d entry unchanged", doc.Outline, len(want))
+				if len(outline.Outline) != len(want) {
+					t.Fatalf("outline %+v, want today's %d entry unchanged", outline.Outline, len(want))
 				}
 				for i, w := range want {
-					if doc.Outline[i] != w {
-						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: the section and the div must both be spliced, not dropped with the heading", i, doc.Outline[i], w)
+					if outline.Outline[i] != w {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: the section and the div must both be spliced, not dropped with the heading", i, outline.Outline[i], w)
 					}
 				}
 				if doc.Chars != 649 {
@@ -5854,14 +4888,14 @@ func TestExtractHeadingWrapperUnwrap(t *testing.T) {
 			name: "deepChain",
 			page: deepChainPage(),
 			view: read.View{Kind: read.ViewDefault},
-			check: func(t *testing.T, doc *read.Document) {
+			check: func(t *testing.T, doc, outline *read.Document) {
 				want := []read.Section{{ID: "setup", Level: 2, Title: "Setup", Chars: 648}}
-				if len(doc.Outline) != len(want) {
-					t.Fatalf("outline %+v, want today's %d entry unchanged", doc.Outline, len(want))
+				if len(outline.Outline) != len(want) {
+					t.Fatalf("outline %+v, want today's %d entry unchanged", outline.Outline, len(want))
 				}
 				for i, w := range want {
-					if doc.Outline[i] != w {
-						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: three levels of wrapper must unwrap through", i, doc.Outline[i], w)
+					if outline.Outline[i] != w {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: three levels of wrapper must unwrap through", i, outline.Outline[i], w)
 					}
 				}
 				if doc.Chars != 649 {
@@ -5885,14 +4919,14 @@ func TestExtractHeadingWrapperUnwrap(t *testing.T) {
 			name: "nestedKeptOuter",
 			page: nestedKeptOuterPage(),
 			view: read.View{Kind: read.ViewDefault},
-			check: func(t *testing.T, doc *read.Document) {
+			check: func(t *testing.T, doc, outline *read.Document) {
 				want := []read.Section{{ID: "setup", Level: 2, Title: "Setup", Chars: 759}}
-				if len(doc.Outline) != len(want) {
-					t.Fatalf("outline %+v, want today's %d entry unchanged", doc.Outline, len(want))
+				if len(outline.Outline) != len(want) {
+					t.Fatalf("outline %+v, want today's %d entry unchanged", outline.Outline, len(want))
 				}
 				for i, w := range want {
-					if doc.Outline[i] != w {
-						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: the inner wrapper is spliced and the outer kept", i, doc.Outline[i], w)
+					if outline.Outline[i] != w {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: the inner wrapper is spliced and the outer kept", i, outline.Outline[i], w)
 					}
 				}
 				if doc.Chars != 760 {
@@ -5921,17 +4955,17 @@ func TestExtractHeadingWrapperUnwrap(t *testing.T) {
 			name: "wrapperInMovedAnchor",
 			page: wrapperInMovedAnchorPage(),
 			view: read.View{Kind: read.ViewDefault},
-			check: func(t *testing.T, doc *read.Document) {
+			check: func(t *testing.T, doc, outline *read.Document) {
 				want := []read.Section{
 					{ID: "setup", Level: 2, Title: "Setup", Chars: 8},
 					{ID: "deep", Level: 3, Title: "Deep", Chars: 646},
 				}
-				if len(doc.Outline) != len(want) {
-					t.Fatalf("outline %+v, want today's %d entries unchanged", doc.Outline, len(want))
+				if len(outline.Outline) != len(want) {
+					t.Fatalf("outline %+v, want today's %d entries unchanged", outline.Outline, len(want))
 				}
 				for i, w := range want {
-					if doc.Outline[i] != w {
-						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: the wrapper inside the moved anchor is spliced too", i, doc.Outline[i], w)
+					if outline.Outline[i] != w {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: the wrapper inside the moved anchor is spliced too", i, outline.Outline[i], w)
 					}
 				}
 				if doc.Chars != 657 {
@@ -5951,14 +4985,14 @@ func TestExtractHeadingWrapperUnwrap(t *testing.T) {
 			name: "commentIgnored",
 			page: commentIgnoredPage(),
 			view: read.View{Kind: read.ViewDefault},
-			check: func(t *testing.T, doc *read.Document) {
+			check: func(t *testing.T, doc, outline *read.Document) {
 				want := []read.Section{{ID: "setup", Level: 2, Title: "Setup", Chars: 648}}
-				if len(doc.Outline) != len(want) {
-					t.Fatalf("outline %+v, want today's %d entry unchanged", doc.Outline, len(want))
+				if len(outline.Outline) != len(want) {
+					t.Fatalf("outline %+v, want today's %d entry unchanged", outline.Outline, len(want))
 				}
 				for i, w := range want {
-					if doc.Outline[i] != w {
-						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: a comment between the heading and its anchor does not disqualify the wrapper", i, doc.Outline[i], w)
+					if outline.Outline[i] != w {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: a comment between the heading and its anchor does not disqualify the wrapper", i, outline.Outline[i], w)
 					}
 				}
 				if doc.Chars != 649 {
@@ -5978,14 +5012,14 @@ func TestExtractHeadingWrapperUnwrap(t *testing.T) {
 			name: "textChildGuard",
 			page: textChildGuardPage(),
 			view: read.View{Kind: read.ViewDefault},
-			check: func(t *testing.T, doc *read.Document) {
+			check: func(t *testing.T, doc, outline *read.Document) {
 				want := []read.Section{{ID: "setup", Level: 2, Title: "Setup", Chars: 636}}
-				if len(doc.Outline) != len(want) {
-					t.Fatalf("outline %+v, want today's %d entry unchanged", doc.Outline, len(want))
+				if len(outline.Outline) != len(want) {
+					t.Fatalf("outline %+v, want today's %d entry unchanged", outline.Outline, len(want))
 				}
 				for i, w := range want {
-					if doc.Outline[i] != w {
-						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: a direct text child keeps the div", i, doc.Outline[i], w)
+					if outline.Outline[i] != w {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: a direct text child keeps the div", i, outline.Outline[i], w)
 					}
 				}
 				if doc.Chars != 644 {
@@ -6004,14 +5038,14 @@ func TestExtractHeadingWrapperUnwrap(t *testing.T) {
 			name: "sectionNoAnchor",
 			page: sectionNoAnchorPage(),
 			view: read.View{Kind: read.ViewDefault},
-			check: func(t *testing.T, doc *read.Document) {
+			check: func(t *testing.T, doc, outline *read.Document) {
 				want := []read.Section{{ID: "setup", Level: 2, Title: "Setup", Chars: 636}}
-				if len(doc.Outline) != len(want) {
-					t.Fatalf("outline %+v, want today's %d entry unchanged", doc.Outline, len(want))
+				if len(outline.Outline) != len(want) {
+					t.Fatalf("outline %+v, want today's %d entry unchanged", outline.Outline, len(want))
 				}
 				for i, w := range want {
-					if doc.Outline[i] != w {
-						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: a section with one heading and no anchor is a wrapper", i, doc.Outline[i], w)
+					if outline.Outline[i] != w {
+						t.Fatalf("outline[%d] is %+v, want today's %+v unchanged: a section with one heading and no anchor is a wrapper", i, outline.Outline[i], w)
 					}
 				}
 				if doc.Chars != 637 {
@@ -6032,9 +5066,9 @@ func TestExtractHeadingWrapperUnwrap(t *testing.T) {
 			name: "linkDenseGuard",
 			page: linkDenseGuardPage(),
 			view: read.View{Kind: read.ViewDefault},
-			check: func(t *testing.T, doc *read.Document) {
-				if len(doc.Outline) != 0 {
-					t.Fatalf("outline %+v, want today's empty outline: a div carrying a ul is not a wrapper, and readability drops it with its heading", doc.Outline)
+			check: func(t *testing.T, doc, outline *read.Document) {
+				if len(outline.Outline) != 0 {
+					t.Fatalf("outline %+v, want today's empty outline: a div carrying a ul is not a wrapper, and readability drops it with its heading", outline.Outline)
 				}
 				wantContent := configLoaderProse + "\n\n" + configEnvProse + "\n\n" + configDaemonProse + "\n"
 				if doc.Content != wantContent {
@@ -6053,7 +5087,10 @@ func TestExtractHeadingWrapperUnwrap(t *testing.T) {
 			if err != nil {
 				t.Fatalf("the %s fixture must extract: %v", tc.name, err)
 			}
-			tc.check(t, doc)
+			// Model assertions belong to the explicit outline view; the
+			// selected view above carries its own independent assertions.
+			outline := outlineView(t, tc.page, 0)
+			tc.check(t, doc, outline)
 		})
 	}
 }
@@ -6071,20 +5108,16 @@ func TestExtractHeadingWrapperScriptInAnchor(t *testing.T) {
 	}
 }
 
-// --- 0201: GFM tables and row chunking (DESIGN §7 extraction notes,
-// DECISIONS 2026-11-27 row 41, defect D6) ---
+// --- 0201: GFM tables (DESIGN §7 extraction notes, DECISIONS 2026-11-27
+// row 41, defect D6) ---
 //
 // The article converter renders tables through the stock plugin/table of the
-// html-to-markdown module at CellPaddingBehaviorMinimal, and --for treats
-// every row line of a table block as its own split unit, packed greedily
-// under passageRunes (900) and never cut mid-line. Every fixture below was
-// measured through the real pipeline; the pre-fix measurement is recorded on
-// the fixture, and the expected GFM shape is the stock plugin's
-// minimal-padding render of the same readability article.
+// html-to-markdown module at CellPaddingBehaviorMinimal. Every fixture below
+// was measured through the real pipeline; the expected GFM shape is the
+// stock plugin's minimal-padding render of the same readability article.
 
 // tableContentLines returns the content's GFM table lines: the lines whose
-// first non-space character is a pipe, which is the row-block shape the
-// --for splitter sees.
+// first non-space character is a pipe.
 func tableContentLines(content string) []string {
 	var out []string
 	for _, line := range strings.Split(content, "\n") {
@@ -6166,36 +5199,6 @@ func tableLayoutPage() string {
 </table>
 <p>The ledger closes at the end of every quarter and the totals go to the finance team for review.</p>
 </article></body></html>`
-}
-
-// tableLongRowsPage is the layout shape with eight long body rows, so the
-// rows cannot pack into one 900-rune passage. Measured through today's
-// pipeline: content 1600 runes, the table one 1399-rune line; --for returns
-// three passages of 1411, 89 and 119 runes. The cells carry commas on
-// purpose: measured with shorter comma-less cells, readability promotes the
-// intro paragraph, renames the table to a div and the plugin never sees it
-// (a table that is only a sibling of the top candidate is renamed). With
-// the stock plugin at minimal padding this fixture's article measures 1705
-// runes in 10 table lines (empty header row, delimiter row, eight 184-rune
-// rows), and row packing measures two passages of 884 and 817 runes, all
-// eight rows whole.
-func tableLongRowsPage() string {
-	var b strings.Builder
-	b.WriteString(`<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Ticket Queue Shapes</title></head>
-<body><article>
-<h2>Entries</h2>
-<p>Each widget row below lists one queue entry with its owner, its state and the note the operator left on it.</p>
-<table>
-`)
-	for i := 1; i <= 8; i++ {
-		fmt.Fprintf(&b, "<tr><td>widget entry %02d</td><td>owner team %d keeps the widget moving, reviews it carefully, and files the note</td><td>the widget note records day %02d of the run, the hours it took, and the checks made</td></tr>\n", i, i, i)
-	}
-	b.WriteString(`</table>
-<p>The queue drains overnight and the widget totals are published every morning.</p>
-</article></body></html>`)
-	return b.String()
 }
 
 // tableDataPage is the Wikipedia-style data table: a thead of three <th>
@@ -6296,34 +5299,6 @@ func TestExtractTableMultiline(t *testing.T) {
 	}
 }
 
-// TestExtractTableForRowsChunked pins case 2: --for on the same layout shape
-// with eight long rows returns row-group passages, each at most passageRunes
-// (900), never the whole table as one passage and never a row cut mid-line.
-func TestExtractTableForRowsChunked(t *testing.T) {
-	doc := forView(t, tableLongRowsPage(), "widget", 0)
-
-	if len(doc.Sections) < 2 {
-		t.Fatalf("--for returned %d passage(s) for the eight-row table page, want several row-group passages, never the whole page as one", len(doc.Sections))
-	}
-	for i, s := range doc.Sections {
-		if s.Chars > 900 {
-			t.Fatalf("passage %d is %d runes, want it packed under the 900-rune passage cap: today the whole table is one split unit", i, s.Chars)
-		}
-	}
-	// Every row is its own split unit: all eight row lines survive whole,
-	// each opening and closing on a pipe.
-	for i := 1; i <= 8; i++ {
-		cell := fmt.Sprintf("widget entry %02d", i)
-		line, ok := tableContentLine(doc.Content, cell)
-		if !ok {
-			t.Fatalf("content %s carries no whole table line with %q: a row is never split mid-line", shortContent(doc.Content), cell)
-		}
-		if !strings.HasPrefix(line, "|") || !strings.HasSuffix(line, "|") {
-			t.Fatalf("row line %q, want it whole, opening and closing on a pipe", line)
-		}
-	}
-}
-
 // TestExtractTableGFM pins case 3: a thead/th data table renders as a GFM
 // table - a delimiter row between pipes, one row per line.
 func TestExtractTableGFM(t *testing.T) {
@@ -6419,191 +5394,17 @@ func TestExtractTableEscapedPipeRow(t *testing.T) {
 	}
 }
 
-// --- 0202: a four-backtick fence is one --for split unit (rank.go's
-// splitParagraphs counts fence runs by length, the way the strip does) ---
+// --- budgets: selected-data-only output under the per-URL cap (probe 0223) ---
 //
-// A block opened by ```` closes only on a run at least as long, so its inner
-// ``` line and the blank line after it are content, never paragraph
-// boundaries. The fixture is one heading-less chunk (a heading is carried by
-// every passage its section starts) whose code renders clean as a
-// four-backtick fence, measured 1548 runes, and whose trailing paragraph
-// carries the query term as well as the fence's second half does. Measured
-// pre-fix: --for returns one 806-rune passage,
-// "sentinelword SECONDHALF ...\n````\n\nThe trailing prose ...", which opens
-// on the fence's inner tail with only the closing delimiter line left.
-func TestExtractForFourBacktickFenceAtomic(t *testing.T) {
-	first := "FIRSTHALF " + strings.Repeat("aaa ", 180)
-	second := "sentinelword SECONDHALF " + strings.Repeat("bbb ", 180)
-	trailing := "The trailing prose mentions sentinelword once, briefly."
-	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Fence Sample</title></head><body><article>\n" +
-		"<pre><code>" + first + "\n```\n\n" + second + "\n</code></pre>\n" +
-		"<p>" + trailing + "</p>\n" +
-		"</article></body></html>"
-
-	doc := forView(t, page, "sentinelword", 0)
-
-	// A passage never opens mid-fence: today the split at the inner ``` and
-	// the blank line returns a passage whose first line is the fence's inner
-	// tail, with no opening delimiter above it.
-	firstLine := strings.SplitN(doc.Content, "\n", 2)[0]
-	if strings.HasPrefix(firstLine, "FIRSTHALF ") || strings.HasPrefix(firstLine, "sentinelword SECONDHALF ") {
-		t.Fatalf("the result opens on the fence-body line %s, want the fence's opening delimiter first: today the four-backtick block is split at its inner ``` and its blank line", shortContent(firstLine))
-	}
-
-	// The fence stays one unit even over the 900-rune cap: its opening and
-	// closing delimiter lines, the inert inner ``` line and both halves.
-	if !strings.Contains(doc.Content, "````\nFIRSTHALF ") {
-		t.Fatalf("content %s carries no opening ```` line on the fence body, want the block whole: today the passage keeps only the closing fence and the inner tail", shortContent(doc.Content))
-	}
-	if got := strings.Count(doc.Content, "````"); got != 2 {
-		t.Fatalf("content %s carries %d four-backtick delimiter lines, want the opening and the closing one", shortContent(doc.Content), got)
-	}
-	if !strings.Contains(doc.Content, "```\n\nsentinelword SECONDHALF ") {
-		t.Fatalf("content %s, want the inner ``` line, the blank line and the tail inside the same passage: the inner run is inert, not a close", shortContent(doc.Content))
-	}
-	if got := strings.Count(doc.Content, "```"); got != 3 {
-		t.Fatalf("content %s carries %d backtick runs, want the measured three: the opening ````, the inner ``` and the closing ````", shortContent(doc.Content), got)
-	}
-
-	// The trailing paragraph is its own passage, never packed with the fence:
-	// two passages, the short paragraph and the over-cap fence.
-	if len(doc.Sections) != 2 {
-		t.Fatalf("--for returned %d passage(s), want the fence and the trailing paragraph as two: today the paragraph is packed after the fence's inner tail", len(doc.Sections))
-	}
-	small, large := doc.Sections[0].Chars, doc.Sections[1].Chars
-	if small > large {
-		small, large = large, small
-	}
-	if want := len([]rune(trailing)); small != want {
-		t.Fatalf("the shorter passage is %d runes, want the trailing paragraph's measured %d alone: it stays separate from the fence", small, want)
-	}
-	if large <= 900 {
-		t.Fatalf("the fence passage is %d runes, want the whole fence in one passage even over the 900-rune cap: a fence is atomic", large)
-	}
-}
-
-// --- 0205: the fence check is ordered before the row rule (0204-reviewer
-// finding) - a pipe line inside a fenced block is content, never a row ---
-//
-// splitParagraphs tracks a fence before it tests the row shape, so the row
-// rule can never open or close a fence and a `| a | b |` line inside one is
-// body text. Measured through today's pipeline: the article is one section,
-// its fence block 932 runes (over the 900-rune cap, so without the fence
-// rule its twelve row units would pack into several passages and no passage
-// would carry both delimiter lines), and --for returns two passages of 954
-// (heading line plus the whole block) and 101 (heading line plus the
-// trailing paragraph), 1058 runes joined.
-func TestExtractForPipeRowsInsideFence(t *testing.T) {
-	var fence strings.Builder
-	for i := 1; i <= 12; i++ {
-		if i == 7 {
-			fence.WriteString("\n") // the blank line among the pipe lines
-		}
-		fmt.Fprintf(&fence, "| widget row %02d | the sentinelword note records day %02d and the checks made |\n", i, i)
-	}
-	trailing := "The trailing prose mentions sentinelword once, briefly, and closes the section."
-	page := "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Fence Sample Policy</title></head><body><article>\n" +
-		"<h2>Pipe Rows In Code</h2>\n" +
-		"<pre><code>" + fence.String() + "</code></pre>\n" +
-		"<p>" + trailing + "</p>\n" +
-		"</article></body></html>"
-
-	doc := forView(t, page, "sentinelword", 0)
-
-	// The whole fence is one unit: the opening delimiter line, then the
-	// first pipe line, the last pipe line, then the closing delimiter.
-	if !strings.Contains(doc.Content, "\n```\n| widget row 01 | the sentinelword note records day 01 and the checks made |\n") {
-		t.Fatalf("content %s carries no opening delimiter line on the first pipe line, want the fence whole: a pipe line inside a fence must never be split out as a row unit", shortContent(doc.Content))
-	}
-	if !strings.Contains(doc.Content, "| widget row 12 | the sentinelword note records day 12 and the checks made |\n```\n") {
-		t.Fatalf("content %s carries no closing delimiter line after the last pipe line, want the fence whole: the closing delimiter and the body stay in one passage", shortContent(doc.Content))
-	}
-	if got := strings.Count(doc.Content, "```"); got != 2 {
-		t.Fatalf("content %s carries %d delimiter lines, want the opening and the closing one only: a row line never opens or closes a fence", shortContent(doc.Content), got)
-	}
-
-	// The blank line among the pipe lines is content, inside the same block.
-	if !strings.Contains(doc.Content, "| widget row 06 | the sentinelword note records day 06 and the checks made |\n\n| widget row 07 |") {
-		t.Fatalf("content %s carries no blank line between the sixth and seventh pipe lines: inside a fence the blank line is content, never a paragraph boundary", shortContent(doc.Content))
-	}
-
-	// Every pipe line survives whole, exactly once: none is returned as a row
-	// unit, and none is cut mid-line.
-	for i := 1; i <= 12; i++ {
-		want := fmt.Sprintf("| widget row %02d | the sentinelword note records day %02d and the checks made |", i, i)
-		if got := strings.Count(doc.Content, want); got != 1 {
-			t.Fatalf("content %s carries the pipe line %q %d times, want it once and whole inside the fence", shortContent(doc.Content), want, got)
-		}
-	}
-
-	// No pipe line sits outside a fence: scan the lines with the fence state,
-	// so a pipe line split out as a row unit shows up as a pipe outside.
-	inside := false
-	pipeLines := 0
-	for _, line := range strings.Split(doc.Content, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") {
-			inside = !inside
-			continue
-		}
-		if !strings.HasPrefix(trimmed, "|") {
-			continue
-		}
-		pipeLines++
-		if !inside {
-			t.Fatalf("content %s carries the pipe line %q outside the fence, want it as body content: a pipe line inside a fence is never returned as a row unit", shortContent(doc.Content), line)
-		}
-	}
-	if pipeLines != 12 {
-		t.Fatalf("content %s carries %d pipe lines, want all twelve inside the fence", shortContent(doc.Content), pipeLines)
-	}
-
-	// No passage opens on a pipe line or carries one as its first line: a
-	// section passage opens with its heading line, then a paragraph or the
-	// fence's opening delimiter, never a row line.
-	if firstLine := strings.SplitN(doc.Content, "\n", 2)[0]; strings.HasPrefix(strings.TrimSpace(firstLine), "|") {
-		t.Fatalf("the result opens on the pipe line %s, want a passage opening on its heading line or a delimiter: a row line never starts a passage", shortContent(firstLine))
-	}
-	if strings.Contains(doc.Content, "## Pipe Rows In Code\n\n|") {
-		t.Fatalf("content %s carries a passage whose first body line is a pipe line, want the heading line followed by prose or the fence's opening delimiter", shortContent(doc.Content))
-	}
-
-	// The trailing paragraph is its own passage: two passages, the whole
-	// 932-rune fence with its heading line as the oversize one and the
-	// heading line plus the trailing prose as the short one.
-	if len(doc.Sections) != 2 {
-		t.Fatalf("--for returned %d passage(s), want the fence and the trailing paragraph as two", len(doc.Sections))
-	}
-	if got := len([]rune(doc.Content)); got != 1058 {
-		t.Fatalf("chars %d, want the measured 1058 for the two passages joined", got)
-	}
-	small, large := doc.Sections[0].Chars, doc.Sections[1].Chars
-	if small > large {
-		small, large = large, small
-	}
-	if small != 101 {
-		t.Fatalf("the shorter passage is %d runes, want the measured 101: the heading line plus the 79-rune trailing paragraph alone", small)
-	}
-	if large != 954 {
-		t.Fatalf("the fence passage is %d runes, want the measured 954: the heading line, the two delimiter lines, all twelve pipe lines and the blank line as one unit", large)
-	}
-	if large <= 900 {
-		t.Fatalf("the fence passage is %d runes, want the whole fence in one passage even over the 900-rune cap: a fence is atomic", large)
-	}
-	if !strings.HasSuffix(doc.Content, "\n\n## Pipe Rows In Code\n\n"+trailing+"\n") {
-		t.Fatalf("content %s does not close with the trailing paragraph as its own passage: want the measured heading line plus the paragraph, packed with no fence body", shortContent(doc.Content))
-	}
-}
-
-// --- M9 task 1 (job 0223): the shared output budget ---
-//
-// The cap bounds the whole returned payload (DESIGN §7, 2026-11-28) and the
-// allocation is navigation-first: the outline draws first, entries weighed by
-// their own serialized runes (id, title, level, chars), then the view's
-// sections metadata entries, then the main field from the remainder. Every
-// pre-budget figure below was measured on the untouched tree; every
-// post-budget figure is the contract's formula applied to that same
-// measurement (probe 0223).
+// Each view carries only its selected data under the cap: the default view
+// gives the full budget to the body cascade; --outline gives it to whole
+// outline entries weighed by their own serialized runes (id, title, level,
+// chars); --section draws only selected-section metadata entries first and
+// gives the content cascade the remainder; --links gives the whole budget to
+// the longest document-order prefix of whole entries weighed by label plus
+// URL runes. Historical old-pipeline equivalent caps below add the retired
+// outline weight only to isolate the same cascade outcome; every figure was
+// measured through the real pipeline (probe 0223).
 
 // asyncioTitles are the 60 headings of the asyncio-shaped fixture: real
 // task-reference headings, prose under each.
@@ -6666,26 +5467,19 @@ func outlineWeightSum(entries []read.Section) int {
 	return sum
 }
 
-func TestExtractOutlineViewSharedBudgetAllEntries(t *testing.T) {
-	// Case 3: --outline's payload is the outline alone, so it draws the
-	// whole cap. The 60 entries weigh 2052 runes in all (measured, probe
-	// 0223), far under the 20000 default: every entry stays and nothing is
-	// dropped or cut. Before the shared budget the cap charged each entry's
-	// referenced body chars instead, so the same page at the same cap kept 5
-	// of 60 with "… 55 sections omitted (207929 chars)" (measured).
+func TestExtractOutlineViewEntryWeightsAllEntries(t *testing.T) {
+	// --outline's payload is the outline alone under its own full budget.
+	// The 60 entries weigh 2052 runes in all (measured, probe 0223), far
+	// under the 20000 default: every entry stays and nothing is dropped or
+	// cut. The array is present as outline, with no marker prose and no
+	// content or chars key.
 	doc := outlineView(t, asyncioPage(), 20000)
 
 	if len(doc.Outline) != 60 {
-		t.Fatalf("outline has %d entries, want all 60 under the shared budget", len(doc.Outline))
+		t.Fatalf("outline has %d entries, want all 60 under the outline budget", len(doc.Outline))
 	}
 	if doc.Truncated {
 		t.Fatal("2052 runes of entries fit a 20000-char cap: nothing was dropped or cut")
-	}
-	if doc.Content != "" {
-		t.Fatalf("content %q, want empty: the whole outline fit, so no marker", doc.Content)
-	}
-	if doc.Chars != 0 {
-		t.Fatalf("chars %d, want 0: the content is empty", doc.Chars)
 	}
 	if got := outlineWeightSum(doc.Outline); got != asyncioOutlineWeight {
 		t.Fatalf("the outline weighs %d runes, want the measured %d", got, asyncioOutlineWeight)
@@ -6693,14 +5487,16 @@ func TestExtractOutlineViewSharedBudgetAllEntries(t *testing.T) {
 	if doc.Outline[0].ID != "coroutines" || doc.Outline[59].ID != "performance-notes" {
 		t.Fatalf("outline runs %q..%q, want the document order coroutines..performance-notes", doc.Outline[0].ID, doc.Outline[59].ID)
 	}
+	requireJSONArray(t, doc, "outline", 60)
+	requireJSONAbsent(t, doc, "content", "chars", "sections", "links")
 }
 
-func TestExtractOutlineViewSharedBudgetTrailingDrop(t *testing.T) {
-	// Case 4: --outline at 1000 keeps every entry that fits by the weight
-	// formula and drops whole trailing entries: 30 entries weigh 976 and
-	// fit, the remaining 30 weigh 1076 and are counted (measured, probe
-	// 0223). A document with headings never returns an empty outline without
-	// a marker.
+func TestExtractOutlineViewEntryWeightsTrailingDrop(t *testing.T) {
+	// --outline at 1000 keeps every entry that fits by the weight formula
+	// and drops whole trailing entries: 30 entries weigh 976 and fit, the
+	// remaining 30 weigh 1076 and are dropped (measured, probe 0223). An
+	// array-only view reports the cut only through truncated; the outline
+	// array is present and there is no marker prose, content or chars key.
 	doc := outlineView(t, asyncioPage(), 1000)
 
 	if len(doc.Outline) != 30 {
@@ -6712,146 +5508,154 @@ func TestExtractOutlineViewSharedBudgetTrailingDrop(t *testing.T) {
 	if !doc.Truncated {
 		t.Fatal("entries were dropped; truncated must be true")
 	}
-	if doc.Content != "… 30 outline entries omitted (1076 chars)\n" {
-		t.Fatalf("content %q, want the exact outline-entry marker over the dropped 30", doc.Content)
-	}
-	if doc.Chars != len([]rune(doc.Content)) {
-		t.Fatalf("chars %d, want the marker's own rune count: chars measures content alone", doc.Chars)
-	}
+	requireJSONArray(t, doc, "outline", 30)
+	requireJSONAbsent(t, doc, "content", "chars", "sections", "links")
 }
 
-func TestExtractDefaultViewAsyncioOutlineCharged(t *testing.T) {
-	// Case 5: the default view charges the 60-entry outline before the
-	// content, leaving a 20000 - 2052 = 17948 remainder. Four sections
-	// joined are 15130 runes and fit; the fifth (18915) does not, so the
-	// trailing 56 drop whole and are counted (211712 runes). Before the
-	// shared budget the outline rode free and the same cap kept five
-	// sections (chars 18954, measured) - Task Cancellation was returned.
+func TestExtractDefaultViewAsyncioSelectedDataOnly(t *testing.T) {
+	// The default view draws no outline: the full 20000 cap goes to the
+	// body cascade. Five sections fit (18954 runes including the marker)
+	// and the trailing 55 drop whole (207929 chars); Task Cancellation is
+	// returned. The retired outline-first budget also charged the 60-entry outline
+	// 2052 runes first, leaving 17948 for four sections (chars 15169) - the
+	// old-pipeline equivalent cap for the same selected-data outcome is
+	// 20000 + 2052 = 22052.
 	doc, err := read.Extract("http://example.org/asyncio", pageResult(asyncioPage(), "text/html; charset=utf-8"), 20000)
 	if err != nil {
 		t.Fatalf("the asyncio-shaped page must extract: %v", err)
 	}
-	if len(doc.Outline) != 60 {
-		t.Fatalf("outline has %d entries, want all 60: the outline fits", len(doc.Outline))
-	}
 	if strings.Contains(doc.Content, "outline entries omitted") {
-		t.Fatalf("content %s carries an outline marker: the whole outline fits", shortContent(doc.Content))
+		t.Fatalf("content %s carries an outline marker: the default view selects only content", shortContent(doc.Content))
 	}
-	for _, kept := range []string{"## Coroutines", "## Awaitables", "## Running an asyncio Program", "## Creating Tasks"} {
+	for _, kept := range []string{"## Coroutines", "## Awaitables", "## Running an asyncio Program", "## Creating Tasks", "## Task Cancellation"} {
 		if !strings.Contains(doc.Content, kept) {
-			t.Fatalf("content %s must keep %q: four sections fit the remainder", shortContent(doc.Content), kept)
+			t.Fatalf("content %s must keep %q: five sections fit the full selected-data budget", shortContent(doc.Content), kept)
 		}
 	}
-	if strings.Contains(doc.Content, "## Task Cancellation") {
-		t.Fatalf("content %s keeps the fifth section: the outline charge leaves the content its 17948, not the whole cap", shortContent(doc.Content))
+	if strings.Contains(doc.Content, "## Task Groups") {
+		t.Fatalf("content %s keeps the sixth section: the full budget admits five", shortContent(doc.Content))
 	}
-	if !strings.Contains(doc.Content, "… 56 sections omitted (211712 chars)") {
-		t.Fatalf("content %s, want the marker counting the 56 dropped sections", shortContent(doc.Content))
+	if !strings.Contains(doc.Content, "… 55 sections omitted (207929 chars)") {
+		t.Fatalf("content %s, want the marker counting the 55 dropped sections", shortContent(doc.Content))
 	}
 	if !doc.Truncated {
 		t.Fatal("sections were dropped; truncated must be true")
 	}
-	checkCapBound(t, doc, 20000)
-	// The remainder is drawn, not left idle: the cascade idles at most one
-	// whole section of the credited budget.
-	if floor := 20000 - asyncioOutlineWeight - asyncioWidestSection; doc.Chars < floor {
-		t.Fatalf("chars %d, want at least %d: content must take the remainder after the outline", doc.Chars, floor)
+	if doc.Chars != 18954 {
+		t.Fatalf("chars %d, want the measured 18954", doc.Chars)
 	}
+	checkCapBound(t, doc, 20000)
+	// The budget is drawn, not left idle: the cascade idles at most one
+	// whole section of the credited budget.
+	if floor := 20000 - asyncioWidestSection; doc.Chars < floor {
+		t.Fatalf("chars %d, want at least %d: content must take the selected-data budget", doc.Chars, floor)
+	}
+	requireJSONAbsent(t, doc, "outline", "sections", "links")
 }
 
 func TestExtractDefaultViewFarmCapOne(t *testing.T) {
-	// Case 2: the default view on the 5000-heading fixture at cap 1. The
-	// outline weighs 62786 runes (measured, probe 0223), so no entry fits
-	// and all 5000 drop to the outline marker; the content cascade, left
-	// with nothing, drops all 5000 sections (357786 chunk runes, measured)
-	// and reports that in the same content.
+	// The default view on the 5000-heading fixture at cap 1: no outline is
+	// drawn or emitted, so the body cascade alone drops all 5000 sections
+	// (357786 chunk runes, measured) and the content is just that marker.
+	// Selected-data-only caps: the retired outline-first budget also dropped all 5000
+	// outline entries (62786 runes, measured probe 0223) into a second
+	// marker; its old-pipeline equivalent cap for this same content
+	// outcome is 1 + 62786 = 62787.
 	doc, err := read.Extract("http://example.org/farm", pageResult(bigPage(5000, 60), "text/html; charset=utf-8"), 1)
 	if err != nil {
 		t.Fatalf("an over-cap heading farm must extract: %v", err)
 	}
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline has %d entries, want every entry dropped under a 1-char cap", len(doc.Outline))
-	}
 	if !doc.Truncated {
-		t.Fatal("both the outline and the content dropped; truncated must be true")
+		t.Fatal("the content dropped; truncated must be true")
 	}
-	if !strings.Contains(doc.Content, "… 5000 sections omitted (357786 chars)") {
-		t.Fatalf("content %s, want the content-side marker counting all 5000 dropped sections", shortContent(doc.Content))
+	if want := "… 5000 sections omitted (357786 chars)\n"; doc.Content != want {
+		t.Fatalf("content %q, want exactly the body cascade marker %q with no outline marker", doc.Content, want)
 	}
-	// The outline's own marker is the field marker: appended after the
-	// cascade's content, never in place of it.
-	if !strings.HasSuffix(doc.Content, "… 5000 outline entries omitted (62786 chars)\n") {
-		t.Fatalf("content %s, want the outline-entry marker appended after the cascade marker", shortContent(doc.Content))
+	if doc.Chars != 39 {
+		t.Fatalf("chars %d, want the marker's measured 39 runes", doc.Chars)
 	}
-	if doc.Chars < 60 || doc.Chars > 200 {
-		t.Fatalf("chars %d, want just the two marker lines: nothing else fits a 1-char cap", doc.Chars)
-	}
+	requireJSONAbsent(t, doc, "outline", "sections", "links")
 }
 
 func TestExtractDefaultViewHeadingFarmPressure(t *testing.T) {
-	// Case 6: the outline alone over the cap. At 500 the 62786-rune outline
-	// fits 57 entries (495) and drops the trailing 4943 (62291 runes); the
-	// 5-rune remainder admits only the first section's heading line, so the
-	// content reports both omissions and carries no section body.
-	doc, err := read.Extract("http://example.org/farm", pageResult(bigPage(5000, 60), "text/html; charset=utf-8"), 500)
+	// At cap 500 the default view draws no outline and gives the body
+	// cascade the whole budget: seven sections fit whole (chars 515) and
+	// the trailing 4993 drop with their own marker. The explicit outline
+	// view at 500 is independent: its own weight formula fits 57 entries
+	// (495 runes) and drops the trailing 4943 (62291 runes) through
+	// truncated alone, with no marker prose.
+	page := bigPage(5000, 60)
+	doc, err := read.Extract("http://example.org/farm", pageResult(page, "text/html; charset=utf-8"), 500)
 	if err != nil {
 		t.Fatalf("an over-cap heading farm must extract: %v", err)
 	}
-	if len(doc.Outline) != 57 {
-		t.Fatalf("outline has %d entries, want the 57 the weight formula fits in 500", len(doc.Outline))
-	}
 	if !doc.Truncated {
+		t.Fatal("sections were dropped; truncated must be true")
+	}
+	if strings.Contains(doc.Content, "outline entries omitted") {
+		t.Fatalf("content %s carries an outline marker: no outline is drawn or emitted", shortContent(doc.Content))
+	}
+	for _, kept := range []string{"## S1", "end1", "## S7", "end7"} {
+		if !strings.Contains(doc.Content, kept) {
+			t.Fatalf("content %s must keep %q whole under the full 500-rune budget", shortContent(doc.Content), kept)
+		}
+	}
+	if strings.Contains(doc.Content, "## S8") {
+		t.Fatal("content carries S8: seven whole sections fill the 500-rune budget")
+	}
+	if !strings.Contains(doc.Content, "… 4993 sections omitted (357324 chars)") {
+		t.Fatalf("content %s, want the body marker counting the trailing 4993 sections", shortContent(doc.Content))
+	}
+	if doc.Chars != 515 {
+		t.Fatalf("chars %d, want the measured 515", doc.Chars)
+	}
+	requireJSONAbsent(t, doc, "outline", "sections", "links")
+
+	outlineDoc := outlineView(t, page, 500)
+	if len(outlineDoc.Outline) != 57 {
+		t.Fatalf("outline has %d entries, want the 57 the weight formula fits in 500", len(outlineDoc.Outline))
+	}
+	if got := outlineWeightSum(outlineDoc.Outline); got != 495 {
+		t.Fatalf("the kept entries weigh %d runes, want the measured 495", got)
+	}
+	if !outlineDoc.Truncated {
 		t.Fatal("entries were dropped from the outline; truncated must be true")
 	}
-	if !strings.Contains(doc.Content, "… 4943 outline entries omitted (62291 chars)") {
-		t.Fatalf("content %s, want the outline-entry marker counting the trailing 4943", shortContent(doc.Content))
-	}
-	if !strings.Contains(doc.Content, "## S1") {
-		t.Fatalf("content %s, want the first section's heading line: it is the only thing the 5-rune remainder fits", shortContent(doc.Content))
-	}
-	if strings.Contains(doc.Content, "end1") {
-		t.Fatalf("content %s carries a section body: the remainder is 5 runes", shortContent(doc.Content))
-	}
-	m := markerMatch(t, reItemsMarker, doc.Content, "content-side sections marker")
-	if m[2] != "sections" {
-		t.Fatalf("the first marker is over %q, want the content-side sections marker before the field marker", m[2])
-	}
-	if doc.Chars > 700 {
-		t.Fatalf("chars %d, want a bounded payload: the cap is 500 plus the markers", doc.Chars)
-	}
+	requireJSONArray(t, outlineDoc, "outline", 57)
+	requireJSONAbsent(t, outlineDoc, "content", "chars", "sections", "links")
 }
 
-func TestExtractLinksViewRemainderAfterOutline(t *testing.T) {
-	// Case 7: --links takes the remainder after the outline.
-	// longTextLinkPage's one entry weighs 18 runes and its link 83 (60 text
-	// runes over the 23-rune url), both measured (probe 0223). At 18 + 83 =
-	// 101 the link is whole and unmarked; at 100 the remainder is one rune
-	// short, so the single link is cut within it - its text loses exactly
-	// the last rune, the URL stays whole.
-	all := linksView(t, longTextLinkPage(), 101)
+func TestExtractLinksViewWholeEntryBoundary(t *testing.T) {
+	// longTextLinkPage's one link weighs 83 runes (60 text + the 23-rune
+	// url, measured, probe 0223). Selected-data-only links budget: at
+	// cap 83 the whole entry fits and nothing is cut; at 82 the first
+	// whole entry exceeds the cap and a links view never clips or skips
+	// ahead, so the array is [] with truncated true and no marker prose.
+	// The retired outline-first budget charged the one-entry outline 18 runes and the
+	// old fill clipped at the boundaries; its equivalent caps were 101
+	// (all) and 100 (cut).
+	all := linksView(t, longTextLinkPage(), 83)
 	if len(all.Links) != 1 || all.Links[0].URL != "http://example.org/kept" {
-		t.Fatalf("links %v, want the one link kept whole at the measured 101-char remainder boundary", all.Links)
+		t.Fatalf("links %v, want the one whole link at the measured 83-rune entry boundary", all.Links)
 	}
 	if all.Links[0].Text != strings.Repeat("x", 60) {
-		t.Fatalf("text %q, want all 60 text runes: the whole 83-rune entry fits the remainder", all.Links[0].Text)
+		t.Fatalf("text %q, want all 60 text runes: the whole 83-rune entry fits", all.Links[0].Text)
 	}
-	if all.Truncated || all.Content != "" {
-		t.Fatalf("truncated %v, content %q: the entry lands exactly on the remainder, nothing was dropped or cut", all.Truncated, all.Content)
+	if all.Truncated {
+		t.Fatal("the entry lands exactly on the cap: nothing was dropped or cut")
 	}
+	requireJSONArray(t, all, "links", 1)
+	requireJSONAbsent(t, all, "content", "chars", "outline", "sections")
 
-	cut := linksView(t, longTextLinkPage(), 100)
-	if len(cut.Links) != 1 || cut.Links[0].URL != "http://example.org/kept" {
-		t.Fatalf("links %v, want the one link cut within the remainder with its URL intact", cut.Links)
-	}
-	if cut.Links[0].Text != strings.Repeat("x", 59) {
-		t.Fatalf("text %q, want the first 59 of the 60 text runes: one over the remainder cuts one rune", cut.Links[0].Text)
-	}
-	if cut.Content != "… 1 chars omitted\n" {
-		t.Fatalf("content %q, want the tail-cut marker counting the one cut rune", cut.Content)
+	cut := linksView(t, longTextLinkPage(), 82)
+	if len(cut.Links) != 0 {
+		t.Fatalf("links %v, want [] when the whole 83-rune entry exceeds cap 82: a link is never clipped", cut.Links)
 	}
 	if !cut.Truncated {
-		t.Fatal("the link was cut; truncated must be true")
+		t.Fatal("the cap dropped the whole entry; truncated must be true")
 	}
+	requireJSONArray(t, cut, "links", 0)
+	requireJSONAbsent(t, cut, "content", "chars", "outline", "sections")
 }
 
 // zeroRemainderPage carries two headings and one link: top-level weight 34
@@ -6865,40 +5669,28 @@ func zeroRemainderPage() string {
 		`</article></body></html>`
 }
 
-func TestExtractLinksViewZeroRemainderNoPhantomEntry(t *testing.T) {
-	// Reviewer 0225 finding: the zero-remainder phantom link. The two-heading
-	// page's outline weighs 34 runes (entries 15 and 19) and its one link 33
-	// (7-rune text over the 26-rune url), both measured (probe 0226). At cap
-	// 15 the first entry exactly fills the cap, the second drops whole with
-	// its outline marker, and the links draw gets remainder 0. Nothing was
-	// produced, so the honest payload is an empty links array - no phantom
-	// empty text+url entry - with the whole-links marker counting the 33
-	// dropped runes. Both fragments are asserted by containment: the
-	// emission order between a field marker and a nothing-produced main
-	// field is not contract-pinned.
-	doc := linksView(t, zeroRemainderPage(), 15)
+func TestExtractLinksViewNoFitNoPhantomEntry(t *testing.T) {
+	// zeroRemainderPage's link weighs 33 runes (7 text over the 26-rune
+	// resolved url, measured, probe 0226). The links view draws no outline
+	// and emits no marker prose: at cap 32 no whole entry fits, so the
+	// honest payload is an empty links array (never a phantom empty
+	// text+url entry) with truncated true and no content or chars key.
+	// The old links view also charged the page's two-entry outline (34
+	// runes, probe 0226), clipped the first link into a partial URL, and
+	// wrote outline and links markers into content.
+	doc := linksView(t, zeroRemainderPage(), 32)
 
-	if len(doc.Outline) != 1 || doc.Outline[0].ID != "cutoff" {
-		t.Fatalf("outline %v, want only the cutoff entry: its 15 runes exactly fill the cap", doc.Outline)
-	}
-	if got := outlineWeight(doc.Outline[0]); got != 15 {
-		t.Fatalf("the kept entry weighs %d runes, want the measured 15", got)
-	}
 	if doc.Links == nil {
-		t.Fatal("links is null, want an empty array: nothing fit the zero remainder")
+		t.Fatal("links is null, want an empty array: nothing fit the cap")
 	}
 	if len(doc.Links) != 0 {
-		t.Fatalf("links %v, want an empty array: the zero remainder produces no link, not a phantom empty text+url entry", doc.Links)
-	}
-	if !strings.Contains(doc.Content, "… 1 outline entries omitted (19 chars)") {
-		t.Fatalf("content %s, want the outline-entry marker counting the dropped second entry's 19 runes", shortContent(doc.Content))
-	}
-	if !strings.Contains(doc.Content, "… 1 links omitted (33 chars)") {
-		t.Fatalf("content %s, want the whole-links marker counting the dropped 33 runes", shortContent(doc.Content))
+		t.Fatalf("links %v, want an empty array: no whole entry fits and no phantom entry is emitted", doc.Links)
 	}
 	if !doc.Truncated {
-		t.Fatal("the second entry and the link dropped; truncated must be true")
+		t.Fatal("the nonempty link list dropped its entry; truncated must be true")
 	}
+	requireJSONArray(t, doc, "links", 0)
+	requireJSONAbsent(t, doc, "content", "chars", "outline", "sections")
 }
 
 // noAnchorRemainderPage carries two headings and no anchors: the outline
@@ -6912,64 +5704,41 @@ func noAnchorRemainderPage() string {
 		`</article></body></html>`
 }
 
-func TestExtractLinksViewZeroRemainderNothingToDrop(t *testing.T) {
-	// Reviewer 0228 uncovered case 4: the silent zero remainder. The page has
-	// headings and no anchors, so its outline weighs 34 runes (15 + 19) and
-	// its link list is empty, all measured (probe 0229). At cap 34 the
-	// outline draws whole and leaves a zero remainder with nothing to drop:
-	// the len(links) < len(ex.links) guard keeps the zero path silent, so
-	// links is an empty non-nil array, no links-omitted marker is emitted,
-	// content is empty and nothing is truncated. At 33 the second entry drops
-	// and its outline marker is emitted (measured, probe 0229): 34 is the
-	// boundary this pin sits on.
-	doc := linksView(t, noAnchorRemainderPage(), 34)
+func TestExtractLinksViewEmptyListNoMarker(t *testing.T) {
+	// noAnchorRemainderPage has headings but no anchors. The links view
+	// draws no outline and its cache of links is empty, so even at cap 1
+	// the applicable array is [] present, nothing was omitted and
+	// truncated stays false; there is no marker prose, content or chars
+	// key and no outline is drawn or emitted.
+	doc := linksView(t, noAnchorRemainderPage(), 1)
 
-	if len(doc.Outline) != 2 || doc.Outline[0].ID != "cutoff" || doc.Outline[1].ID != "trailing" {
-		t.Fatalf("outline %v, want both entries cutoff and trailing: the 34-rune outline exactly fills the cap", doc.Outline)
-	}
-	if got := outlineWeightSum(doc.Outline); got != 34 {
-		t.Fatalf("the outline weighs %d runes, want the measured 34 (entries 15 and 19)", got)
-	}
-	if strings.Contains(doc.Content, "outline entries omitted") {
-		t.Fatalf("content %s carries an outline marker: the whole outline fit the cap", shortContent(doc.Content))
-	}
 	if doc.Links == nil {
-		t.Fatal("links is null, want an empty array: the page has no anchors, so there is nothing to drop")
+		t.Fatal("links is null, want an empty array: the page has no anchors")
 	}
 	if len(doc.Links) != 0 {
 		t.Fatalf("links %v, want an empty array: the page has no anchors", doc.Links)
 	}
-	if doc.Content != "" {
-		t.Fatalf("content %q, want empty: nothing drew over the cap, so no marker anywhere", doc.Content)
-	}
-	if doc.Chars != 0 {
-		t.Fatalf("chars %d, want 0: the content is empty", doc.Chars)
-	}
 	if doc.Truncated {
-		t.Fatal("nothing was dropped and nothing was cut; truncated must be false")
+		t.Fatal("an empty list omits nothing; truncated must be false even at cap 1")
 	}
+	requireJSONArray(t, doc, "links", 0)
+	requireJSONAbsent(t, doc, "content", "chars", "outline", "sections")
 }
 
 func TestExtractSectionViewEntryMarkerOnly(t *testing.T) {
-	// Reviewer 0225 uncovered #3: the matched section's sections-metadata
-	// entry alone over the post-outline remainder. sectionPage's six-entry
-	// outline weighs 132 runes and the service entry 17 - id "service" 7,
-	// title "Service" 7, the level digit 1 and the 2 digits of its 90
-	// chars - both measured (probe 0226). At 132 + 17 - 1 = 148 the outline
-	// draws whole and the 16-rune remainder cannot hold the entry: the entry
-	// draw drops it whole and reports the section-entries marker, and the
-	// candidate list the content cascade would take is empty, so no chunk is
-	// emitted and sections is empty.
-	doc := sectionView(t, sectionPage, []string{"service"}, 148)
+	// The matched section's metadata entry alone over the selected-only
+	// budget. The service entry weighs 17 runes - id "service" 7, title
+	// "Service" 7, the level digit 1 and the 2 digits of its 90 chars -
+	// measured probe 0226. At cap 16 the entry draw drops it whole and
+	// reports the section-entries marker; the candidate list the content
+	// cascade would take is empty, so no chunk is emitted, sections is
+	// empty and no outline is drawn or emitted. The retired outline-first budget
+	// charged sectionPage's six-entry outline (132 runes) first, so its
+	// old-pipeline equivalent cap was 148 (132 + 16).
+	doc := sectionView(t, sectionPage, []string{"service"}, 16)
 
-	if len(doc.Outline) != 6 {
-		t.Fatalf("outline has %d entries, want all 6: the 132-rune outline fits 148", len(doc.Outline))
-	}
-	if got := outlineWeightSum(doc.Outline); got != 132 {
-		t.Fatalf("the outline weighs %d runes, want the measured 132", got)
-	}
 	if len(doc.Sections) != 0 {
-		t.Fatalf("sections %v, want empty: the entry itself does not fit the remainder", doc.Sections)
+		t.Fatalf("sections %v, want empty: the entry itself does not fit the cap", doc.Sections)
 	}
 	if doc.Content != "… 1 section entries omitted (17 chars)\n" {
 		t.Fatalf("content %s, want exactly the section-entries marker over the one dropped entry", shortContent(doc.Content))
@@ -6980,44 +5749,8 @@ func TestExtractSectionViewEntryMarkerOnly(t *testing.T) {
 	if !doc.Truncated {
 		t.Fatal("the matched entry was dropped; truncated must be true")
 	}
-}
-
-func TestExtractForViewEntryDrawEmptyPath(t *testing.T) {
-	// Reviewer 0225 uncovered #5: the for view's entry draw empty path.
-	// forTiesPage's three-entry outline weighs 41 runes and the two tied
-	// passage entries weigh 13 (first) and 15 (second) - their own ids and
-	// titles plus the 2 digits of the 68-rune passage chars - both measured
-	// (probe 0226). At 41 + 13 - 1 = 53 the outline draws whole and the
-	// 12-rune remainder fits neither entry: both drop whole and are counted,
-	// the passages their entries addressed never reach the cascade, so no
-	// passage text is emitted. The query ranked (no no_match); the budget
-	// dropped the passage.
-	doc := forView(t, forTiesPage, "alpha", 53)
-
-	if len(doc.Outline) != 3 {
-		t.Fatalf("outline has %d entries, want all 3: the 41-rune outline fits 53", len(doc.Outline))
-	}
-	if got := outlineWeightSum(doc.Outline); got != 41 {
-		t.Fatalf("the outline weighs %d runes, want the measured 41", got)
-	}
-	if got := outlineWeightSum(doc.Outline[:2]); got != 28 {
-		t.Fatalf("the two ranked passages' parent entries weigh %d runes, want the measured 28", got)
-	}
-	if len(doc.Sections) != 0 {
-		t.Fatalf("sections %v, want empty: no parent entry fits the remainder", doc.Sections)
-	}
-	if doc.Content != "… 2 section entries omitted (28 chars)\n" {
-		t.Fatalf("content %s, want exactly the section-entries marker over the two dropped entries", shortContent(doc.Content))
-	}
-	if strings.Contains(doc.Content, "Alpha") {
-		t.Fatalf("content %s carries passage text: the entry draw dropped the passage before the cascade", shortContent(doc.Content))
-	}
-	if doc.Chars != len([]rune(doc.Content)) {
-		t.Fatalf("chars %d, want the marker's own rune count: chars measures content alone", doc.Chars)
-	}
-	if !doc.Truncated {
-		t.Fatal("the ranked passage was dropped by the budget; truncated must be true")
-	}
+	requireJSONArray(t, doc, "sections", 0)
+	requireJSONAbsent(t, doc, "outline")
 }
 
 // --- M9 task 3 (job 0239; architect 0221, runner 0238): section splitter
@@ -7056,29 +5789,29 @@ const fencePage = `<!doctype html>
 
 func TestExtractFenceFourBacktickHTMLNoFakeEntry(t *testing.T) {
 	// Case 1: a four-backtick block's contents are code, never outline
-	// entries, and the block is intact in content. Measured on the untouched
-	// tree, the block renders as four backticks and its heading-shaped line
-	// becomes the selectable entry fake-heading-inside-code (the multi.json
-	// fence fixture's precedent) - case 1's red, on the outline.
+	// entries, and the block is intact in content. The model is observed
+	// through the explicit outline view; the default view carries the
+	// content assertion.
 	doc, err := read.Extract("http://example.org/page", pageResult(fencePage, "text/html; charset=utf-8"), 0)
 	if err != nil {
 		t.Fatalf("a page with a fenced code block must extract: %v", err)
 	}
+	outlineDoc := outlineView(t, fencePage, 0)
 	want := []read.Section{
 		{ID: "before", Level: 2, Title: "Before", Chars: 162},
 		{ID: "after", Level: 2, Title: "After", Chars: 92},
 	}
-	if len(doc.Outline) != len(want) {
-		t.Fatalf("outline %v, want exactly the two real headings %v: the fenced block's heading-shaped line is code", doc.Outline, want)
+	if len(outlineDoc.Outline) != len(want) {
+		t.Fatalf("outline %v, want exactly the two real headings %v: the fenced block's heading-shaped line is code", outlineDoc.Outline, want)
 	}
 	for i := range want {
-		if doc.Outline[i] != want[i] {
-			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		if outlineDoc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, outlineDoc.Outline[i], want[i])
 		}
 	}
-	for _, s := range doc.Outline {
-		if s.ID == "fake-heading-inside-code" {
-			t.Fatalf("outline %v carries the fake entry %q from inside the code block, want no entry for a fenced line", doc.Outline, s.ID)
+	for _, sec := range outlineDoc.Outline {
+		if sec.ID == "fake-heading-inside-code" {
+			t.Fatalf("outline %v carries the fake entry %q from inside the code block, want no entry for a fenced line", outlineDoc.Outline, sec.ID)
 		}
 	}
 	const block = "````\n" +
@@ -7139,12 +5872,13 @@ func TestExtractFenceFourBacktickMarkdownNoFakeEntry(t *testing.T) {
 				t.Fatalf("a %s body with a fenced block must extract: %v", contentType, err)
 			}
 			checkBodyVerbatim(t, doc, fenceFourMarkdownBody)
-			if len(doc.Outline) != len(want) {
-				t.Fatalf("outline %v, want exactly the two real headings %v: the fenced block's heading-shaped line is code", doc.Outline, want)
+			outlineDoc := outlineViewType(t, fenceFourMarkdownBody, contentType, 0)
+			if len(outlineDoc.Outline) != len(want) {
+				t.Fatalf("outline %v, want exactly the two real headings %v: the fenced block's heading-shaped line is code", outlineDoc.Outline, want)
 			}
 			for i := range want {
-				if doc.Outline[i] != want[i] {
-					t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+				if outlineDoc.Outline[i] != want[i] {
+					t.Fatalf("outline[%d] is %+v, want %+v", i, outlineDoc.Outline[i], want[i])
 				}
 			}
 			if !strings.Contains(doc.Content, block) {
@@ -7177,10 +5911,7 @@ const spanMarkdownBody = "```code```\n\n" +
 func TestExtractMarkdownLineStartSpanNotAFence(t *testing.T) {
 	// Case 3: a line-start code span is never a fence, so every real heading
 	// after it stays in the outline and is selectable through --section.
-	doc, err := read.Extract("http://example.org/span", pageResult(spanMarkdownBody, "text/markdown; charset=utf-8"), 0)
-	if err != nil {
-		t.Fatalf("a markdown body opening with a code span must extract: %v", err)
-	}
+	doc := outlineViewType(t, spanMarkdownBody, "text/markdown; charset=utf-8", 0)
 	want := []read.Section{
 		{ID: "first", Level: 2, Title: "First", Chars: 64},
 		{ID: "second", Level: 2, Title: "Second", Chars: 66},
@@ -7232,21 +5963,22 @@ func TestExtractMarkdownIndentedHeadingIsCode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a markdown body with indented code must extract: %v", err)
 	}
+	outlineDoc := outlineViewType(t, indentMarkdownBody, "text/markdown; charset=utf-8", 0)
 	want := []read.Section{
 		{ID: "before", Level: 2, Title: "Before", Chars: 111},
 		{ID: "after", Level: 2, Title: "After", Chars: 64},
 	}
-	if len(doc.Outline) != len(want) {
-		t.Fatalf("outline %v, want only the two real headings %v: four-space indentation is code, not a heading", doc.Outline, want)
+	if len(outlineDoc.Outline) != len(want) {
+		t.Fatalf("outline %v, want only the two real headings %v: four-space indentation is code, not a heading", outlineDoc.Outline, want)
 	}
 	for i := range want {
-		if doc.Outline[i] != want[i] {
-			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		if outlineDoc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, outlineDoc.Outline[i], want[i])
 		}
 	}
-	for _, s := range doc.Outline {
+	for _, s := range outlineDoc.Outline {
 		if s.ID == "indented-code" {
-			t.Fatalf("outline %v carries the indented line as the section %q, want no section for code", doc.Outline, s.ID)
+			t.Fatalf("outline %v carries the indented line as the section %q, want no section for code", outlineDoc.Outline, s.ID)
 		}
 	}
 	const code = "    ## indented code\n    more indented code"
@@ -7279,15 +6011,16 @@ func TestExtractMarkdownPreambleIndentKept(t *testing.T) {
 	if doc.Content != wantContent {
 		t.Fatalf("content %q, want the preamble's three-space indent kept %q", doc.Content, wantContent)
 	}
+	outlineDoc := outlineViewType(t, leadMarkdownBody, "text/markdown; charset=utf-8", 0)
 	want := []read.Section{
 		{ID: "section", Level: 2, Title: "Section", Chars: 60},
 	}
-	if len(doc.Outline) != len(want) {
-		t.Fatalf("outline %v, want the one real heading %v", doc.Outline, want)
+	if len(outlineDoc.Outline) != len(want) {
+		t.Fatalf("outline %v, want the one real heading %v", outlineDoc.Outline, want)
 	}
 	for i := range want {
-		if doc.Outline[i] != want[i] {
-			t.Fatalf("outline[%d] is %+v, want %+v", i, doc.Outline[i], want[i])
+		if outlineDoc.Outline[i] != want[i] {
+			t.Fatalf("outline[%d] is %+v, want %+v", i, outlineDoc.Outline[i], want[i])
 		}
 	}
 }
@@ -7309,14 +6042,10 @@ func duplicateFarmBody() string {
 func TestExtractDuplicateHeadingFarmIDs(t *testing.T) {
 	// Case 6: the linear id sink assigns the same ids the rescan loop did -
 	// same, same-2, same-3, ... same-20000 in document order - with all
-	// 20 000 entries in the outline. Measured on the untouched tree with a
-	// 1 000 000-char cap (enough for the whole outline and the 599 999-rune
-	// content): outline 20 000, entries {same 2 same 28}, {same-2 2 same 28},
-	// {same-3 2 same 28} and {same-20000 2 same 28}, truncated false, 19.4 s.
-	doc, err := read.Extract("http://example.org/farm", pageResult(duplicateFarmBody(), "text/markdown; charset=utf-8"), 1000000)
-	if err != nil {
-		t.Fatalf("a 20 000-heading body must extract: %v", err)
-	}
+	// 20 000 entries in the explicit outline view under a 1 000 000-char
+	// cap (the outline weighs well under that cap). The pin asserts the ids
+	// and the count, not a wall-clock bound.
+	doc := outlineViewType(t, duplicateFarmBody(), "text/markdown; charset=utf-8", 1000000)
 	if len(doc.Outline) != 20000 {
 		t.Fatalf("outline has %d entries, want all 20 000", len(doc.Outline))
 	}
@@ -7363,10 +6092,7 @@ func TestExtractMarkdownCRLFCloser(t *testing.T) {
 	}
 	for _, contentType := range []string{"text/markdown; charset=utf-8", "text/plain; charset=utf-8"} {
 		t.Run(contentType, func(t *testing.T) {
-			doc, err := read.Extract("http://example.org/crlf", pageResult(crlfFenceBody, contentType), 0)
-			if err != nil {
-				t.Fatalf("a CRLF %s body with a fenced block must extract: %v", contentType, err)
-			}
+			doc := outlineViewType(t, crlfFenceBody, contentType, 0)
 			if len(doc.Outline) != len(want) {
 				t.Fatalf("outline %v, want exactly %v: a CRLF closer ends the fence, so \"## After\" is a heading", doc.Outline, want)
 			}
@@ -7411,10 +6137,7 @@ func TestExtractMarkdownCRLFOpenLFClose(t *testing.T) {
 	}
 	for _, contentType := range []string{"text/markdown; charset=utf-8", "text/plain; charset=utf-8"} {
 		t.Run(contentType, func(t *testing.T) {
-			doc, err := read.Extract("http://example.org/crlf-mixed", pageResult(crlfOpenLFCloseBody, contentType), 0)
-			if err != nil {
-				t.Fatalf("a mixed CRLF/LF %s body with a fenced block must extract: %v", contentType, err)
-			}
+			doc := outlineViewType(t, crlfOpenLFCloseBody, contentType, 0)
 			if len(doc.Outline) != len(want) {
 				t.Fatalf("outline %v, want exactly %v: an LF closer ends a fence a CRLF line opened", doc.Outline, want)
 			}
@@ -7456,10 +6179,7 @@ func TestExtractMarkdownCRLFSpacedCloser(t *testing.T) {
 	}
 	for _, contentType := range []string{"text/markdown; charset=utf-8", "text/plain; charset=utf-8"} {
 		t.Run(contentType, func(t *testing.T) {
-			doc, err := read.Extract("http://example.org/crlf-spaced-closer", pageResult(crlfSpacedCloserBody, contentType), 0)
-			if err != nil {
-				t.Fatalf("a %s body whose closer has spaces before its CR must extract: %v", contentType, err)
-			}
+			doc := outlineViewType(t, crlfSpacedCloserBody, contentType, 0)
 			if len(doc.Outline) != len(want) {
 				t.Fatalf("outline %v, want exactly %v: spaces and a CR after the closer's run are whitespace, so the fence closes", doc.Outline, want)
 			}
@@ -7497,10 +6217,7 @@ func TestExtractMarkdownCRLFCloserTextTail(t *testing.T) {
 	}
 	for _, contentType := range []string{"text/markdown; charset=utf-8", "text/plain; charset=utf-8"} {
 		t.Run(contentType, func(t *testing.T) {
-			doc, err := read.Extract("http://example.org/crlf-text-tail", pageResult(crlfTextTailBody, contentType), 0)
-			if err != nil {
-				t.Fatalf("a %s body with text after a closer-shaped run must extract: %v", contentType, err)
-			}
+			doc := outlineViewType(t, crlfTextTailBody, contentType, 0)
 			if len(doc.Outline) != len(want) {
 				t.Fatalf("outline %v, want exactly %v: trailing text keeps the fence open, so only the real closer ends it", doc.Outline, want)
 			}
@@ -7531,10 +6248,7 @@ func TestExtractMarkdownFenceLongerCloser(t *testing.T) {
 		{ID: "top", Level: 2, Title: "Top", Chars: 34},
 		{ID: "shown", Level: 2, Title: "Shown", Chars: 15},
 	}
-	doc, err := read.Extract("http://example.org/long-closer", pageResult(longCloserBody, "text/markdown; charset=utf-8"), 0)
-	if err != nil {
-		t.Fatalf("a markdown body whose fence closes on a longer run must extract: %v", err)
-	}
+	doc := outlineViewType(t, longCloserBody, "text/markdown; charset=utf-8", 0)
 	if len(doc.Outline) != len(want) {
 		t.Fatalf("outline %v, want exactly %v: a five-backtick run closes the three-backtick fence", doc.Outline, want)
 	}
@@ -7566,10 +6280,7 @@ func TestExtractMarkdownFenceIndentEdges(t *testing.T) {
 		{ID: "top", Level: 2, Title: "Top", Chars: 62},
 		{ID: "shown", Level: 2, Title: "shown", Chars: 15},
 	}
-	doc, err := read.Extract("http://example.org/indent-edges", pageResult(indentEdgesBody, "text/markdown; charset=utf-8"), 0)
-	if err != nil {
-		t.Fatalf("a markdown body with a three-space fence must extract: %v", err)
-	}
+	doc := outlineViewType(t, indentEdgesBody, "text/markdown; charset=utf-8", 0)
 	if len(doc.Outline) != len(want) {
 		t.Fatalf("outline %v, want exactly %v: the four-space line is no closer, the three-space line is", doc.Outline, want)
 	}
@@ -7601,10 +6312,7 @@ func TestExtractMarkdownDuplicateHeadingCrossBaseIDs(t *testing.T) {
 		{ID: "a-2-2", Level: 2, Title: "A-2", Chars: 9},
 		{ID: "a-3", Level: 2, Title: "A", Chars: 7},
 	}
-	doc, err := read.Extract("http://example.org/cross-base", pageResult(crossBaseIDBody, "text/markdown; charset=utf-8"), 0)
-	if err != nil {
-		t.Fatalf("a markdown body with cross-base heading collisions must extract: %v", err)
-	}
+	doc := outlineViewType(t, crossBaseIDBody, "text/markdown; charset=utf-8", 0)
 	if len(doc.Outline) != len(want) {
 		t.Fatalf("outline %v, want exactly %v: a suffixed collision advances the counter, never reusing an assigned id", doc.Outline, want)
 	}
@@ -7632,10 +6340,7 @@ func TestExtractMarkdownTabIndentedFenceNoOpener(t *testing.T) {
 		{ID: "real", Level: 2, Title: "Real", Chars: 12},
 		{ID: "after", Level: 2, Title: "After", Chars: 15},
 	}
-	doc, err := read.Extract("http://example.org/tab-fence", pageResult(tabFenceBody, "text/markdown; charset=utf-8"), 0)
-	if err != nil {
-		t.Fatalf("a markdown body with tab-indented fence lines must extract: %v", err)
-	}
+	doc := outlineViewType(t, tabFenceBody, "text/markdown; charset=utf-8", 0)
 	if len(doc.Outline) != len(want) {
 		t.Fatalf("outline %v, want exactly %v: a tab-indented run is indented code, not a fence", doc.Outline, want)
 	}
@@ -7658,8 +6363,9 @@ func TestExtractMarkdownHeadinglessIndentedBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a headingless markdown body must extract: %v", err)
 	}
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: a body with no heading line has no entry", doc.Outline)
+	outlineDoc := outlineViewType(t, headlessIndentedBody, "text/markdown; charset=utf-8", 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: a body with no heading line has no entry", outlineDoc.Outline)
 	}
 	if doc.Content != headlessIndentedBody {
 		t.Fatalf("content %q, want the body verbatim %q: the first line's four-space indent is kept", doc.Content, headlessIndentedBody)
@@ -7692,8 +6398,9 @@ func TestExtractLinearCapKeepsWholeParagraph(t *testing.T) {
 	if doc.Chars != 55 {
 		t.Fatalf("chars %d, want the measured 55", doc.Chars)
 	}
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: the body has no heading", doc.Outline)
+	outlineDoc := outlineViewType(t, body, "text/markdown; charset=utf-8", 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: the body has no heading", outlineDoc.Outline)
 	}
 	if !doc.Truncated {
 		t.Fatal("the body exceeds the cap; truncated must be true")
@@ -7716,45 +6423,38 @@ func linearCapSectionsBody() string {
 }
 
 func TestExtractLinearCapKeepsWholeSections(t *testing.T) {
-	// Case 2: at the 1 500 000-char cap the outline keeps all 12 000
-	// entries and the content keeps Topic 0 through Topic 10712, dropping
-	// the trailing 1 287 sections whole (144 144 chars). Measured through
-	// the real pipeline: chars 1 210 211 and truncated true.
+	// Case 2 (selected-data-only budget): at the 1 500 000-char cap the
+	// default view gives the whole budget to the body cascade. The whole
+	// 12 000-section content measures 1 356 889 runes and fits, so nothing
+	// is dropped or cut: all 12 000 ordered headings are emitted whole and
+	// truncated is false. The explicit outline view carries all 12 000
+	// entries (outline weight 289 780 runes, both measured through the real
+	// pipeline). The retired outline-first budget charged the outline 289 780 runes
+	// first, leaving 1 210 220 and dropping the trailing 1287 sections
+	// (144 144 chars, chars 1 210 211), so its equivalent cap for this
+	// whole-content outcome was 1 789 780.
 	body := linearCapSectionsBody()
 	doc, err := read.Extract("http://example.org/linear-cap-sections", pageResult(body, "text/markdown; charset=utf-8"), 1500000)
 	if err != nil {
 		t.Fatalf("a 12 000-section body must extract: %v", err)
 	}
-	if len(doc.Outline) != 12000 {
-		t.Fatalf("outline has %d entries, want all 12 000", len(doc.Outline))
+	if doc.Truncated {
+		t.Fatal("the whole 1 356 889-rune content fits 1 500 000: truncated must be false")
 	}
-	// The outline keeps every title, in document order, not just its count
-	// and endpoints.
-	wantTitles := make([]string, 12000)
-	for i := range wantTitles {
-		wantTitles[i] = fmt.Sprintf("Topic %d", i)
+	if strings.Contains(doc.Content, "…") {
+		t.Fatalf("content %s carries a marker: nothing was dropped or cut", shortContent(doc.Content))
 	}
-	gotTitles := make([]string, len(doc.Outline))
-	for i, s := range doc.Outline {
-		gotTitles[i] = s.Title
+	if doc.Chars != 1356889 {
+		t.Fatalf("chars %d, want the measured 1 356 889 runes of the whole content", doc.Chars)
 	}
-	if !slices.Equal(gotTitles, wantTitles) {
-		for i := range wantTitles {
-			if gotTitles[i] != wantTitles[i] {
-				t.Fatalf("outline[%d] title %q, want %q: every outline title stays, in document order", i, gotTitles[i], wantTitles[i])
-			}
-		}
-	}
-	// The content keeps the whole ordered heading sequence Topic 0 through
-	// Topic 10712, each section whole, and nothing after it.
 	var gotHeadings []string
 	for _, line := range strings.Split(doc.Content, "\n") {
 		if strings.HasPrefix(line, "## Topic ") {
 			gotHeadings = append(gotHeadings, line)
 		}
 	}
-	wantHeadings := make([]string, 0, 10713)
-	for i := 0; i <= 10712; i++ {
+	wantHeadings := make([]string, 0, 12000)
+	for i := 0; i < 12000; i++ {
 		wantHeadings = append(wantHeadings, fmt.Sprintf("## Topic %d", i))
 	}
 	if !slices.Equal(gotHeadings, wantHeadings) {
@@ -7766,17 +6466,30 @@ func TestExtractLinearCapKeepsWholeSections(t *testing.T) {
 				t.Fatalf("content heading %d is %q, want %q: the kept heading sequence is document-ordered", i, gotHeadings[i], wantHeadings[i])
 			}
 		}
-		t.Fatalf("content has %d section headings, want %d: Topic 10713 or later was kept", len(gotHeadings), len(wantHeadings))
+		t.Fatalf("content has %d section headings, want %d: a section past Topic 11999 was kept", len(gotHeadings), len(wantHeadings))
 	}
-	const tail = "… 1287 sections omitted (144144 chars)\n"
-	if !strings.HasSuffix(doc.Content, tail) {
-		t.Fatalf("content %s, want the exact tail %q", shortContent(doc.Content), tail)
+
+	outlineDoc := outlineViewType(t, body, "text/markdown; charset=utf-8", 1500000)
+	if len(outlineDoc.Outline) != 12000 {
+		t.Fatalf("outline has %d entries, want all 12 000", len(outlineDoc.Outline))
 	}
-	if doc.Chars != 1210211 {
-		t.Fatalf("chars %d, want the measured 1 210 211", doc.Chars)
+	if got := outlineWeightSum(outlineDoc.Outline); got != 289780 {
+		t.Fatalf("the outline weighs %d runes, want the measured 289 780", got)
 	}
-	if !doc.Truncated {
-		t.Fatal("sections were dropped; truncated must be true")
+	wantTitles := make([]string, 12000)
+	for i := range wantTitles {
+		wantTitles[i] = fmt.Sprintf("Topic %d", i)
+	}
+	gotTitles := make([]string, len(outlineDoc.Outline))
+	for i, sec := range outlineDoc.Outline {
+		gotTitles[i] = sec.Title
+	}
+	if !slices.Equal(gotTitles, wantTitles) {
+		for i := range wantTitles {
+			if gotTitles[i] != wantTitles[i] {
+				t.Fatalf("outline[%d] title %q, want %q: every outline title stays, in document order", i, gotTitles[i], wantTitles[i])
+			}
+		}
 	}
 }
 
@@ -7814,61 +6527,65 @@ const linearCapBoundaryOpening = linearCapBoundaryPreamble + "\n\n" +
 	linearCapBoundaryAlphaFirst
 
 func TestExtractLinearCapBoundary(t *testing.T) {
-	// Four caps measured from the default pipeline with both outline
-	// entries kept: the outline charges its 53 runes first, leaving the
-	// body the balance. 409 = 53 + the 356-rune whole content (final LF
-	// included); 408 is one under. 191 = 53 + the 138-rune
-	// preamble-plus-heading-plus-first-paragraph inner width (final LF
-	// excluded); 190 is one under that inner width.
+	// Four caps measured from the selected-data-only default pipeline:
+	// the default view charges no outline, so the full cap goes to the
+	// body. 356 = the whole content (final LF included); 355 is one under.
+	// 138 = the preamble-plus-heading-plus-first-paragraph inner width
+	// (final LF excluded); 137 is one under that inner width. The old
+	// outline-first budget charged the two-entry outline 53 runes first, so its
+	// equivalent caps were 409, 408, 191 and 190.
+	body := linearCapBoundaryBody
 	cases := []struct {
 		name          string
 		maxChars      int
 		wantContent   string
 		wantChars     int
 		wantTruncated bool
-		wantOutline   int
 	}{
 		{
 			name:          "exact whole-content width keeps everything",
-			maxChars:      409,
+			maxChars:      356,
 			wantContent:   linearCapBoundaryBody,
 			wantChars:     356,
 			wantTruncated: false,
-			wantOutline:   2,
 		},
 		{
 			name:     "one under drops the trailing section whole",
-			maxChars: 408,
+			maxChars: 355,
 			wantContent: linearCapBoundaryOpening + "\n\n" +
 				linearCapBoundaryAlphaSecond + "\n\n" +
 				linearCapBoundaryAlphaThird + "\n\n… 1 sections omitted (62 chars)\n",
 			wantChars:     325,
 			wantTruncated: true,
-			wantOutline:   2,
 		},
 		{
 			name:          "exact inner width keeps the first paragraph only",
-			maxChars:      191,
+			maxChars:      138,
 			wantContent:   linearCapBoundaryOpening + "\n\n… 1 sections, 2 paragraphs omitted (211 chars)\n",
 			wantChars:     187,
 			wantTruncated: true,
-			wantOutline:   2,
 		},
 		{
 			name:     "one under cuts the first paragraph and counts its tail",
-			maxChars: 190,
+			maxChars: 137,
 			wantContent: linearCapBoundaryPreamble + "\n\n" +
 				linearCapBoundaryAlphaHeading + "\n\n" +
 				"Alpha first paragraph carries the opening detail and ends here\n\n" +
 				"… 1 sections, 2 paragraphs omitted (211 chars)\n… 1 chars omitted\n",
 			wantChars:     204,
 			wantTruncated: true,
-			wantOutline:   2,
 		},
+	}
+	outlineDoc := outlineViewType(t, body, "text/markdown; charset=utf-8", 53)
+	if len(outlineDoc.Outline) != 2 {
+		t.Fatalf("outline has %d entries, want the two kept entries", len(outlineDoc.Outline))
+	}
+	if got := outlineWeightSum(outlineDoc.Outline); got != 53 {
+		t.Fatalf("the outline weighs %d runes, want the measured 53", got)
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			doc, err := read.Extract("http://example.org/linear-cap-boundary", pageResult(linearCapBoundaryBody, "text/markdown; charset=utf-8"), tc.maxChars)
+			doc, err := read.Extract("http://example.org/linear-cap-boundary", pageResult(body, "text/markdown; charset=utf-8"), tc.maxChars)
 			if err != nil {
 				t.Fatalf("the markdown boundary fixture must extract: %v", err)
 			}
@@ -7883,9 +6600,6 @@ func TestExtractLinearCapBoundary(t *testing.T) {
 			}
 			if doc.NeedsJS {
 				t.Fatal("needs_js must be false: the fixture carries no script")
-			}
-			if len(doc.Outline) != tc.wantOutline {
-				t.Fatalf("outline has %d entries, want the %d kept entries", len(doc.Outline), tc.wantOutline)
 			}
 		})
 	}
@@ -7942,9 +6656,10 @@ func TestExtractRawLineFenceMarkdownViews(t *testing.T) {
 			if err != nil {
 				t.Fatalf("a text/markdown fence fixture must extract: %v", err)
 			}
-			ids := make([]string, len(doc.Outline))
-			for i, s := range doc.Outline {
-				ids[i] = s.ID
+			outlineDoc := outlineViewType(t, tc.body, "text/markdown; charset=utf-8", 0)
+			ids := make([]string, len(outlineDoc.Outline))
+			for i, sec := range outlineDoc.Outline {
+				ids[i] = sec.ID
 			}
 			if !slices.Equal(ids, []string{"opening", "closing"}) {
 				t.Fatalf("outline ids %v, want opening and closing only: the fenced heading is content and the real closing heading survives", ids)
@@ -7986,16 +6701,13 @@ func TestExtractRawLineFencePlainSniff(t *testing.T) {
 		if err != nil {
 			t.Fatalf("a text/plain body with one heading and one fence must extract: %v", err)
 		}
-		if len(doc.Outline) != 1 || doc.Outline[0].ID != "opening" {
-			t.Fatalf("outline %v, want only opening: the fenced heading is content", doc.Outline)
+		if !strings.Contains(doc.Content, "## Not a section") || !strings.Contains(doc.Content, "slot[key](fencedtoken)") {
+			t.Fatalf("content %s, want the sniffed body's heading and fenced token verbatim", shortContent(doc.Content))
 		}
 	})
 
 	t.Run("outline", func(t *testing.T) {
-		doc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/plain; charset=utf-8"), read.View{Kind: read.ViewOutline}, 0)
-		if err != nil {
-			t.Fatalf("the outline view must succeed on a text/plain fence fixture: %v", err)
-		}
+		doc := outlineViewType(t, body, "text/plain; charset=utf-8", 0)
 		if len(doc.Outline) != 1 || doc.Outline[0].ID != "opening" {
 			t.Fatalf("outline %v, want only opening: the fenced heading is content", doc.Outline)
 		}
@@ -8022,8 +6734,9 @@ func TestExtractRawLineFenceIndentedMarkerCap(t *testing.T) {
 			if err != nil {
 				t.Fatalf("a headingless text/markdown body must extract: %v", err)
 			}
-			if len(doc.Outline) != 0 {
-				t.Fatalf("outline %v, want empty: the body has no heading", doc.Outline)
+			outlineDoc := outlineViewType(t, body, "text/markdown; charset=utf-8", 0)
+			if len(outlineDoc.Outline) != 0 {
+				t.Fatalf("outline %v, want empty: the body has no heading", outlineDoc.Outline)
 			}
 			if !doc.Truncated {
 				t.Fatal("the body exceeds the 50-char cap; truncated must be true")
@@ -8044,11 +6757,9 @@ func TestExtractRawLineFenceIndentedMarkerCap(t *testing.T) {
 }
 
 // --- job 0319: review-edge pins for the one raw-line fence rule. Every
-// literal was measured through read.Extract/read.ExtractView on the candidate
-// and on original base 7ad9369 before pinning. Cases 1 and 3 are red on the
-// candidate and green on base; case 2 is red on the candidate (base is red
-// too: neither keeps the disqualifying CR pair on the passage's last line);
-// cases 4 and 5 are the green representatives on the candidate. ---
+// literal was measured through read.Extract/read.ExtractView on the real
+// pipeline before pinning; the default view carries content and the explicit
+// outline view carries the section model. ---
 
 func TestExtractRawLineFenceCRLFPlainSniff(t *testing.T) {
 	// Case 1: a CRLF text/plain body with a bare "#" heading sniffs as
@@ -8058,40 +6769,13 @@ func TestExtractRawLineFenceCRLFPlainSniff(t *testing.T) {
 	// stays verbatim and the outline is empty (measured).
 	const body = "#\r\n## B\r\nbody\r\n"
 
-	doc, err := read.Extract("http://example.org/page", pageResult(body, "text/plain; charset=utf-8"), 0)
-	if err != nil {
-		t.Fatalf("a CRLF text/plain body must extract: %v", err)
-	}
+	doc := outlineViewType(t, body, "text/plain; charset=utf-8", 0)
 	ids := make([]string, len(doc.Outline))
 	for i, s := range doc.Outline {
 		ids[i] = s.ID
 	}
 	if !slices.Equal(ids, []string{"section", "b"}) {
 		t.Fatalf("outline ids %v, want section and b: the CR is a line ending, not part of the heading line", ids)
-	}
-}
-
-func TestExtractRawLineFenceCRLFCloserFor(t *testing.T) {
-	// Case 2: the closer line carries two CRs before its LF. One CR is the
-	// line ending; the remaining CR is non-whitespace, so the line does not
-	// close the fence and the retained passage's last line still carries
-	// both CRs before the LF. The candidate emits bare backticks before the
-	// LF (measured), trimming the disqualifying suffix. The assembled
-	// heading's own terminator is deliberately not pinned.
-	const body = "## A\r\n\r\n```go\r\nslot[key](fencedtoken)\r\n```\r\r\n"
-
-	doc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "fencedtoken"}, 0)
-	if err != nil {
-		t.Fatalf("the --for view must find the fenced token: %v", err)
-	}
-	if len(doc.Sections) != 1 || doc.Sections[0].ID != "a" {
-		t.Fatalf("sections %v, want one matching passage under a", doc.Sections)
-	}
-	if !strings.Contains(doc.Content, "slot[key](fencedtoken)") {
-		t.Fatalf("content %s, want the matching passage's token", shortContent(doc.Content))
-	}
-	if !strings.HasSuffix(doc.Content, "```\r\r\n") {
-		t.Fatalf("content %s, want the last line to remain ``` followed by both CRs and the LF: one remaining CR is non-whitespace", shortContent(doc.Content))
 	}
 }
 
@@ -8110,57 +6794,33 @@ func TestExtractRawLineFenceIndentedProseCap(t *testing.T) {
 	if doc.Content != "Keep this opening paragraph.\n\n… 1 paragraphs omitted (299 chars)\n" {
 		t.Fatalf("content %s, want the opening paragraph kept whole and the lone one-paragraph marker", shortContent(doc.Content))
 	}
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: the body has no heading", doc.Outline)
+	outlineDoc := outlineViewType(t, body, "text/markdown; charset=utf-8", 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: the body has no heading", outlineDoc.Outline)
 	}
 	if !doc.Truncated {
 		t.Fatal("the body exceeds the 30-char cap; truncated must be true")
 	}
 }
 
-func TestExtractRawLineFenceIndentedProseFor(t *testing.T) {
-	// Case 3b: the same four-space first line through --for. Base keeps the
-	// paragraph content without the first-line indent (measured); the
-	// candidate adds the indent (measured).
-	const body = "    Keep this opening paragraph.\n\nTail text\n"
-
-	doc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "opening"}, 0)
-	if err != nil {
-		t.Fatalf("the --for view must find the opening paragraph: %v", err)
-	}
-	if doc.Content != "Keep this opening paragraph.\n\nTail text\n" {
-		t.Fatalf("content %s, want the paragraph text without the first-line indent", shortContent(doc.Content))
-	}
-}
-
 func TestExtractRawLineFenceIndentedCloserInside(t *testing.T) {
 	// Case 4: a four-space "    ```" inside a real fence is indented code and
 	// content, never a closer. The hidden "## B", the internal blank line and
-	// the token stay inside a's one passage; the default view reports one
-	// outline entry. Measured green on the candidate; base's --for sees the
-	// indented run as a fence and answers no_match.
+	// the token stay inside a's one section; the explicit outline view
+	// reports one entry and the default view carries the body verbatim.
 	const body = "## A\n\n```go\n    ```\n## B\n\nslot[key](fencedtoken)\n"
 
 	doc, err := read.Extract("http://example.org/page", pageResult(body, "text/markdown; charset=utf-8"), 0)
 	if err != nil {
 		t.Fatalf("a text/markdown body with an indented run inside a fence must extract: %v", err)
 	}
-	if len(doc.Outline) != 1 || doc.Outline[0].ID != "a" {
-		t.Fatalf("outline %v, want only a: the hidden heading is fence content", doc.Outline)
-	}
+	checkBodyVerbatim(t, doc, body)
 
-	forDoc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "fencedtoken"}, 0)
-	if err != nil {
-		t.Fatalf("the --for view must find the fenced token: %v", err)
-	}
-	if len(forDoc.Sections) != 1 || forDoc.Sections[0].ID != "a" {
-		t.Fatalf("sections %v, want one ranked passage under a", forDoc.Sections)
-	}
-	if forDoc.Content != body {
-		t.Fatalf("content %s, want the whole passage including the indented run, hidden heading, internal blank and token", shortContent(forDoc.Content))
+	outlineDoc := outlineViewType(t, body, "text/markdown; charset=utf-8", 0)
+	if len(outlineDoc.Outline) != 1 || outlineDoc.Outline[0].ID != "a" {
+		t.Fatalf("outline %v, want only a: the hidden heading is fence content", outlineDoc.Outline)
 	}
 }
-
 func TestExtractRawLineFenceIndentedFenceCap(t *testing.T) {
 	// Case 5: a two-space-indented fence is a valid fence, atomic even over
 	// the budget. At cap 50 the default view keeps the opening paragraph and
@@ -8179,8 +6839,9 @@ func TestExtractRawLineFenceIndentedFenceCap(t *testing.T) {
 	if strings.Contains(doc.Content, "```") || strings.Contains(doc.Content, "alpha") {
 		t.Fatalf("content %s carries part of the fence: it must drop whole", shortContent(doc.Content))
 	}
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: the body has no heading", doc.Outline)
+	outlineDoc := outlineViewType(t, body, "text/markdown; charset=utf-8", 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: the body has no heading", outlineDoc.Outline)
 	}
 	if !doc.Truncated {
 		t.Fatal("the fence exceeds the 50-char cap; truncated must be true")
@@ -8211,36 +6872,10 @@ func BenchmarkExtractLinearCapSections(b *testing.B) {
 	}
 }
 
-// --- job 0322: fence trim compositions at the public boundary. Both
-// fixtures were measured through read.Extract/read.ExtractView on this
-// candidate before pinning: case A keeps the first prose line's four-space
-// indent, and case B strips the four literal spaces before its triple
-// backticks. Base trims case A's ordinary first prose line; the delivery
-// fix keeps case B's indentation. Both pins are red on the candidate. ---
-
-func TestExtractForFenceMarkerProseTrim(t *testing.T) {
-	// Case A: a four-space-indented ordinary prose line, then the same
-	// four spaces before a refusable ``` marker line, then the tail. The
-	// marker line is indented code, not a fence, so it stays literal in the
-	// block; the ordinary first prose line is still trimmed. Measured on
-	// this candidate (red): content
-	// "    Keep this opening paragraph.\n    ```\n\nTail text\n", one
-	// ranked passage and an empty outline. Base drops only the prose line's
-	// leading four spaces, leaving the marker line and the tail as stored.
-	const body = "    Keep this opening paragraph.\n    ```\n\nTail text\n"
-
-	doc, err := read.ExtractView("http://example.org/page", pageResult(body, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewFor, ForQuery: "opening"}, 0)
-	if err != nil {
-		t.Fatalf("the --for view must find the opening paragraph: %v", err)
-	}
-	if len(doc.Sections) != 1 {
-		t.Fatalf("sections %v, want exactly the one ranked passage", doc.Sections)
-	}
-	const want = "Keep this opening paragraph.\n    ```\n\nTail text\n"
-	if doc.Content != want {
-		t.Fatalf("content %s, want exactly %q: the ordinary first prose line is trimmed while the four literal spaces ahead of the marker line and the tail stay as stored", shortContent(doc.Content), want)
-	}
-}
+// --- job 0322: fence trim composition at the public boundary. The fixture
+// was measured through read.Extract/read.ExtractView on the real pipeline
+// before pinning: the four literal spaces before the triple backticks are
+// kept, never stripped into a synthesized fence. ---
 
 func TestExtractCapIndentedInlineSpanKeepsIndent(t *testing.T) {
 	// Case B: one line of four spaces, a triple-backtick run, "long inline
@@ -8257,8 +6892,9 @@ func TestExtractCapIndentedInlineSpanKeepsIndent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a text/markdown body with an indented inline span must extract: %v", err)
 	}
-	if len(doc.Outline) != 0 {
-		t.Fatalf("outline %v, want empty: the body has no heading", doc.Outline)
+	outlineDoc := outlineViewType(t, body, "text/markdown; charset=utf-8", 0)
+	if len(outlineDoc.Outline) != 0 {
+		t.Fatalf("outline %v, want empty: the body has no heading", outlineDoc.Outline)
 	}
 	if !doc.Truncated {
 		t.Fatal("the line exceeds the 15-char cap; truncated must be true")

@@ -20,7 +20,7 @@ import (
 // exits by its taxonomy code, and a multi-URL run whose entries all failed
 // reports one aggregate instead.
 const (
-	exitReadNoContent   = 3 // needs_js, empty, no_section or no_match: nothing extractable
+	exitReadNoContent   = 3 // needs_js, empty or no_section: nothing extractable
 	exitReadUnreachable = 4 // the target could not be reached
 	exitReadUpstream    = 5 // http_error, too_large, redirect_blocked or unsupported_type
 	exitReadAllFailed   = 7 // every URL failed: no entry produced content
@@ -57,7 +57,6 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	allowPrivate := fs.Bool("allow-private", false, "permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)")
 	outline := fs.Bool("outline", false, "only the heading outline")
 	sections := fs.StringArray("section", nil, "one section by id or heading text; repeatable")
-	forQuery := fs.String("for", "", "rank passages against the query")
 	links := fs.Bool("links", false, "main-content links only")
 	resolveProxy := proxyFlags(fs)
 	if err := fs.Parse(args); err != nil {
@@ -75,9 +74,9 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, codeInvalidFlag, fmt.Sprintf("invalid --max-chars %d: want a non-negative number of characters", *maxChars))
 	}
 
-	// The four view flags are mutually exclusive (DESIGN §7), and an empty
-	// --for query or --section value names nothing to select.
-	view, viewMsg := readView(fs, *outline, *sections, *forQuery, *links)
+	// The three view flags are mutually exclusive (DESIGN §7), and an empty
+	// --section value names nothing to select.
+	view, viewMsg := readView(fs, *outline, *sections, *links)
 	if viewMsg != "" {
 		return fail(stderr, codeInvalidFlag, viewMsg)
 	}
@@ -139,21 +138,20 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// readView selects the invocation's view from the four flags and reports a
-// usage message for the shapes that are refused: any two view flags at once,
-// an empty --section value, and an empty --for query. The bool flags select
-// on their value, so an explicitly false --outline or --links selects
-// nothing; --section and --for select on being passed, because their empty
-// value is refused below. The flags' fixed order is the reporting order.
-func readView(fs *pflag.FlagSet, outline bool, sections []string, forQuery string, links bool) (read.View, string) {
+// readView selects the invocation's view from the three flags and reports a
+// usage message for the shapes that are refused: any two view flags at once
+// and an empty --section value. The bool flags select on their value, so an
+// explicitly false --outline or --links selects nothing; --section selects
+// on being passed, because its empty value is refused below. The flags'
+// fixed order is the reporting order.
+func readView(fs *pflag.FlagSet, outline bool, sections []string, links bool) (read.View, string) {
 	selected := map[string]bool{
 		"outline": outline,
 		"section": fs.Changed("section"),
-		"for":     fs.Changed("for"),
 		"links":   links,
 	}
-	set := make([]string, 0, 4)
-	for _, name := range []string{"outline", "section", "for", "links"} {
+	set := make([]string, 0, 3)
+	for _, name := range []string{"outline", "section", "links"} {
 		if selected[name] {
 			set = append(set, "--"+name)
 		}
@@ -171,17 +169,11 @@ func readView(fs *pflag.FlagSet, outline bool, sections []string, forQuery strin
 		}
 		trimmed = append(trimmed, section)
 	}
-	forQuery = strings.TrimSpace(forQuery)
-	if fs.Changed("for") && forQuery == "" {
-		return read.View{}, "invalid --for: want a non-empty query"
-	}
 	switch {
 	case outline:
 		return read.View{Kind: read.ViewOutline}, ""
 	case len(trimmed) > 0:
 		return read.View{Kind: read.ViewSection, Sections: trimmed}, ""
-	case fs.Changed("for"):
-		return read.View{Kind: read.ViewFor, ForQuery: forQuery}, ""
 	case links:
 		return read.View{Kind: read.ViewLinks}, ""
 	}
@@ -259,7 +251,7 @@ func readExitCode(code string) int {
 	switch code {
 	case read.CodeBlockedTarget:
 		return exitError
-	case read.CodeNeedsJS, read.CodeEmpty, read.CodeNoSection, read.CodeNoMatch:
+	case read.CodeNeedsJS, read.CodeEmpty, read.CodeNoSection:
 		return exitReadNoContent
 	case read.CodeUnreachable:
 		return exitReadUnreachable

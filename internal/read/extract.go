@@ -35,8 +35,8 @@ const (
 // shared cascade: whole sections drop from the tail, then the first kept
 // section is cut within at its paragraph, line or rune boundary, its
 // heading line never cut, with the marker counting what was omitted. The
-// cap bounds the whole payload, so the outline draws first and the body's
-// cascade takes the remainder (defaultPayload).
+// default view gives the full cap to the body cascade and emits content
+// and chars only (defaultPayload).
 func Extract(rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 	if maxChars == 0 {
 		maxChars = defaultMaxChars
@@ -389,9 +389,9 @@ func buildPassthrough(fr *FetchResult, mediaType string) (*extraction, error) {
 	// written but for its terminating newlines: joinParts adds the one
 	// newline every content payload carries, so no line changes.
 	ex.preamble = strings.TrimRight(body, "\n")
-	// No heading can exist in a non-markdown body, so the outline is
-	// the always-present empty list rather than the nil slice that
-	// would marshal as null (DESIGN §7 document model).
+	// No heading can exist in a non-markdown body, so the section model
+	// holds a non-nil empty list: the outline view emits it as [], never
+	// null (DESIGN §7 document model).
 	ex.outline = []Section{}
 	return ex, nil
 }
@@ -592,8 +592,8 @@ func sectionModel(raw []mdSection) []Section {
 	return sections
 }
 
-// document is the payload shell every view fills in: the metadata, the
-// populated outline and the two always-present, empty-by-default lists.
+// document is the common-metadata payload shell every view fills in;
+// each view attaches only its selected data keys.
 func (ex *extraction) document(rawURL string, fr *FetchResult) *Document {
 	return &Document{
 		URL:         rawURL,
@@ -605,9 +605,6 @@ func (ex *extraction) document(rawURL string, fr *FetchResult) *Document {
 		ContentType: fr.ContentType,
 		Extraction:  "http",
 		NeedsJS:     ex.needsJS,
-		Outline:     ex.outline,
-		Sections:    []Section{},
-		Links:       []Link{},
 	}
 }
 
