@@ -34,7 +34,7 @@ recorded at `095a0bc`.
 | M23 | Direct DuckDuckGo Lite | Stateless `search` and independent `read`; remove `doctor`, SearXNG, the managed instance, and associated code and tests ([job 0430](work/0430-ddg-lite.architect/job.md)) | done |
 | M24 | Local search validation and SOCKS5 pool failover | Reject `site:` before proxy resolution; rotate a winning pool for `search` and `read` on network failures, SOCKS rejections, TLS verification failures, and any detected external error — terminal HTTP statuses, challenges, unexpected redirects, and unusable search pages; expose `proxy_url` and rotation counts on stdout payloads ([job 0443](work/0443-site-and-proxy-failover.architect/job.md)) | done |
 | M25 | Pool failover repair and IDNA advisory | Enforce M24's transfer, read replay and endpoint deduplication rules; upgrade x/net to fix GO-2026-7051 ([job 0449](work/0449-pool-failover-contract.architect/job.md)) | done |
-| M26 | Focused `read` output and cross-site redirects | Remove `--for`; emit only the selected view and never clip a link; follow cross-site redirects within the existing five-hop limit with per-request URL credentials, preserving the address guard and HTTPS ([job 0465](work/0465-read-views-and-redirects.architect/job.md)) | open |
+| M26 | Focused `read` output and cross-site redirects | Remove `--for`; emit only the selected view and never clip a link; follow cross-site redirects within the existing five-hop limit with per-request URL credentials, preserving the address guard and HTTPS ([job 0465](work/0465-read-views-and-redirects.architect/job.md)) | done |
 
 ## Open Issues
 
@@ -563,5 +563,5 @@ overridden by `--allow-private`; preserve same-origin-only `Referer`,
 credentials in a supplied URL on that URL's request only. A redirect uses
 only credentials explicitly supplied in its own Location, never the prior
 URL's, and Blip's output and diagnostics still redact URL userinfo.
-Acceptance is `task check` plus the controlled candidate cases in the job.
-DESIGN records the approved contract; M26 remains open until verified.
+Closed after `task check`, both controlled candidate smokes and a clean
+vulnerability scan on integration. See the [closing log](work/0465-read-views-and-redirects.architect/log.md).
