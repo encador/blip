@@ -2,8 +2,10 @@
 
 One row per milestone. A milestone closes when the [project gate](AGENTS.md)
 and its milestone-specific acceptance checks pass and the closing commit is made.
-Completed milestone sections record what was agreed and tested at the time;
-see [DESIGN.md](DESIGN.md) for the current contract.
+M23 delivered the redesign on `redesign`; M1–M22 are historical records of
+the previous app, not requirements to retain. See
+[DESIGN.md](DESIGN.md) for the redesign contract. The previous app is
+recorded at `095a0bc`.
 
 | id | milestone | scope | status |
 |---|---|---|---|
@@ -27,6 +29,80 @@ see [DESIGN.md](DESIGN.md) for the current contract.
 | M18 | Managed smoke setup and project check | Go helper for isolated rootless smoke runs, bounded cleanup, and a POSIX shell Go-gate wrapper (job 0385) | done |
 | M19 | Simplify developer workflows | Taskfile for build, test and check; direct live verification on the Blip dev VM (job 0392) | done |
 | M20 | Dev VM install task | Manually update the PATH binary using Go's install directory and best-effort teardown (job 0395) | done |
+| M21 | Explicit managed instance lifecycle | Explicit teardown and creation; validate managed requests; document `task check` as the gate ([job 0399](work/0399-managed-instance-output.architect/job.md)) | done |
+| M22 | Managed search and read proxies | Explicit SOCKS5 inputs and managed refresh; read destination checks and proxy reporting; enabled-only doctor probing ([job 0413](work/0413-managed-proxies-and-doctor.architect/job.md)) | done |
+| M23 | Direct DuckDuckGo Lite | Stateless `search` and independent `read`; remove `doctor`, SearXNG, the managed instance, and associated code and tests ([job 0430](work/0430-ddg-lite.architect/job.md)) | done |
+| M24 | Local search validation and SOCKS5 pool failover | Reject `site:` before proxy resolution; rotate a winning pool for `search` and `read` on network failures, SOCKS rejections, TLS verification failures, and any detected external error — terminal HTTP statuses, challenges, unexpected redirects, and unusable search pages; expose `proxy_url` and rotation counts on stdout payloads ([job 0443](work/0443-site-and-proxy-failover.architect/job.md)) | done |
+| M25 | Pool failover repair and IDNA advisory | Enforce M24's transfer, read replay and endpoint deduplication rules; upgrade x/net to fix GO-2026-7051 ([job 0449](work/0449-pool-failover-contract.architect/job.md)) | done |
+
+## M23 — Direct DuckDuckGo Lite
+
+Search has one fixed destination and no fallback. It returns up to ten
+usable results as JSON and is direct without configuration. `search` and
+`read` share `BLIP_PROXY` and `BLIP_PROXIES`, with per-command flag
+overrides. `--no-proxy` forces the no-SOCKS route without changing host
+routing or the VPN. Use `search -` for stdin, matching `read -`. There is no
+compatibility surface or automatic teardown of old resources. A small search replaces
+`doctor` as the live check. The known IDNA advisory below still applies to
+existing read destination rules and remains outside M23.
+
+Job 0430 has two tasks: (1) cut over to direct Lite search, share read's
+existing Chrome-shaped request and guarded transport, remove the managed
+stack, and simplify install; (2) add search SOCKS routing and shared proxy
+defaults. Both use `task check` and controlled regression cases. Task 1
+proves direct search, the reduced empty-page fixture and an install that
+does not invoke the old binary, without live provider traffic. Local SOCKS
+tests are mandatory in Task 2. At Task 2 and milestone close, try direct once
+and sample up to three distinct proxies if `./proxies.txt` exists; otherwise
+record the proxy skip. Recognized upstream challenges alone make the smoke
+inconclusive, not blocking, if the controlled cases and gate pass. See job
+0430 for exact acceptance.
+
+Under job 0426, Task 1 stopped before implementation: the direct organic sample returned
+10 usable results (HTTP/2 200), but the approved no-results sample returned
+an HTTP/2 202 challenge, not no-results HTML. See the [architect log](work/0426-direct-ddg.architect/log.md)
+and runner evidence on `task/0427-ddg-cutover` at `e916861`.
+[Successor 0428](work/0428-ddg-saved-empty.architect/job.md) made one
+additional direct no-results request. It also returned an HTTP/2 202
+challenge, not empty-page HTML. No code landed. See the [architect log](work/0428-ddg-saved-empty.architect/log.md)
+and runner evidence on `task/0429-ddg-cutover` at `10f1fa6`.
+
+## M24 — Local search validation and SOCKS5 pool failover
+
+Reject the `site:` operator locally and document it in search help. A winning
+SOCKS5 pool allows one random initial choice and up to three distinct random
+alternates per invocation, shared by every qualifying failure. Retry the
+failed GET after a network failure reaching the proxy or making the request
+through it, an explicit SOCKS CONNECT rejection, a TLS verification failure,
+or any detected external error with a chance a different exit changes the
+answer: terminal HTTP error statuses (including the search HTTP 202
+challenge), search's unexpected redirects from the fixed origin, and any
+200 search cannot use, recognized challenge form or unrecognized markup
+alike — retrying an upstream markup change is accepted as a bounded cost.
+Route-independent local refusals — the site rule, the private-address
+guard, redirect refusals and local target DNS failures — stay terminal,
+as do size bounds, unsupported content types, and extraction outcomes.
+Both payloads expose debug routing: search's envelope gains `proxy_url`
+like read's entries, and both commands add an always-present
+`proxy_rotations` count; stderr error bodies stay unchanged. No direct
+fallback or replay of earlier read hops. The [job](work/0443-site-and-proxy-failover.architect/job.md) defines
+controlled acceptance without live provider traffic.
+
+## M25 — Pool failover repair and IDNA advisory
+
+[Job 0449](work/0449-pool-failover-contract.architect/job.md) repairs three
+reproduced deviations from M24: gzip decoding failure without a wire
+interruption must not rotate, read must surface a failed GET to the pool
+before a same-endpoint HTTP replay, and IPv4-mapped aliases must not spend
+an extra attempt. The existing rotation and destination rules stand.
+
+**GO-2026-7051 fixed by x/net v0.64.0.**
+[Runner 0416](work/0416-managed-search-proxies.runner/log.md) first recorded
+the reachable call from `egress.normaliseHost` to `idna.Profile.ToASCII`;
+the M24 close `9346718` still reported it. The M25 closing scan on
+`079a83b` exited 0 with no findings, and the project gate and isolated CLI
+checks preserved the existing hostname, site-rule and routing behavior.
+See the [closing log](work/0449-pool-failover-contract.architect/log.md).
 
 ## Open Issues
 
@@ -35,20 +111,7 @@ link the evidence, and note any constraint a fix must preserve. An entry
 neither schedules work nor authorizes a fix. Move it into milestone scope
 when an approved job takes it on.
 
-- **M16 image digest aliases survive `instance down`.** In runner
-  [0361's disposable namespace](work/0361-latest-searxng-image.runner/log.md),
-  `down` removed the container and state, but a later scoped prune still
-  untagged the exact `searxng/searxng@sha256:…` alias. M17 removes automatic
-  alias creation, not existing cache aliases. [Runner 0378](work/0378-simplify-managed-image.runner/log.md)
-  confirmed the same for an alias inherited from an M16 container. Any
-  cleanup policy must preserve images and aliases used by other workloads.
-  Disk impact has not been measured.
-- **Clarify the scope of `instance down` help.** The
-  [M17 tester](work/0384-explore-pull-on-create.tester/log.md) confirmed
-  that `instance.json` and the labelled container were removed, while
-  `settings.yml` and nerdctl volume directories remained. Specify what
-  "state" and "leftovers" mean without broadening deletion; volume origin
-  and disk impact were not measured.
+The IDNA advisory formerly tracked here was resolved in [M25](#m25--pool-failover-repair-and-idna-advisory).
 
 ## M1 — Skeleton & configuration
 
@@ -447,3 +510,32 @@ This is a developer convenience, not a distribution path.
 
 Cases and acceptance: [job 0395](work/0395-task-install.architect/job.md).
 Project gate and disposable Taskfile install cases; no live mutation.
+
+## M21 — Explicit managed instance lifecycle
+
+[Architect job 0399](work/0399-managed-instance-output.architect/job.md)
+records the approved cases and acceptance. The shipped contract is in
+`DESIGN.md`. M21 addresses teardown scope and M17's retained files and
+volume finding,
+lifecycle output and raw pull chatter, and the duplicated gate invocation:
+
+1. **Managed lifecycle.** Use the account home resolved by UID for the fixed
+   `~/.local/state/blip/` directory. `up` and `down` lock that directory
+   directly and fail immediately on contention, with no lockfile. `down`
+   removes owned containers, their attributable anonymous volumes, and
+   generated state files; it keeps the directory and the image cache. `up`
+   creates from a clean slate or reports a healthy running instance, without
+   automatic replacement. Normal lifecycle text goes to stdout regardless of
+   capture; structured errors and warnings go to stderr. No bare URL payload.
+2. **Managed clients.** `search` and `doctor` reject invalid managed state
+   before HTTP and give the explicit `down` then `up` recovery hint. Flag/env
+   URLs are user-managed even if equal to a recorded URL; don't apply managed
+   validation or write local files on that route.
+3. **Acceptance gate.** Document the existing `task check` as the invocation
+   without changing the task's checks or when the gate is required.
+
+The complete live scenario passed after Task 2 and at milestone close on
+normal rootless dev-VM state; final teardown left the instance down. The
+[M17 teardown finding](work/0384-explore-pull-on-create.tester/log.md)
+did not establish ownership of historical orphaned volume directories;
+M21 does not delete them.

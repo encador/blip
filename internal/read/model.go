@@ -23,7 +23,8 @@ type Link struct {
 // Links are always emitted and empty by default; M4's view flags
 // populate them. NeedsJS is a fixed bool key on every URL object, false
 // by default, and true on a below-threshold body whose page carries
-// scripts: the agent's escalation hint, never a discard.
+// scripts: the agent's escalation hint, never a discard. The CLI adds
+// ProxyURL when the invocation selected an explicit proxy.
 type Document struct {
 	URL         string    `json:"url"`
 	FinalURL    string    `json:"final_url"`
@@ -40,6 +41,7 @@ type Document struct {
 	Outline     []Section `json:"outline"`
 	Sections    []Section `json:"sections"`
 	Links       []Link    `json:"links"`
+	ProxyURL    string    `json:"proxy_url,omitempty"`
 }
 
 // Extraction failure codes (DESIGN §7 taxonomy).

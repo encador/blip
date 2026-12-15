@@ -2,13 +2,32 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/encador/blip/internal/cli"
 )
 
 // readPageType serves body under the given Content-Type and returns its URL.
@@ -715,8 +734,6 @@ func TestReadHelpStaysText(t *testing.T) {
 // global block plus "Read flags" — no read usage line, and the header's
 // Commands: index is present (the old global fallback).
 func TestReadHelpIsItsOwnSection(t *testing.T) {
-	isolate(t)
-
 	text := runHelp(t, "read", "--help")
 	wantSectionUsage(t, "read --help", text, "read")
 	if !strings.Contains(text, "Read flags") {
@@ -1986,7 +2003,6 @@ func TestReadSectionNoSectionEchoBoundedMultiURL(t *testing.T) {
 // Measured at this base: the flags and budget rows redden on the old
 // whole-payload claim; every other row is green.
 func TestReadHelpContent(t *testing.T) {
-	isolate(t)
 	args := []string{"read", "--help"}
 	runHelpFactCases(t, []helpFactCase{
 		{
@@ -1997,6 +2013,26 @@ func TestReadHelpContent(t *testing.T) {
 			// --section (`one section by id or heading text; repeatable`), so the
 			// fact is pinned as repeatable URLs, near the usage's <url…> token.
 			regexps: []string{`(?i)(url[^.]{0,120}repeat|repeat[^.]{0,120}url)`},
+		},
+		{
+			name: "proxy routing",
+			args: args,
+			want: []string{"--no-proxy", "--proxies FILE", "--proxy URL", "BLIP_PROXIES", "BLIP_PROXY", "proxy_url", "locally", "socks5h://"},
+		},
+		{
+			// Pinned by job 0446 (architect 0443 task 2): a winning pool
+			// retries only qualifying failures through bounded alternates.
+			name:    "pool rotation",
+			args:    args,
+			want:    []string{"one initial endpoint", "three distinct alternates", "retry only the failed hop", "local policy refusals", "oversized bodies", "extraction outcomes", "single --proxy"},
+			regexps: []string{`(?i)no mode falls back to direct`},
+		},
+		{
+			// Pinned by job 0446: the two debug routing fields on every
+			// stdout entry, with the invocation total the sum across entries.
+			name: "routing debug fields",
+			args: args,
+			want: []string{"proxy_url", "proxy_rotations", "sum across entries", "Direct entries omit", "not an exit IP"},
 		},
 		{
 			name: "output shape",
@@ -2083,13 +2119,12 @@ func TestReadHelpContent(t *testing.T) {
 // DECISIONS row makes every PDF exit 5), a body over the internal cap
 // (too_large), and a non-2xx final status (http_error). The case's other half,
 // `blip --help`'s 5-row naming "unsupported media type", is
-// TestHelpHeaderFiveRowNamesUnsupportedMediaType (cli_test.go). The 0303 review
+// covered by the composed-help pin in cli_test.go. The 0303 review
 // found http_error missing: fetch returns read.CodeHTTPError for a non-2xx final
 // status and read.go:266 maps that code to exit 5, so an exit-5 line that does
 // not name it omits a cause its command emits, and this case fails until the
 // writer names it.
 func TestReadHelpExitFiveNamesItsDesignCauses(t *testing.T) {
-	isolate(t)
 	entry := strings.ToLower(helpExitEntry(t, "read", runHelp(t, "read", "--help"), "5"))
 	t.Logf("measured read code-5 entry: %q", entry)
 
@@ -2217,4 +2252,1141 @@ func TestReadForRawLineFenceQueries(t *testing.T) {
 			t.Fatalf("error code %q, want no_match: an inline link destination is not ranking text", errCode)
 		}
 	})
+}
+
+// readSOCKS tunnels only numeric CONNECTs to ports owned by this test.
+// Mapping by port lets a public-class TEST-NET IP stand in for a public
+// destination without any public traffic.
+type readSOCKS struct {
+	endpoint string
+	accepts  atomic.Int32
+	mu       sync.Mutex
+	targets  []string
+	stalling chan struct{}
+	finished chan struct{}
+}
+
+func newReadSOCKS(t *testing.T, mode string, ports ...string) *readSOCKS {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &readSOCKS{endpoint: "socks5://" + ln.Addr().String()}
+	if mode == "stall" {
+		p.stalling, p.finished = make(chan struct{}, 1), make(chan struct{}, 1)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var handlers sync.WaitGroup
+	handlers.Add(1)
+	go func() {
+		defer handlers.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			p.accepts.Add(1)
+			handlers.Go(func() {
+				defer conn.Close()
+				stop := context.AfterFunc(ctx, func() { conn.Close() })
+				defer stop()
+				conn.SetDeadline(time.Now().Add(12 * time.Second))
+				p.serve(conn, mode, ports)
+			})
+		}
+	}()
+	t.Cleanup(func() { cancel(); ln.Close(); handlers.Wait() })
+	return p
+}
+
+func (p *readSOCKS) serve(conn net.Conn, mode string, ports []string) {
+	var hello [3]byte
+	if _, err := io.ReadFull(conn, hello[:]); err != nil || hello != [3]byte{5, 1, 0} {
+		return
+	}
+	if mode == "stall" {
+		select {
+		case p.stalling <- struct{}{}:
+		default:
+		}
+		io.Copy(io.Discard, conn) // Wait for the client to close the handshake.
+		select {
+		case p.finished <- struct{}{}:
+		default:
+		}
+		return
+	}
+	if mode == "reject" {
+		conn.Write([]byte{5, 255})
+		return
+	}
+	if _, err := conn.Write([]byte{5, 0}); err != nil {
+		return
+	}
+	var header [4]byte
+	if _, err := io.ReadFull(conn, header[:]); err != nil || header[0] != 5 || header[1] != 1 {
+		return
+	}
+	var size int
+	switch header[3] {
+	case 1:
+		size = net.IPv4len
+	case 4:
+		size = net.IPv6len
+	default:
+		p.record("non-numeric CONNECT")
+		return
+	}
+	raw := make([]byte, size+2)
+	if _, err := io.ReadFull(conn, raw); err != nil {
+		return
+	}
+	port := strconv.Itoa(int(binary.BigEndian.Uint16(raw[size:])))
+	p.record(net.JoinHostPort(net.IP(raw[:size]).String(), port))
+	for _, allowed := range ports {
+		if port != allowed {
+			continue
+		}
+		origin, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", port), time.Second)
+		if err != nil {
+			return
+		}
+		defer origin.Close()
+		if _, err := conn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+			return
+		}
+		done := make(chan struct{})
+		go func() { io.Copy(origin, conn); origin.Close(); close(done) }()
+		io.Copy(conn, origin)
+		conn.Close()
+		<-done
+		return
+	}
+	conn.Write([]byte{5, 2, 0, 1, 0, 0, 0, 0, 0, 0})
+}
+
+func (p *readSOCKS) record(target string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.targets = append(p.targets, target)
+}
+
+func (p *readSOCKS) connects() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.targets...)
+}
+
+func readPort(t *testing.T, srv *httptest.Server) string {
+	t.Helper()
+	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return port
+}
+
+func readProxyPool(t *testing.T, lines ...string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "pool")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func clearReadProxyEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"BLIP_PROXIES", "BLIP_PROXY",
+		"BLIP_READ_PROXIES", "BLIP_READ_PROXY",
+		"BLIP_SEARCH_PROXIES", "BLIP_SEARCH_PROXY",
+	} {
+		t.Setenv(key, "")
+	}
+}
+
+func runReadProxy(t *testing.T, want int, args ...string) (string, string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	got := cli.Run(ctx, append([]string{"read"}, args...), &out, &errOut)
+	if got != want || (want == 0 && errOut.Len() != 0) {
+		t.Fatalf("exit %d, want %d; stdout %q, stderr %q", got, want, out.String(), errOut.String())
+	}
+	return out.String(), errOut.String()
+}
+
+func wantReadProxyError(t *testing.T, out, stderr, want string) string {
+	t.Helper()
+	code, message := decodeErr(t, strings.TrimSpace(stderr))
+	if out != "" || code != want {
+		t.Fatalf("stdout %q, error code %q; want empty stdout and %s", out, code, want)
+	}
+	var envelope map[string]map[string]string
+	if err := json.Unmarshal([]byte(stderr), &envelope); err != nil || len(envelope) != 1 || len(envelope["error"]) != 2 || message == "" {
+		t.Fatalf("unexpected stderr envelope: %q", stderr)
+	}
+	return message
+}
+
+func TestReadProxySelection(t *testing.T) {
+	var hits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, readBodyPage)
+	}))
+	defer origin.Close()
+	for _, tc := range []struct {
+		name, poolEnv, urlEnv string
+		flags                 []string
+		proxied               bool
+	}{
+		{name: "direct ignores retired and ambient", poolEnv: "  ", urlEnv: "  "},
+		{name: "single flag", flags: []string{"--proxy", "endpoint"}, proxied: true},
+		{name: "single env", urlEnv: "endpoint", proxied: true},
+		{name: "pool env", poolEnv: "pool", proxied: true},
+		{name: "singleton file", flags: []string{"--proxies", "pool"}, proxied: true},
+		{name: "both flags", flags: []string{"--proxy", "bad", "--proxies", "pool"}, poolEnv: "missing", urlEnv: "bad", proxied: true},
+		{name: "both env", poolEnv: "pool", urlEnv: "bad", proxied: true},
+		{name: "URL flag over pool env", flags: []string{"--proxy", "endpoint"}, poolEnv: "missing", proxied: true},
+		{name: "pool flag over URL env", flags: []string{"--proxies", "pool"}, urlEnv: "bad", proxied: true},
+		{name: "no-proxy over invalid lower inputs", flags: []string{"--no-proxy", "--proxies", "missing", "--proxy", "bad"}, poolEnv: "missing", urlEnv: "bad"},
+		{name: "no-proxy over valid trap", flags: []string{"--no-proxy", "--proxy", "endpoint"}, poolEnv: "pool", urlEnv: "endpoint"},
+		{name: "false no-proxy selects the flag", flags: []string{"--no-proxy=false", "--proxy", "endpoint"}, poolEnv: "missing", urlEnv: "bad", proxied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newReadSOCKS(t, "", readPort(t, origin))
+			values := map[string]string{"endpoint": p.endpoint, "pool": readProxyPool(t, "  ", "  "+p.endpoint+"  "), "missing": filepath.Join(t.TempDir(), "absent")}
+			value := func(s string) string {
+				if v, ok := values[s]; ok {
+					return v
+				}
+				return s
+			}
+			t.Setenv("BLIP_PROXIES", value(tc.poolEnv))
+			t.Setenv("BLIP_PROXY", value(tc.urlEnv))
+			// The retired names are invalid so an app that still honors
+			// them fails instead of silently selecting their value.
+			t.Setenv("BLIP_READ_PROXIES", values["missing"])
+			t.Setenv("BLIP_READ_PROXY", "bad")
+			t.Setenv("BLIP_SEARCH_PROXIES", values["missing"])
+			t.Setenv("BLIP_SEARCH_PROXY", "bad")
+			for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+				t.Setenv(key, p.endpoint)
+			}
+			t.Setenv("NO_PROXY", "")
+			t.Setenv("no_proxy", "")
+			target := origin.URL
+			if !tc.proxied {
+				// The stock ambient proxy selector exempts loopback literals
+				// and bare localhost; the rooted name still resolves locally.
+				target = "http://localhost.:" + readPort(t, origin)
+			}
+			args := []string{"--allow-private", target}
+			for _, arg := range tc.flags {
+				args = append(args, value(arg))
+			}
+			before := hits.Load()
+			out, _ := runReadProxy(t, 0, args...)
+			arr := decodeReadArray(t, out)
+			if len(arr) != 1 || !strings.Contains(fmt.Sprint(arr[0]["content"]), "## Service") || hits.Load() != before+1 {
+				t.Fatalf("expected one extracted document and origin hit, got %s", out)
+			}
+			got, present := arr[0]["proxy_url"]
+			if tc.proxied {
+				if got != p.endpoint || strings.Join(p.connects(), ",") != origin.Listener.Addr().String() {
+					t.Fatalf("reported %v and SOCKS CONNECT %v; want chosen endpoint and exact origin", got, p.connects())
+				}
+			} else if present || p.accepts.Load() != 0 {
+				t.Fatalf("direct read reported %v (present %v) and SOCKS accepted %d", got, present, p.accepts.Load())
+			}
+		})
+	}
+}
+
+func TestReadProxyInvalidInputAndHelp(t *testing.T) {
+	var hits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, readBodyPage)
+	}))
+	defer origin.Close()
+	const secret = "socks5://sensitive-user@127.0.0.1:1"
+	badPool := readProxyPool(t, " ", secret)
+	missingPool := filepath.Join(t.TempDir(), "absent")
+	nonRegular := t.TempDir()
+	oversized := filepath.Join(t.TempDir(), "oversized")
+	if err := os.WriteFile(oversized, bytes.Repeat([]byte(" "), (1<<20)+1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, env, value, diagnostic, forbidden string
+		flags                                   []string
+	}{
+		{name: "blank pool flag wins", flags: []string{"--proxies=", "--proxy", "socks5://127.0.0.1:1"}, diagnostic: "--proxies"},
+		{name: "blank pool file", flags: []string{"--proxies", readProxyPool(t, "", "  ", "\t")}, diagnostic: "--proxies: pool file has no endpoints"},
+		{name: "empty pool file", flags: []string{"--proxies", readProxyPool(t)}, diagnostic: "--proxies: pool file has no endpoints"},
+		{name: "blank URL", flags: []string{"--proxy="}, diagnostic: "--proxy"},
+		{name: "invalid URL", flags: []string{"--proxy", secret}, diagnostic: "--proxy"},
+		{name: "non-regular pool", flags: []string{"--proxies", nonRegular}, diagnostic: "--proxies: expected a regular pool file", forbidden: nonRegular},
+		{name: "oversized pool", flags: []string{"--proxies", oversized}, diagnostic: "--proxies: pool file exceeds 1 MiB", forbidden: oversized},
+		{name: "bad pool line flag", flags: []string{"--proxies", badPool}, diagnostic: "--proxies: bad SOCKS5 endpoint on line 2"},
+		{name: "invalid pool entry", env: "BLIP_PROXIES", value: badPool, diagnostic: "BLIP_PROXIES: bad SOCKS5 endpoint on line 2"},
+		{name: "invalid env URL", env: "BLIP_PROXY", value: secret, diagnostic: "BLIP_PROXY"},
+		{name: "missing pool", flags: []string{"--proxies", missingPool}, diagnostic: "--proxies: cannot open", forbidden: missingPool},
+		{name: "missing env pool", env: "BLIP_PROXIES", value: missingPool, diagnostic: "BLIP_PROXIES: cannot open", forbidden: missingPool},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearReadProxyEnv(t)
+			if tc.env != "" {
+				t.Setenv(tc.env, tc.value)
+			}
+			before := hits.Load()
+			args := append([]string{"--allow-private", origin.URL}, tc.flags...)
+			out, errOut := runReadProxy(t, 2, args...)
+			msg := wantReadProxyError(t, out, errOut, "invalid_flag")
+			if !strings.Contains(msg, "invalid "+tc.diagnostic) || strings.Contains(msg, "sensitive-user") || strings.Contains(msg, badPool) || (tc.forbidden != "" && strings.Contains(msg, tc.forbidden)) || hits.Load() != before {
+				t.Fatalf("expected redacted error for %s and no origin hit, got %q and %d hits", tc.diagnostic, msg, hits.Load())
+			}
+			out, _ = runReadProxy(t, 0, append(args, "--help")...)
+			if !strings.HasPrefix(out, "Usage:") || hits.Load() != before || strings.Contains(out, "sensitive-user") || strings.Contains(out, badPool) || (tc.forbidden != "" && strings.Contains(out, tc.forbidden)) {
+				t.Fatalf("expected help without fetching or disclosure, got %q and %d hits", out, hits.Load())
+			}
+		})
+	}
+}
+
+func TestReadProxyRetiredNamesIgnored(t *testing.T) {
+	var hits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, readBodyPage)
+	}))
+	defer origin.Close()
+	p := newReadSOCKS(t, "", readPort(t, origin))
+	pool := readProxyPool(t, p.endpoint)
+	for _, tc := range []struct{ name, key, value string }{
+		{"read pool", "BLIP_READ_PROXIES", pool},
+		{"read single", "BLIP_READ_PROXY", p.endpoint},
+		{"search pool", "BLIP_SEARCH_PROXIES", pool},
+		{"search single", "BLIP_SEARCH_PROXY", p.endpoint},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearReadProxyEnv(t)
+			t.Setenv(tc.key, tc.value)
+			beforeHits, beforeAccepts := hits.Load(), p.accepts.Load()
+			out, _ := runReadProxy(t, 0, "--allow-private", origin.URL)
+			arr := decodeReadArray(t, out)
+			if len(arr) != 1 || !strings.Contains(fmt.Sprint(arr[0]["content"]), "## Service") || hits.Load() != beforeHits+1 {
+				t.Fatalf("retired %s changed the direct read: %s", tc.key, out)
+			}
+			if got, present := arr[0]["proxy_url"]; present || p.accepts.Load() != beforeAccepts {
+				t.Fatalf("retired %s selected %v (present %v), SOCKS accepted %d", tc.key, got, present, p.accepts.Load()-beforeAccepts)
+			}
+		})
+	}
+}
+
+func TestReadProxyPerCallOverride(t *testing.T) {
+	var hits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, readBodyPage)
+	}))
+	defer origin.Close()
+	envProxy := newReadSOCKS(t, "", readPort(t, origin))
+	flagProxy := newReadSOCKS(t, "", readPort(t, origin))
+	clearReadProxyEnv(t)
+	t.Setenv("BLIP_PROXY", envProxy.endpoint)
+
+	out, _ := runReadProxy(t, 0, "--allow-private", "--proxy", flagProxy.endpoint, origin.URL)
+	arr := decodeReadArray(t, out)
+	if len(arr) != 1 || arr[0]["proxy_url"] != flagProxy.endpoint || flagProxy.accepts.Load() == 0 || envProxy.accepts.Load() != 0 {
+		t.Fatalf("a flag must override the environment for this call only: %s", out)
+	}
+
+	out, _ = runReadProxy(t, 0, "--allow-private", origin.URL)
+	arr = decodeReadArray(t, out)
+	if len(arr) != 1 || arr[0]["proxy_url"] != envProxy.endpoint || envProxy.accepts.Load() == 0 {
+		t.Fatalf("the next call must use the shared environment again: %s", out)
+	}
+}
+
+func TestReadProxyNoProxyValidation(t *testing.T) {
+	var hits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, readBodyPage)
+	}))
+	defer origin.Close()
+	p := newReadSOCKS(t, "", readPort(t, origin))
+
+	t.Run("false validates the winning flag", func(t *testing.T) {
+		clearReadProxyEnv(t)
+		before := hits.Load()
+		out, errOut := runReadProxy(t, 2, "--allow-private", "--no-proxy=false", "--proxy", "bad", origin.URL)
+		msg := wantReadProxyError(t, out, errOut, "invalid_flag")
+		if !strings.Contains(msg, "--proxy") || strings.Contains(strings.ToLower(msg), "unknown flag") || hits.Load() != before {
+			t.Fatalf("false must leave normal validation in effect, got %q and %d hits", msg, hits.Load())
+		}
+	})
+
+	t.Run("false applies normal precedence", func(t *testing.T) {
+		clearReadProxyEnv(t)
+		t.Setenv("BLIP_PROXIES", filepath.Join(t.TempDir(), "absent"))
+		out, _ := runReadProxy(t, 0, "--allow-private", "--no-proxy=false", "--proxy", p.endpoint, origin.URL)
+		arr := decodeReadArray(t, out)
+		if len(arr) != 1 || arr[0]["proxy_url"] != p.endpoint || p.accepts.Load() == 0 {
+			t.Fatalf("false must keep normal precedence and use the valid flag: %s", out)
+		}
+	})
+
+	t.Run("malformed bool is still parsed", func(t *testing.T) {
+		clearReadProxyEnv(t)
+		before := hits.Load()
+		out, errOut := runReadProxy(t, 2, "--allow-private", "--no-proxy=maybe", origin.URL)
+		msg := wantReadProxyError(t, out, errOut, "invalid_flag")
+		if !strings.Contains(msg, "--no-proxy") || strings.Contains(strings.ToLower(msg), "unknown flag") || hits.Load() != before {
+			t.Fatalf("malformed --no-proxy must remain a syntax error, got %q", msg)
+		}
+	})
+
+	t.Run("malformed lower flag is still parsed", func(t *testing.T) {
+		clearReadProxyEnv(t)
+		before := hits.Load()
+		out, errOut := runReadProxy(t, 2, "--allow-private", "--no-proxy", "--proxies")
+		msg := wantReadProxyError(t, out, errOut, "invalid_flag")
+		if !strings.Contains(msg, "--proxies") || strings.Contains(strings.ToLower(msg), "unknown flag") || hits.Load() != before {
+			t.Fatalf("--no-proxy must not hide malformed lower flag syntax, got %q", msg)
+		}
+	})
+}
+
+func TestReadProxyPoolUsesOneEndpoint(t *testing.T) {
+	clearReadProxyEnv(t)
+	// Re-pinned by job 0446 (architect 0443 task 2): a 404 is now a
+	// qualifying failure that rotates, so the one-endpoint property is
+	// pinned with a terminal redirect refusal instead — no qualifying
+	// failure, no switching.
+	var hits atomic.Int32
+	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/blocked" {
+			http.Redirect(w, r, "http://192.0.2.9/elsewhere", http.StatusFound)
+			return
+		}
+		w.Header().Set("Connection", "close") // Force an independent dial for the second URL.
+		fmt.Fprint(w, readBodyPage)
+	}))
+	defer final.Close()
+	start := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, final.URL+"/done", http.StatusFound)
+	}))
+	defer start.Close()
+	ports := []string{readPort(t, start), readPort(t, final)}
+	p, q := newReadSOCKS(t, "", ports...), newReadSOCKS(t, "", ports...)
+	path := readProxyPool(t, p.endpoint, q.endpoint)
+	out, _ := runReadProxy(t, 0, "--allow-private", "--proxies", path, start.URL, final.URL+"/blocked")
+	arr := decodeReadArray(t, out)
+	if len(arr) != 2 || arr[0]["url"] != start.URL || arr[0]["final_url"] != final.URL+"/done" || arr[1]["url"] != final.URL+"/blocked" || hits.Load() != 2 {
+		t.Fatalf("redirect and refusal not observed in order: %s", out)
+	}
+	failure, _ := arr[1]["error"].(map[string]any)
+	if failure["code"] != "redirect_blocked" || arr[0]["proxy_url"] != arr[1]["proxy_url"] {
+		t.Fatalf("entries must include the refusal and report the same proxy: %s", out)
+	}
+	if arr[0]["proxy_rotations"] != float64(0) || arr[1]["proxy_rotations"] != float64(0) {
+		t.Fatalf("without a qualifying failure no entry rotates: %s", out)
+	}
+	if arr[0]["proxy_url"] == q.endpoint {
+		p, q = q, p
+	}
+	want := []string{start.Listener.Addr().String(), final.Listener.Addr().String(), final.Listener.Addr().String()}
+	if arr[0]["proxy_url"] != p.endpoint || strings.Join(p.connects(), ",") != strings.Join(want, ",") || q.accepts.Load() != 0 {
+		t.Fatalf("expected just the reported proxy to connect to both origins: %v / %v; %s", p.connects(), q.connects(), out)
+	}
+}
+
+func TestReadProxyDestinationGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name, host, expected string
+		allow                bool
+	}{
+		{name: "private literal blocked", host: "127.0.0.1"},
+		{name: "private DNS blocked", host: "localhost"},
+		{name: "literal allowed", host: "127.0.0.1", allow: true, expected: "127.0.0.1"},
+		{name: "IPv6 literal allowed", host: "::1", allow: true, expected: "::1"},
+		{name: "locally resolved socks5h", host: "localhost", allow: true},
+		{name: "private proxy for public-class target", host: "192.0.2.1", expected: "192.0.2.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearReadProxyEnv(t)
+			var hits atomic.Int32
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				fmt.Fprint(w, readBodyPage)
+			}))
+			defer origin.Close()
+			port := readPort(t, origin)
+			p := newReadSOCKS(t, "", port)
+			endpoint := strings.Replace(p.endpoint, "socks5://", "socks5h://", 1)
+			args := []string{"--proxy", endpoint, "http://" + net.JoinHostPort(tc.host, port)}
+			if tc.allow {
+				args = append(args, "--allow-private")
+			}
+			if !tc.allow && tc.expected == "" {
+				out, errOut := runReadProxy(t, 2, args...)
+				msg := wantReadProxyError(t, out, errOut, "blocked_target")
+				if !strings.Contains(msg, tc.host) || len(p.connects()) != 0 || hits.Load() != 0 {
+					t.Fatalf("blocked target reached SOCKS or origin, or lost its diagnostic: %v, %d, %q", p.connects(), hits.Load(), msg)
+				}
+				return
+			}
+			out, _ := runReadProxy(t, 0, args...)
+			arr := decodeReadArray(t, out)
+			targets := p.connects()
+			if len(arr) != 1 || arr[0]["proxy_url"] != endpoint || len(targets) != 1 || hits.Load() != 1 {
+				t.Fatalf("expected one routed success, got %s, CONNECTs %v, origin hits %d", out, targets, hits.Load())
+			}
+			host, gotPort, err := net.SplitHostPort(targets[0])
+			if err != nil || gotPort != port || (tc.expected != "" && host != tc.expected) || (tc.expected == "" && !net.ParseIP(host).IsLoopback()) {
+				t.Fatalf("unexpected numeric destination %q", targets[0])
+			}
+		})
+	}
+}
+
+func TestReadProxyForbiddenRedirect(t *testing.T) {
+	clearReadProxyEnv(t)
+	var hits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
+	defer target.Close()
+	location := "http://localhost:" + readPort(t, target)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, location, http.StatusFound)
+	}))
+	defer origin.Close()
+	p := newReadSOCKS(t, "", readPort(t, origin), readPort(t, target))
+	out, errOut := runReadProxy(t, 5, "--allow-private", "--proxy", p.endpoint, origin.URL)
+	msg := wantReadProxyError(t, out, errOut, "redirect_blocked")
+	if !strings.Contains(msg, location) || strings.Join(p.connects(), ",") != origin.Listener.Addr().String() || hits.Load() != 0 {
+		t.Fatalf("forbidden hop not refused before routing: %q, CONNECTs %v, target hits %d", msg, p.connects(), hits.Load())
+	}
+}
+
+func TestReadProxyFailureNoFallback(t *testing.T) {
+	for _, mode := range []string{"reject", "stall"} {
+		t.Run(mode, func(t *testing.T) {
+			clearReadProxyEnv(t)
+			var hits atomic.Int32
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				fmt.Fprint(w, readBodyPage)
+			}))
+			defer origin.Close()
+			p := newReadSOCKS(t, mode)
+			args := []string{"--allow-private", origin.URL}
+			var alternate *readSOCKS
+			if mode == "reject" {
+				alternate = newReadSOCKS(t, mode)
+				args = append(args, "--proxies", readProxyPool(t, p.endpoint, alternate.endpoint))
+			} else {
+				args = append(args, "--proxy", p.endpoint)
+			}
+			start := time.Now()
+			out, errOut := runReadProxy(t, 4, args...)
+			msg := wantReadProxyError(t, out, errOut, "unreachable")
+			attempts := p.accepts.Load()
+			if alternate != nil {
+				attempts += alternate.accepts.Load()
+			}
+			// A rejecting pool rotates to its one alternate and exhausts there;
+			// a single explicit proxy stays one bounded attempt.
+			wantAttempts := int32(1)
+			if alternate != nil {
+				wantAttempts = 2
+			}
+			if attempts != wantAttempts || hits.Load() != 0 || time.Since(start) > 8*time.Second || strings.Contains(msg, p.endpoint) {
+				t.Fatalf("failure was not bounded: proxy attempts %d (want %d), origin hits %d, elapsed %s, message %q", attempts, wantAttempts, hits.Load(), time.Since(start), msg)
+			}
+			if alternate != nil {
+				// Both entries of an exhausted pool report the last selected
+				// endpoint; only the first URL's failure spent the last advance.
+				beforeP, beforeQ := p.accepts.Load(), alternate.accepts.Load()
+				out, errOut := runReadProxy(t, 7, append(args, origin.URL+"/again")...)
+				arr := decodeReadArray(t, out)
+				if errOut != "" || len(arr) != 2 || arr[0]["proxy_url"] != arr[1]["proxy_url"] ||
+					(arr[0]["proxy_url"] != p.endpoint && arr[0]["proxy_url"] != alternate.endpoint) || hits.Load() != 0 {
+					t.Fatalf("all-failed multi-read lost route or stream semantics: %s / %s", out, errOut)
+				}
+				if arr[0]["proxy_rotations"] != float64(1) || arr[1]["proxy_rotations"] != float64(0) {
+					t.Fatalf("rotations %v and %v, want 1 then 0 once the pool is spent", arr[0]["proxy_rotations"], arr[1]["proxy_rotations"])
+				}
+				delta := (p.accepts.Load() - beforeP) + (alternate.accepts.Load() - beforeQ)
+				if delta != 3 {
+					t.Fatalf("endpoint attempts %d, want 3: one first-endpoint failure, then two on the last selected", delta)
+				}
+				for _, entry := range arr {
+					failure, _ := entry["error"].(map[string]any)
+					if failure["code"] != "unreachable" {
+						t.Fatalf("expected unreachable entry: %v", entry)
+					}
+				}
+			}
+			runReadProxy(t, 0, "--allow-private", origin.URL) // Direct origin is reachable.
+		})
+	}
+}
+
+func TestReadProxyCancellationClosesHandshake(t *testing.T) {
+	for _, scheme := range []string{"http", "https"} {
+		t.Run(scheme, func(t *testing.T) {
+			clearReadProxyEnv(t)
+			p := newReadSOCKS(t, "stall")
+			url := scheme + strings.TrimPrefix(deadURL(t), "http")
+			ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+			defer cancel()
+			done := make(chan int, 1)
+			go func() {
+				done <- cli.Run(ctx, []string{"read", "--allow-private", "--proxy", p.endpoint, url}, io.Discard, io.Discard)
+			}()
+			select {
+			case <-p.stalling:
+			case code := <-done:
+				t.Fatalf("read exited %d before reaching the SOCKS handshake", code)
+			case <-ctx.Done():
+				t.Fatal("SOCKS handshake did not start")
+			}
+			cancel()
+			deadline := time.NewTimer(2 * time.Second)
+			defer deadline.Stop()
+			select {
+			case <-p.finished:
+			case <-deadline.C:
+				t.Fatal("SOCKS handshake outlived request cancellation")
+			}
+			select {
+			case code := <-done:
+				if code != 4 {
+					t.Fatalf("exit %d, want unreachable (4)", code)
+				}
+			case <-deadline.C:
+				t.Fatal("read did not return after request cancellation")
+			}
+		})
+	}
+}
+
+// A child isolates the system root pool; Go caches it per process.
+func TestReadProxyTLSChild(t *testing.T) {
+	if os.Getenv("BLIP_TEST_READ_TLS_CHILD") != "1" {
+		return
+	}
+	for i, arg := range os.Args {
+		if arg == "--" {
+			os.Exit(cli.Run(context.Background(), os.Args[i+1:], os.Stdout, os.Stderr))
+		}
+	}
+	t.Fatal("missing CLI arguments")
+}
+
+func TestReadProxyTLS(t *testing.T) {
+	clearReadProxyEnv(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := &x509.Certificate{
+		SerialNumber: big.NewInt(1), DNSNames: []string{"localhost"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	root := filepath.Join(dir, "root.pem")
+	if err := os.WriteFile(root, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	requests := make(chan string, 4)
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.Host + " " + r.TLS.ServerName + " " + r.Proto
+		fmt.Fprint(w, readBodyPage)
+	}))
+	origin.EnableHTTP2 = true
+	origin.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	origin.StartTLS()
+	defer origin.Close()
+	port := readPort(t, origin)
+	p := newReadSOCKS(t, "", port)
+	for _, tc := range []struct {
+		name, roots string
+		proxied     bool
+	}{
+		{name: "direct fixture baseline", roots: root},
+		{name: "trusted proxy", roots: root, proxied: true},
+		{name: "untrusted proxy", roots: filepath.Join(dir, "absent"), proxied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			args := []string{"-test.run=^TestReadProxyTLSChild$", "--", "read", "--allow-private", "https://localhost:" + port}
+			if tc.proxied {
+				args = append(args, "--proxy", p.endpoint)
+			}
+			cmd := exec.CommandContext(ctx, os.Args[0], args...)
+			cmd.Env = append(os.Environ(), "BLIP_TEST_READ_TLS_CHILD=1", "SSL_CERT_DIR="+dir, "SSL_CERT_FILE="+tc.roots)
+			// Pin empty roots in the untrusted case: SSL_CERT_DIR is additive.
+			if tc.roots != root {
+				cmd.Env = append(cmd.Env, "SSL_CERT_DIR="+t.TempDir())
+			}
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			before := len(p.connects())
+			out, err := cmd.Output()
+			if tc.roots != root {
+				exit, ok := err.(*exec.ExitError)
+				if !ok || exit.ExitCode() != 4 || len(requests) != 0 {
+					t.Fatalf("expected TLS verification failure before HTTP, got %v, %d requests: %s", err, len(requests), stderr.String())
+				}
+				wantReadProxyError(t, string(out), stderr.String(), "unreachable")
+			} else {
+				if err != nil || stderr.Len() != 0 {
+					t.Fatalf("trusted TLS fetch: %v: %s", err, stderr.String())
+				}
+				select {
+				case got := <-requests:
+					if want := "localhost:" + port + " localhost HTTP/2.0"; got != want {
+						t.Fatalf("origin observed %q, want %q", got, want)
+					}
+				default:
+					t.Fatal("no TLS request observed")
+				}
+			}
+			if tc.proxied {
+				targets := p.connects()
+				if len(targets) != before+1 {
+					t.Fatalf("expected one new numeric tunnel, got %v", targets)
+				}
+				host, gotPort, err := net.SplitHostPort(targets[before])
+				if err != nil || gotPort != port || !net.ParseIP(host).IsLoopback() {
+					t.Fatalf("unexpected numeric TLS destination %q", targets[before])
+				}
+			}
+		})
+	}
+}
+
+// A winning pool rotates on exit-dependent failures at the CLI boundary:
+// the failed GET retries through the alternate and the entry reports the
+// winning endpoint and the advance (DESIGN §7).
+func TestReadPoolRotation(t *testing.T) {
+	// The CONNECT-rejection recovery itself is pinned at the read package
+	// level, where the route order is fixed, and at the CLI level by the
+	// both-rejecting pool in TestReadProxyFailureNoFallback; a mixed
+	// rejecting/tunnel pool here could not decide which endpoint the random
+	// draw selects first.
+
+	t.Run("terminal HTTP error status", func(t *testing.T) {
+		clearReadProxyEnv(t)
+		var calls atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				http.Error(w, "upstream sad", http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprint(w, readBodyPage)
+		}))
+		defer origin.Close()
+		port := readPort(t, origin)
+		first := newReadSOCKS(t, "", port)
+		second := newReadSOCKS(t, "", port)
+		pool := readProxyPool(t, first.endpoint, second.endpoint)
+		out, _ := runReadProxy(t, 0, "--allow-private", "--proxies", pool, origin.URL)
+		arr := decodeReadArray(t, out)
+		if len(arr) != 1 || !strings.Contains(fmt.Sprint(arr[0]["content"]), "## Service") || calls.Load() != 2 {
+			t.Fatalf("an HTTP error status did not rotate to a fresh response: %s", out)
+		}
+		if arr[0]["proxy_rotations"] != float64(1) {
+			t.Fatalf("rotations %v, want 1", arr[0]["proxy_rotations"])
+		}
+		winner, _ := arr[0]["proxy_url"].(string)
+		if winner != first.endpoint && winner != second.endpoint {
+			t.Fatalf("winning endpoint %q is not a pool entry", winner)
+		}
+		if first.accepts.Load() != 1 || second.accepts.Load() != 1 {
+			t.Fatalf("endpoint attempts %d and %d, want exactly one each", first.accepts.Load(), second.accepts.Load())
+		}
+	})
+
+	t.Run("interrupted otherwise-successful body", func(t *testing.T) {
+		clearReadProxyEnv(t)
+		var calls atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.Header().Set("Content-Length", "4096")
+				w.WriteHeader(http.StatusOK)
+				fmt.Fprint(w, readBodyPage)
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, buf, _ := hj.Hijack()
+					_ = buf
+					conn.Close()
+				}
+				return
+			}
+			fmt.Fprint(w, readBodyPage)
+		}))
+		defer origin.Close()
+		port := readPort(t, origin)
+		first := newReadSOCKS(t, "", port)
+		second := newReadSOCKS(t, "", port)
+		pool := readProxyPool(t, first.endpoint, second.endpoint)
+		out, _ := runReadProxy(t, 0, "--allow-private", "--proxies", pool, origin.URL)
+		arr := decodeReadArray(t, out)
+		if len(arr) != 1 || !strings.Contains(fmt.Sprint(arr[0]["content"]), "## Service") || calls.Load() != 2 {
+			t.Fatalf("an interrupted body did not rotate to a fresh response: %s", out)
+		}
+		if arr[0]["proxy_rotations"] != float64(1) {
+			t.Fatalf("rotations %v, want 1", arr[0]["proxy_rotations"])
+		}
+	})
+
+	t.Run("route-independent local refusals never rotate", func(t *testing.T) {
+		clearReadProxyEnv(t)
+		var hits atomic.Int32
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			fmt.Fprint(w, readBodyPage)
+		}))
+		defer origin.Close()
+		port := readPort(t, origin)
+		first := newReadSOCKS(t, "", port)
+		second := newReadSOCKS(t, "", port)
+		pool := readProxyPool(t, first.endpoint, second.endpoint)
+		out, errOut := runReadProxy(t, 2, "--allow-private=false", "--proxies", pool, "http://127.0.0.9:"+port)
+		msg := wantReadProxyError(t, out, errOut, "blocked_target")
+		if !strings.Contains(msg, "127.0.0.9") || first.accepts.Load() != 0 || second.accepts.Load() != 0 || hits.Load() != 0 {
+			t.Fatalf("a private target reached a proxy or lost its diagnostic: %q, accepts %d/%d", msg, first.accepts.Load(), second.accepts.Load())
+		}
+	})
+}
+
+// The pool's ordered selection: at most four distinct endpoints are
+// attempted, deduplicated across schemes, case and equivalent spellings,
+// never revisiting a discarded one (DESIGN §4).
+func TestReadPoolSamplingAndDedup(t *testing.T) {
+	clearReadProxyEnv(t)
+
+	newRejecting := func() *readSOCKS { return newReadSOCKS(t, "reject") }
+
+	t.Run("five distinct endpoints allow exactly four attempts", func(t *testing.T) {
+		pool := make([]string, 0, 5)
+		fixtures := make([]*readSOCKS, 0, 5)
+		for i := 0; i < 5; i++ {
+			p := newRejecting()
+			pool = append(pool, p.endpoint)
+			fixtures = append(fixtures, p)
+		}
+		var total int32
+		for _, p := range fixtures {
+			total += p.accepts.Load()
+		}
+		if total != 0 {
+			t.Fatalf("baseline accepts %d", total)
+		}
+		out, errOut := runReadProxy(t, 4, "--allow-private", "--proxies", readProxyPool(t, pool...), "http://192.0.2.1:80/x")
+		wantReadProxyError(t, out, errOut, "unreachable")
+		total = 0
+		for _, p := range fixtures {
+			if got := p.accepts.Load(); got > 1 {
+				t.Fatalf("an endpoint was revisited: %d accepts", got)
+			}
+			total += p.accepts.Load()
+		}
+		if total != 4 {
+			t.Fatalf("total endpoint attempts %d, want exactly 4 of 5", total)
+		}
+	})
+
+	t.Run("duplicate spellings collapse to one endpoint", func(t *testing.T) {
+		p := newRejecting()
+		_, port, _ := net.SplitHostPort(strings.TrimPrefix(p.endpoint, "socks5://"))
+		lines := []string{
+			"socks5://127.0.0.1:" + port,
+			"socks5h://127.0.0.1:" + port,
+			"socks5://127.0.0.1:0" + port,
+			"socks5h://127.0.0.1:0" + port,
+			"SOCKS5://127.0.0.1:" + port,
+			"  socks5h://127.0.0.1:" + port + "  ",
+		}
+		out, errOut := runReadProxy(t, 4, "--allow-private", "--proxies", readProxyPool(t, lines...), "http://192.0.2.1:80/x")
+		wantReadProxyError(t, out, errOut, "unreachable")
+		if p.accepts.Load() != 1 {
+			t.Fatalf("the collapsed endpoint was attempted %d times, want exactly one", p.accepts.Load())
+		}
+	})
+
+	t.Run("duplicates reduce a pool to its two distinct endpoints", func(t *testing.T) {
+		p, q := newRejecting(), newRejecting()
+		_, pport, _ := net.SplitHostPort(strings.TrimPrefix(p.endpoint, "socks5://"))
+		_, qport, _ := net.SplitHostPort(strings.TrimPrefix(q.endpoint, "socks5://"))
+		lines := []string{
+			"socks5://127.0.0.1:" + pport,
+			"socks5h://127.0.0.1:" + pport,
+			"socks5://127.0.0.1:" + qport,
+			"socks5h://127.0.0.1:0" + qport,
+		}
+		out, errOut := runReadProxy(t, 4, "--allow-private", "--proxies", readProxyPool(t, lines...), "http://192.0.2.1:80/x")
+		wantReadProxyError(t, out, errOut, "unreachable")
+		if p.accepts.Load() != 1 || q.accepts.Load() != 1 {
+			t.Fatalf("distinct endpoints attempted %d and %d times, want one each", p.accepts.Load(), q.accepts.Load())
+		}
+	})
+}
+
+func TestReadPoolMappedIPv4AliasDedup(t *testing.T) {
+	clearReadProxyEnv(t)
+	p := newReadSOCKS(t, "reject")
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(p.endpoint, "socks5://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstTrimmed := "socks5://127.0.0.1:" + port
+	pool := readProxyPool(t,
+		"  "+firstTrimmed+"  ",
+		"socks5://[::ffff:127.0.0.1]:"+port,
+	)
+	urlA := "http://192.0.2.1:80/a"
+	urlB := "http://192.0.2.1:80/b"
+	out, errOut := runReadProxy(t, 7, "--proxies", pool, urlA, urlB)
+	if errOut != "" {
+		t.Fatalf("all-failed multi-read stderr %q, want empty", errOut)
+	}
+	arr := decodeReadArray(t, out)
+	if len(arr) != 2 {
+		t.Fatalf("want two entries, got %d: %s", len(arr), out)
+	}
+	for i, wantURL := range []string{urlA, urlB} {
+		if arr[i]["url"] != wantURL {
+			t.Fatalf("entry %d url %v, want %q", i, arr[i]["url"], wantURL)
+		}
+		if arr[i]["proxy_url"] != firstTrimmed {
+			t.Fatalf("entry %d proxy_url %v, want the first trimmed IPv4 spelling %q: the mapped alias must collapse to the same endpoint (listener accepts %d)", i, arr[i]["proxy_url"], firstTrimmed, p.accepts.Load())
+		}
+		if arr[i]["proxy_rotations"] != float64(0) {
+			t.Fatalf("entry %d rotations %v, want 0 for one distinct endpoint (listener accepts %d, want 2)", i, arr[i]["proxy_rotations"], p.accepts.Load())
+		}
+		failure, _ := arr[i]["error"].(map[string]any)
+		if failure["code"] != "unreachable" {
+			t.Fatalf("entry %d error %v, want unreachable", i, arr[i]["error"])
+		}
+	}
+	if p.accepts.Load() != 2 {
+		t.Fatalf("listener accepts %d, want one per named URL (2): the mapped IPv4 alias must not spend a second pool attempt", p.accepts.Load())
+	}
+}
+
+func TestReadPoolDifferentPortsRemainDistinct(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		mappedFirst bool
+	}{
+		{name: "padded IPv4 line first"},
+		{name: "mapped alias line first", mappedFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearReadProxyEnv(t)
+			p := newReadSOCKS(t, "reject")
+			q := newReadSOCKS(t, "reject")
+			_, pport, _ := net.SplitHostPort(strings.TrimPrefix(p.endpoint, "socks5://"))
+			_, qport, _ := net.SplitHostPort(strings.TrimPrefix(q.endpoint, "socks5://"))
+			ipv4Line := "  socks5://127.0.0.1:" + pport + "  "
+			mappedLine := "socks5://[::ffff:127.0.0.1]:" + qport
+			lines := []string{ipv4Line, mappedLine}
+			if tc.mappedFirst {
+				lines = []string{mappedLine, ipv4Line}
+			}
+			out, errOut := runReadProxy(t, 4, "--proxies", readProxyPool(t, lines...), "http://192.0.2.1:80/x")
+			wantReadProxyError(t, out, errOut, "unreachable")
+			if p.accepts.Load() != 1 || q.accepts.Load() != 1 {
+				t.Fatalf("different ports attempted %d and %d times, want one each independent of pool line order", p.accepts.Load(), q.accepts.Load())
+			}
+		})
+	}
+}
+
+// The debug routing fields on every stdout entry (DESIGN §7): per-entry
+// rotations that sum to the invocation total, the winning endpoint per
+// entry, and no endpoint on direct entries.
+func TestReadPoolEntryRoutingFields(t *testing.T) {
+	clearReadProxyEnv(t)
+	var failOnce atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/once":
+			if failOnce.Add(1) == 1 {
+				http.Error(w, "sad", http.StatusServiceUnavailable)
+				return
+			}
+		case "/blocked":
+			http.Redirect(w, r, "http://192.0.2.9:80/elsewhere", http.StatusFound)
+			return
+		}
+		fmt.Fprint(w, readBodyPage)
+	}))
+	defer origin.Close()
+	port := readPort(t, origin)
+	first := newReadSOCKS(t, "", port)
+	second := newReadSOCKS(t, "", port)
+	pool := readProxyPool(t, first.endpoint, second.endpoint)
+
+	out, _ := runReadProxy(t, 0, "--allow-private", "--proxies", pool, origin.URL+"/once", origin.URL+"/plain", origin.URL+"/blocked")
+	arr := decodeReadArray(t, out)
+	if len(arr) != 3 {
+		t.Fatalf("want three entries, got %d: %s", len(arr), out)
+	}
+	if arr[0]["proxy_rotations"] != float64(1) {
+		t.Fatalf("first entry rotations %v, want 1", arr[0]["proxy_rotations"])
+	}
+	if arr[0]["proxy_url"] != second.endpoint && arr[0]["proxy_url"] != first.endpoint {
+		t.Fatalf("first entry route %v", arr[0]["proxy_url"])
+	}
+	// The rotating URL's success names the endpoint that survived; the
+	// plain URL stays there without switching; the refused redirect is a
+	// terminal entry on the same endpoint.
+	later := arr[0]["proxy_url"].(string)
+	if arr[1]["proxy_url"] != later || arr[1]["proxy_rotations"] != float64(0) {
+		t.Fatalf("second entry route %v with %v rotations, want the last endpoint and 0", arr[1]["proxy_url"], arr[1]["proxy_rotations"])
+	}
+	if arr[2]["proxy_url"] != later || arr[2]["proxy_rotations"] != float64(0) {
+		t.Fatalf("third entry route %v with %v rotations, want the last endpoint and 0", arr[2]["proxy_url"], arr[2]["proxy_rotations"])
+	}
+	failure, _ := arr[2]["error"].(map[string]any)
+	if failure["code"] != "redirect_blocked" {
+		t.Fatalf("third entry error %v, want redirect_blocked", failure)
+	}
+
+	t.Run("single proxy reports zero rotations", func(t *testing.T) {
+		tunnel := newReadSOCKS(t, "", port)
+		out, _ := runReadProxy(t, 0, "--allow-private", "--proxy", tunnel.endpoint, origin.URL+"/plain")
+		arr := decodeReadArray(t, out)
+		if len(arr) != 1 || arr[0]["proxy_url"] != tunnel.endpoint || arr[0]["proxy_rotations"] != float64(0) {
+			t.Fatalf("single-proxy entry %v", arr)
+		}
+	})
+
+	t.Run("direct omits the endpoint and still counts zero", func(t *testing.T) {
+		out, _ := runReadProxy(t, 0, "--allow-private", "--no-proxy", origin.URL+"/plain")
+		arr := decodeReadArray(t, out)
+		if len(arr) != 1 {
+			t.Fatalf("direct entry: %s", out)
+		}
+		if _, present := arr[0]["proxy_url"]; present {
+			t.Fatalf("direct entry carries proxy_url: %v", arr[0])
+		}
+		if _, present := arr[0]["proxy_rotations"]; !present || arr[0]["proxy_rotations"] != float64(0) {
+			t.Fatalf("direct entry rotations %v, want an explicit 0", arr[0]["proxy_rotations"])
+		}
+	})
+}
+
+// Cancellation during a stalled pool attempt starts no later retry and
+// leaves the handshake bounded (DESIGN §7).
+func TestReadPoolCancellationClosesHandshake(t *testing.T) {
+	clearReadProxyEnv(t)
+	stalled := newReadSOCKS(t, "stall")
+	alternate := newReadSOCKS(t, "stall")
+	pool := readProxyPool(t, stalled.endpoint, alternate.endpoint)
+	url := deadURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+	defer cancel()
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.Run(ctx, []string{"read", "--allow-private", "--proxies", pool, url}, io.Discard, io.Discard)
+	}()
+	// The pool's first draw is random, so either stall fixture may serve
+	// the attempt; cancellation must close whichever handshake started.
+	stallStarted := stalled.stalling
+	alternateStarted := alternate.stalling
+	select {
+	case <-stallStarted:
+	case <-alternateStarted:
+	case code := <-done:
+		t.Fatalf("read exited %d before reaching the SOCKS handshake", code)
+	case <-ctx.Done():
+		t.Fatal("SOCKS handshake did not start")
+	}
+	cancel()
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	select {
+	case <-stalled.finished:
+	case <-alternate.finished:
+	case <-deadline.C:
+		t.Fatal("SOCKS handshake outlived request cancellation")
+	}
+	select {
+	case code := <-done:
+		if code != 4 {
+			t.Fatalf("exit %d, want unreachable (4)", code)
+		}
+	case <-deadline.C:
+		t.Fatal("read did not return after request cancellation")
+	}
+	if total := stalled.accepts.Load() + alternate.accepts.Load(); total != 1 {
+		t.Fatalf("cancellation made %d pool attempts, want exactly the one stalled attempt", total)
+	}
+}
+
+// An extraction failure after a rotation keeps the entry's route metadata:
+// the failed extraction is terminal (no further rotation), and the entry
+// still names the winning endpoint and its own advance (DESIGN §7).
+func TestReadPoolExtractionFailureAfterRotation(t *testing.T) {
+	clearReadProxyEnv(t)
+	shell := `<!doctype html><html><head><title>Shell</title></head><body><article></article><script src="/app.js"></script></body></html>`
+	var calls atomic.Int32
+	var good atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/once":
+			if calls.Add(1) == 1 {
+				http.Error(w, "sad", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprint(w, shell)
+		default:
+			good.Add(1)
+			fmt.Fprint(w, readBodyPage)
+		}
+	}))
+	defer origin.Close()
+	port := readPort(t, origin)
+	first := newReadSOCKS(t, "", port)
+	second := newReadSOCKS(t, "", port)
+	pool := readProxyPool(t, first.endpoint, second.endpoint)
+	out, _ := runReadProxy(t, 0, "--allow-private", "--proxies", pool, origin.URL+"/once", origin.URL+"/plain")
+	arr := decodeReadArray(t, out)
+	if len(arr) != 2 {
+		t.Fatalf("want two entries, got %d: %s", len(arr), out)
+	}
+	failure, _ := arr[0]["error"].(map[string]any)
+	if failure["code"] != "needs_js" {
+		t.Fatalf("first entry error %v, want needs_js", failure)
+	}
+	if arr[0]["proxy_rotations"] != float64(1) || arr[1]["proxy_rotations"] != float64(0) {
+		t.Fatalf("rotations %v then %v, want 1 then 0", arr[0]["proxy_rotations"], arr[1]["proxy_rotations"])
+	}
+	if arr[0]["proxy_url"] != arr[1]["proxy_url"] || (arr[0]["proxy_url"] != first.endpoint && arr[0]["proxy_url"] != second.endpoint) {
+		t.Fatalf("entries must share the winning endpoint: %s", out)
+	}
+	if calls.Load() != 2 || good.Load() != 1 {
+		t.Fatalf("origin calls %d and %d, want the 503, the retry and one good page", calls.Load(), good.Load())
+	}
 }

@@ -2,117 +2,79 @@ package cli
 
 import "strings"
 
-// This file is the one place every help text lives (DESIGN §3): the header,
-// the five section constants and the compose function. A section is the only
-// source of its own text — the command's --help branch prints it — and the
-// complete document is assembled from the constants at print time, so no text
-// is maintained twice and nothing can drift.
-//
-// Inside the document one fact lives in one place: the header carries the
-// cross-cutting rules (what blip is, bounding, streams, the exit-code table,
-// configuration) and the global flags; a section carries only its own flags
-// and the rules that apply to its command.
-//
-// Every text ends with exactly one newline, so each section's --help output
-// appears byte-for-byte inside the document (helpDocument joins with one
-// blank line) and no surface emits a trailing blank line.
-
-// helpHeader is the top-level text: what blip is, the usage line, the command
-// index, the global flags (--url and --help on every command, --version
-// top-level only), configuration precedence, the bounding and stream rules,
-// the §5 exit-code table, and the pointer to the per-command sections.
-// `blip --help` prints this followed by every section.
+// Top-level help composes these strings. Each command prints its own section
+// verbatim, including its final newline (DESIGN §3).
 const helpHeader = `Usage:
   blip [global flags] <command> [args]
 
 Commands:
-  search          search the instance
+  search          search DuckDuckGo Lite
   read            read a document or artifact
-  doctor          diagnose the local setup
-  instance up     start the local instance
-  instance down   stop the local instance
 
-blip gives agents web access: search a SearXNG instance (configured by URL,
-or started with blip instance up) and read web pages as markdown. Every call
-is one short-lived process, and stdout carries the JSON payload.
+blip gives agents web access: search with no setup and read named resources
+as Markdown or verbatim text. Each invocation is one short-lived process.
 
 Global flags:
-  --url string    instance URL (overrides $BLIP_SEARXNG_URL and instance.json); on every command
   --help          show this help; on every command
   --version       print build information (top-level only)
 
-Configuration (highest first):
-  the --url flag > $BLIP_SEARXNG_URL (alias SEARXNG_URL) > instance.json from
-  blip instance up. Nothing configured is exit 4, with a hint naming both
-  fixes: pass --url, or run blip instance up.
+Proxy environment (search and read):
+  BLIP_PROXIES    SOCKS5 pool file
+  BLIP_PROXY      one SOCKS5 URL
 
 Bounding output:
-  Bound work with the tool's own flags — search --limit or search --urls, and
-  read --max-chars — never with a pipeline: one envelope is the whole output,
-  and piping blip through head or wc reports the last stage's exit code, not
-  blip's.
+  Search returns up to ten results. Bound read content with --max-chars.
+  Piping blip through head or wc can mask blip's exit status.
 
 Streams:
-  stdout carries only payloads. stderr carries warnings as plain text lines
-  and errors as a single-line JSON error object of the shape
-  {"error":{"code":"…","message":"…"}}.
+  stdout carries a single-line JSON payload, or text for help and version.
+  stderr carries errors as single-line JSON: {"error":{"code":"…","message":"…"}}.
 
 Exit codes:
   0  success
   2  bad arguments: bad flag or value, blocked target, combined read views
   3  no results or no extractable content
-  4  target unavailable: unreachable, nothing configured, fetch failed
-  5  upstream or policy error: refused format, unsupported media type, too large, blocked redirect
+  4  target unavailable: transport failure
+  5  upstream or policy error: unexpected response, unsupported media type, too large, blocked redirect
   7  multi-URL read in which no URL produced content
 
 Per-command details:
   blip <command> --help prints that command's section.
 `
 
-// helpSearch is search's section: its usage forms, its flags, the query
-// syntax the instance parses itself (including the refused external bangs),
-// search's own bounding line and its exit codes.
 const helpSearch = `Usage:
   blip search [flags] <query…>
-  blip search --query - [flags]
+  blip search [flags] -
 
-Search the SearXNG instance and print the envelope. --urls prints one result
-URL per line instead.
+Search DuckDuckGo Lite with one request and no setup. Words are joined
+with spaces and sent literally. A lone "-" reads stdin (64 KiB cap) and
+trims surrounding whitespace. The query must be 1–500 runes.
+Specifying a site with site: is not supported.
 
-Flags:
-  -n, --limit int          maximum results to show (default 10; applied client-side)
-      --time-range string  restrict results to day|week|month|year
-      --urls               print one result URL per line instead of the envelope
-      --query string       query text; only "-" (read stdin) is accepted
+Search flags:
+` + proxyFlagsHelp + `
+` + proxyRulesHelp + `
+Routing: a winning pool draws one initial endpoint plus up to three
+distinct alternates for the whole invocation. Detected external errors —
+a failure reaching the proxy or moving the request through it, an HTTP
+error status including 202 challenges, an unexpected redirect, or an
+unusable search page — retry the same request through pool alternates;
+local policy refusals and oversized bodies do not. A single --proxy and
+direct make one attempt, and no mode falls back to direct. Target names
+are resolved locally even with socks5h://; only checked IP literals are
+sent to the proxy.
 
-Query syntax:
-  Engine, category and language selection are part of the query; SearXNG
-  parses them itself. Common forms:
-    !gh nerdctl           search GitHub
-    !images red panda     search the images category
-    :de !st string formatting  German results, Stack Overflow
-  A matched bang is stripped from the echoed query. A token with a "!" or ":"
-  prefix that the instance did not consume was searched as literal text; it
-  is reported on stderr as a warning and listed in unknown_bangs. "!!"
-  external bangs are not refused up front: the request is made, SearXNG
-  answers with a 302 whose Location points at a third-party engine, and blip
-  refuses to follow it — exit 2 external_bang naming the target — because
-  following one would make blip talk to that engine directly.
-
-Bounding output:
-  Keep the envelope small with --limit (and --urls); never pipe blip through
-  head or wc: one envelope is the whole output, and a pipeline reports the
-  last stage's exit code, not blip's.
+Output is one JSON object with the submitted query and up to ten organic
+results (title, url, snippet, truncated). Proxied output adds proxy_url
+naming the endpoint whose attempt completed the response; every payload
+carries proxy_rotations counting pool advances during the request
+(0 = none). No redirect following, no result paging, no fetching of
+result links or page assets.
 
 Exit codes:
-  0 success · 2 bad arguments · 3 no results · 4 unreachable or unconfigured · 5 upstream or policy error (a 403 from an html-only instance: format_refused; an unusable 2xx body: invalid_response; a body over the 8 MiB cap: too_large)
+  0 success · 2 bad arguments · 3 no results (results: []) · 4 unreachable · 5 upstream or policy error (unexpected_redirect, http_error, invalid_response, too_large)
 `
 
-// helpRead is read's section: its usage forms, the output shape, the read
-// flags with the per-URL character budget (shared by content and the view's
-// arrays; omission notices sit outside it), the view-exclusion prose, the
-// multi-URL semantics, the redirect rule, read's own bounding line and its
-// exit codes.
 const helpRead = `Usage:
   blip read [flags] <url…>
   blip read [flags] -
@@ -129,7 +91,7 @@ Read flags:
   --section <id|heading>  one section by id or heading text; repeatable
   --for <query>           rank passages against the query
   --links                 main-content links only
-  --allow-private         permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)
+` + proxyFlagsHelp + `  --allow-private         permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)
 
 The view flags --outline, --section, --for and --links are mutually
 exclusive: any two truthy views in one call is exit 2. --max-chars composes
@@ -142,6 +104,23 @@ is an entry pairing its url with an error object whose code and message keys
 mirror the stderr error; check error.code per entry. At least one URL that
 produced content is exit 0, none at all is exit 7. A single URL keeps its
 own 3/4/5.
+
+` + proxyRulesHelp + `
+A winning pool draws one initial endpoint plus up to three distinct
+alternates shared by every URL of the invocation. Detected external
+errors — a failure reaching the proxy or moving the request through it,
+or an HTTP error status — retry only the failed hop through pool
+alternates; local policy refusals, oversized bodies, unsupported media
+types and extraction outcomes do not. Later URLs share the remaining
+alternates; once spent they run on the last selected endpoint. A single
+--proxy and direct make one attempt, and no mode falls back to direct.
+Read resolves target names locally even with socks5h:// and applies the
+same destination checks as direct reads. Proxied stdout entries
+(including errors) add proxy_url naming the endpoint selected when that
+entry completed, and every entry carries proxy_rotations counting pool
+advances during its own fetch, so the invocation total is the sum across
+entries. Direct entries omit proxy_url. Both fields are debug routing,
+not an exit IP or proof of a connection.
 
 Redirects are followed only within the named site's registrable domain, at
 most 5 hops; a refused hop is error.code redirect_blocked naming the target,
@@ -156,72 +135,21 @@ Exit codes:
   0 success · 2 bad arguments · 3 no extractable content · 4 unreachable · 5 policy error: a refused or unreadable redirect (redirect_blocked), an unsupported media type led by PDFs (unsupported_type), a non-2xx final status (http_error) or a response over the internal size or start-tag caps (too_large) · 7 no URL produced content
 `
 
-// helpDoctor is doctor's section: the folded diagnosis text, the
-// findings-are-the-payload rule and the exit codes. The Commands: index is
-// the header's alone, so it is not repeated here.
-const helpDoctor = `Usage:
-  blip doctor [flags]
-
-Diagnose the local setup: the resolved instance URL and its source, the
-instance record, and /healthz reachability. Offline and fast by default,
-with no engine traffic.
-
-Flags:
-      --probe          also read /config and probe engines (online, slower)
-      --engines a,b    engines to probe (requires --probe)
-      --all-engines    probe every engine in /config (requires --probe)
-
-Findings are the payload: doctor writes its single-line JSON to stdout on
-every diagnosis, including failing ones, so the findings and the exit code
-carry the severity; stderr carries no diagnosis.
-
-Exit codes:
-  0 healthy · 4 unreachable or unconfigured · 5 problems found
+const proxyFlagsHelp = `  --no-proxy              use the host route regardless of proxy settings
+  --proxies FILE          draw one SOCKS5 endpoint from a pool file
+  --proxy URL             use one SOCKS5 endpoint
 `
 
-// helpInstance is the one merged instance section covering up and down: the
-// usage forms, up's URL-line/stdout rule, down's best-effort rule, the flags
-// and the exit codes. `instance --help`, `instance up --help` and
-// `instance down --help` all print it.
-const helpInstance = `Usage:
-  blip instance up [flags]
-  blip instance down [flags]
-
-Start — or verify — the local instance and print its URL. up prints only the
-URL line to stdout and writes progress and warnings to stderr, so
-SEARXNG_URL=$(blip instance up) works.
-
-Stop and remove the local instance, delete its state and sweep leftovers.
-down is best-effort: every step is attempted, the first failure is reported
-once, and nothing is printed on stdout.
-
-Flags:
-      --image string    image ref for up (down rejects); overrides the default
-                        docker.io/searxng/searxng:latest, the official SearXNG
-                        image. up pulls the selected ref only before a create or
-                        replacement and reuses a healthy instance whose ref and
-                        settings are unchanged. To upgrade deliberately, run
-                        blip instance down then blip instance up.
-
-The global --url flag is validated here and not used: the destination comes
-from the instance state.
-
-Exit codes:
-  up 0 success · 4 no runtime, pull, start or backend failure · 5 adopt_refused, state_mismatch, settings_write
-  down 0 success · 4 runtime or backend failure (best-effort; never 5)
+const proxyRulesHelp = `Proxy precedence: --no-proxy > --proxies FILE > --proxy URL >
+BLIP_PROXIES > BLIP_PROXY > direct. Only the winning input is validated;
+blank env values are unset. --no-proxy skips proxy validation and pool
+reads; --no-proxy=false leaves normal precedence. Direct uses the host
+route, including any VPN. Use unauthenticated socks5:// or socks5h:// URLs
+with a host and port, without paths, queries or fragments. A pool is a
+regular text file up to 1 MiB with one endpoint per line, ignoring blank
+lines and surrounding whitespace.
 `
 
-// helpDocument is the complete document `blip --help` prints: the header and
-// the five sections in command-list order, assembled from the constants at
-// print time. The join adds one blank line between texts; every text ends
-// with exactly one newline, so each section's exact --help output bytes
-// appear verbatim inside the document.
 func helpDocument() string {
-	return strings.Join([]string{
-		helpHeader,
-		helpSearch,
-		helpRead,
-		helpDoctor,
-		helpInstance,
-	}, "\n")
+	return strings.Join([]string{helpHeader, helpSearch, helpRead}, "\n")
 }

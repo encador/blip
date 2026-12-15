@@ -1,254 +1,210 @@
 # blip — design contract
 
-blip is a stateless Go command-line program whose primary consumers are AI
-agents. It answers search queries from a SearXNG instance — one the user
-provides (`--url` / `BLIP_SEARXNG_URL`) or one blip itself starts
-(`blip instance up`) — and it reads web pages into markdown. Every invocation
-is one short-lived process: no daemon, no cache, no history.
+This is the M23 redesign contract. See [PLAN.md](PLAN.md) for its delivery
+status and [job 0430](work/0430-ddg-lite.architect/job.md) for acceptance.
+The previous app is recorded at `095a0bc`. Sections 8–10 are retired; section
+numbers are retained for references in code and history.
 
-This document is the contract: commands, flags, output encoding, exit codes,
-on-disk state, egress rules, dependencies. Where a fact is stated plainly
-(e.g. "`!!` bangs answer with a 302 to the external engine"), it was verified
-empirically during planning against `searxng/searxng` on Linux; the contract
-does not rest on untested assumptions.
-
-**Non-goals, fixed for v1:** no provider registry or fallback chain (exactly
-one search destination; unreachable is a terminal error, never a reroute), no
-detached supervisor or daemon, no cache of any kind, no plain-text view
-flag for `read` (non-HTML media types pass through verbatim by content
-type, §7; HTML pages are markdown only), no robots.txt consultation, no
-external (`!!`) bangs, no interactive prompts. Section 13 lists what is
-deferred rather than rejected.
-
----
+blip is a stateless Go CLI for AI agents: search the web through
+DuckDuckGo Lite, or read a named resource as Markdown or verbatim text
+according to its media type. Every invocation is one short-lived
+process. There is no service to start, no managed state, no cache or history,
+and no prompts. Search has one provider and one fixed origin. It never falls
+back to direct or another provider, but a winning proxy pool may retry
+through its alternates on qualifying failures (§6).
 
 ## 1. Platform scope
 
-- v1's contract — tests and acceptance — targets **Linux**.
-- `search`, `read` and `doctor` are pure Go with no platform-specific
-  behaviour and are expected to work on macOS/Windows without being gated.
-- `instance up|down` is **Linux-only in v1**; container-runtime detection on
-  Windows is untested and deferred (§13).
+Linux is the tested target. The app needs no runtime, daemon, account-state
+directory or background process. Other platforms are not gated.
 
 ## 2. Process layout
 
-```
-agent ──exec──> blip (one short-lived process)
-                  │
-                  ├─ config: --url | BLIP_SEARXNG_URL | instance.json
-                  └─ HTTP/1.1 + JSON ──> SearXNG
-                                         (user's instance, or 127.0.0.1:<port>)
-```
-
-| package | responsibility |
+| path | responsibility |
 |---|---|
-| `main.go` | thin: signals → `os.Exit(cli.Run(ctx, os.Args[1:], stdout, stderr))` |
-| `internal/cli` | argv, flags, dispatch, rendering, error → exit code; the only writer of stdout |
-| `internal/search` | SearXNG client: `/search`, `/config`, `/healthz`; param mapping, response verification, sanitising |
-| `internal/read` | one-shot page fetch + extraction; document model and views; no store |
-| `internal/runtime` | the nerdctl container backend, detection, fake for tests |
-| `internal/instance` | `up`/`down`: settings provisioning, port, readiness, labels, lock |
-| `internal/config` | precedence: flag → env → state → error |
-| `internal/state` | `instance.json` read/write (atomic, 0600) |
-| `internal/egress` | `http.Client` whose dialer enforces the host allowlist for that call |
-| `internal/build` | version/commit/date from ldflags |
-| `internal/testutil` | test-only fake SearXNG (`/search`, `/config`, `/healthz`) |
+| `main.go`, `internal/build` | signal cancellation, process exit, build metadata |
+| `internal/cli` | flags, dispatch, bounded stdin, output and exit codes |
+| `internal/search` | fixed DuckDuckGo origin, single-response policy, organic result parsing and sanitization |
+| `internal/read` | caller-named sites, allowed redirect hops, extraction, document model and views |
+| `internal/egress` | shared browser-shaped GET builder and guarded direct/SOCKS transport; the caller supplies its destination policy |
+| `internal/proxyconfig` | shared SOCKS5 flag/environment precedence, validation and per-invocation route selection |
 
-The nerdctl CLI is spoken to directly via `os/exec`; there is no
-Docker client library and no Engine API client (§9, 2026-11-27).
+Search and read share request construction and transport, not a generic
+fetch pipeline. Each command owns its time and size budgets, redirect and
+response rules, parser, and output.
+
+The previous managed instance and `doctor` are removed. The new app and its
+install task do not inspect, adopt, migrate or clean up old resources. No
+compatibility mode or old CLI invocation. If an old managed instance needs
+teardown, use the old binary separately before replacing it.
 
 ## 3. Command surface
 
-Commands: `blip search`, `blip read`, `blip doctor`,
-`blip instance up|down`. Version and help are flags (`--version`,
-`--help`), not subcommands. Global flags on every command: `--url`,
-`--help`; `--version` is top-level only (2026-12-02, DECISIONS — a
-per-command version has no command-specific content, the same
-duplicate-surface rule that refuses a `help` subcommand; subcommand
-`--url` stays a uniform global flag, the 2026-11-26/28
-validated-not-used pins hold).
+The only commands are `blip search` and `blip read`. `--help` is available
+at the top level and on each command; `--version` is top-level only. Version
+prints three text lines: `blip <version>`, `commit <commit>`, `date <date>`
+(ldflags-injected, with development defaults).
 
-**Help is one composed document (2026-12-02, user decision).** Each
-command owns exactly one help text — its *section* — and the
-sections are the only sources: `blip --help` prints the complete
-document, the shared header plus every section in command-list order,
-assembled from the section constants at print time, never copied;
-`blip <command> --help` prints that command's section,
-byte-identical to its place in the complete document. `instance` is
-one section covering `up` and `down`. Help is always text, exit 0,
-dials nothing, needs no configured URL, and wins over a bad `--url`
-at every level; no help surface emits ANSI escapes. Help is the
-single source of truth for an agent's use of blip: the header
-carries the cross-cutting rules — what blip is, bounding with the
-tool's own flags (never a `head`/`wc` pipeline: one envelope is the
-whole output and a pipeline reports the last stage's exit code), the
-stdout-payload / stderr-hints split, the §5 exit-code table,
-configuration — and every section carries every rule that applies to
-its command. Inside the document one fact lives in one place: global
-flags appear in the header alone, sections list only their own flags.
-An unknown command word is `unknown_command` with the message naming
-the word and suggesting `blip --help`.
+Help is one composed document. Top-level `--help` prints the shared header
+and both sections; command help prints exactly its section. Help and version
+are text, exit 0, and make no requests. Global help describes the stream
+split and exit codes, and warns that piping output to another command can
+mask blip's exit status.
 
-**Output encoding is JSON always.** When `search`, `read` or `doctor`
-returns a payload, stdout carries it as a single-line JSON value,
-regardless of whether stdout is a terminal or a pipe. Exceptions,
-always text, never JSON:
+Stdout carries only the payload: one JSON value on one line, except help
+and version, which are text. Stderr carries errors as
+`{"error":{"code":"…","message":"…"}}`. CLI errors are `usage` for no
+command, `unknown_command` for an unrecognized command (with a
+`blip --help` hint), and `invalid_flag` for an invalid flag or argument.
+Unknown flags are rejected, including the old global `--url`.
 
-- `instance up` prints **only the URL line** to stdout (progress and
-  warnings are text on stderr), so `SEARXNG_URL=$(blip instance up)`
-  works;
-- `--urls` always prints one URL per line;
-- `--help`/`--version` are always text.
+## 4. Configuration
 
-stdout carries only the payload. stderr carries hints, warnings and
-errors — errors always as a single-line object of the shape
-`{"error":{"code":"…","message":"…"}}`, warnings always as plain
-text lines; the mode does not exist. CLI-level error codes in v1:
-`unknown_command` (the message names the word and suggests
-`blip --help`), `invalid_flag` (unknown or malformed flag or value,
-including a bad `--url` value — and `--version` after a command
-word, top-level-only since 2026-12-02), `usage` (no command given,
-the message naming `blip --help`; the help document is never printed
-on an error path), and `no_url` (nothing configured, exit 4). `--version` prints three text lines — `blip <version>`,
-`commit <commit>`, `date <date>`, ldflags-injected with `dev`
-defaults — and is always text.
+Search needs no configuration and has no endpoint override. The old
+instance environment settings are ignored.
 
-Nothing ever prompts.
+`search` and `read` share one pair of proxy environment variables:
+`BLIP_PROXIES` for a pool file and `BLIP_PROXY` for a single SOCKS5 URL.
+Both accept `--no-proxy`, `--proxies FILE` and `--proxy URL` as command-local
+flags. Precedence: `--no-proxy` > `--proxies FILE` > `--proxy URL` >
+`BLIP_PROXIES` > `BLIP_PROXY` > direct.
 
-Only `instance up` and `instance down` mutate anything (the container,
-`instance.json` and `settings.yml`). `search` and `read` are pure request/response: no cache, no
-history, nothing to purge.
+`--no-proxy` means no Blip SOCKS5 proxy. It skips proxy configuration
+entirely, including validation of proxy flag values and opening a pool
+file. Flag syntax is still parsed normally. `--no-proxy=false` leaves
+normal proxy selection in effect. Direct requests still follow the host's
+network routing, including any VPN, and keep all destination and TLS checks.
 
-### 3.1 Names
+Only the winning input is consulted or validated. Blank env values are
+unset; a blank winning proxy flag is invalid. Ambient proxy variables and the
+old `BLIP_SEARCH_*` and `BLIP_READ_*` proxy names are ignored. Each invocation
+selects its own route; sharing a pool does not make separate commands use
+the same endpoint.
 
-| thing | value |
-|---|---|
-| state file | `$XDG_STATE_HOME/blip/instance.json` — `{url, container_id, backend, version, started_at}`; `version` is the selected image ref, also carried by `com.blip.image` |
-| locks | `$XDG_RUNTIME_DIR/blip/instance.lock` (fallback `$TMPDIR/blip-$UID/`) |
-| settings file | `$XDG_STATE_HOME/blip/settings.yml` — embedded bytes, written by blip, never parsed |
-| container | name `blip-searxng-<uid>`; labels `com.blip.searxng=<uid>`, `com.blip.settings-sha256`, `com.blip.image` |
-| env | `BLIP_SEARXNG_URL` (accepted alias: `SEARXNG_URL`) |
+A pool is a regular plain-text file up to 1 MiB with one endpoint per line.
+Trim surrounding whitespace, skip blank lines, keep entry order and
+spelling after trimming, and require at least one entry. No comments,
+sections or stdin. Endpoints (including a trimmed single URL) are
+unauthenticated `socks5://` or `socks5h://` URLs with an ASCII DNS hostname
+(including IDNA A-labels) or an IP and explicit numeric port 1–65535. No
+userinfo, path, query, fragment, or internal whitespace/control characters.
+Invalid selected input is exit 2 `invalid_flag`: name the source and bad
+entry's line number where applicable, without echoing invalid endpoint text.
 
-## 4. Configuration precedence
-
-1. `--url` flag
-2. `BLIP_SEARXNG_URL` env (alias `SEARXNG_URL`; when both are set,
-   `BLIP_SEARXNG_URL` wins)
-3. `instance.json` from a previous `blip instance up`
-4. exit `4`, with a hint naming both fixes (set `BLIP_SEARXNG_URL`, or run
-   `blip instance up`)
-
-A `--url` that was passed — even empty — must parse as an http(s) URL with
-a non-empty host; anything else (empty, hostless, port-only, scheme-less)
-is exit 2 `invalid_flag`. A bad passed `--url` never falls through to env
-or state: a silent destination change is the one behaviour blip must not
-have. An unreadable or malformed `instance.json` is ignored for resolution
-(the exit-4 hint stands); surfacing state inconsistencies is `doctor`'s
-job (§8).
+When a pool wins, the invocation draws an ordered random selection
+without replacement from the distinct endpoints: one initial endpoint plus
+at most three alternates, shared by every command and URL of the
+invocation. `socks5` and `socks5h` spellings of the same host and numeric
+port are one endpoint, ignoring DNS case and equivalent numeric port or
+IP spellings; names are not resolved for deduplication, and the first
+trimmed spelling is kept for reporting. Fewer distinct endpoints mean
+fewer attempts; endpoints are never revisited. Only a winning pool can
+rotate — a single `--proxy` and direct modes make one attempt, and no
+mode ever falls back to direct.
 
 ## 5. Exit codes
 
 | code | meaning |
 |---|---|
 | 0 | success (for multi-URL `read`: at least one URL produced content) |
-| 2 | bad arguments: bad flag or value, query ≥ 500 chars, blocked target, combined `read` view flags, `!!` external bang |
-| 3 | no results / no extractable content (distinct from failure) |
-| 4 | target unavailable: instance unreachable, no URL configured, container failed to start, fetch failed |
-| 5 | upstream or policy error: search returned HTTP 403, response too large, blocked redirect, unsupported media type, settings write failure, state inconsistency |
+| 2 | bad arguments or blocked read target |
+| 3 | no search results or no extractable read content |
+| 4 | target unavailable: request transport failure |
+| 5 | upstream or policy error: unexpected response, too large, blocked redirect, unsupported media type, or HTTP error |
 | 7 | multi-URL `read` in which no URL produced content (per-URL codes are in the JSON) |
-
-Per command: `search` 0/2/3/4/5 · `read` 0/2/3/4/5/7 · `doctor` 0/2/4/5 ·
-`instance up` 0/2/4/5 · `instance down` 0/2/4. (6 is retired; nothing in blip
-rate-limits itself.)
 
 ## 6. `blip search`
 
 ```
-blip search <query…>            # positional words joined
-blip search --query -            # query from stdin (long/unsafe text)
+blip search <query…>
+blip search -
 ```
 
-| flag | meaning |
-|---|---|
-| `-n, --limit` | client-side slice of results (default 10; SearXNG has no limit param) |
-| `--time-range` | `day|week|month|year` |
-| `--urls` | one URL per line instead of the envelope |
-| `--query -` | read query from stdin; positional words joined otherwise |
+A lone `-` argument reads the query from stdin and trims surrounding
+whitespace. Otherwise positional words are joined with spaces, including
+any `-` among them. A blank query, a query over 500 runes, stdin over
+64 KiB, or any whitespace-delimited query field beginning with `site:`
+(case-insensitively, including after one leading `-`; a bare `site:` too,
+for argv and stdin alike, with no substring test inside other words or
+URLs) is exit 2 before any request and before any proxy validation; the
+fixed diagnostic is `specifying a site with site: is not supported`, never
+echoing the query or site value. The query is otherwise sent as text,
+percent-encoded; no client-side engine, language, category or bang special
+cases. The only search-specific flags are `--no-proxy`, `--proxy URL` and
+`--proxies FILE` (§4).
 
-**Engine, category and language selection are query syntax, not flags** —
-SearXNG parses them itself: `!gh nerdctl`, `!images red panda`,
-`:fr !wp Wau Holland`. A matched bang is stripped from the echoed `query`;
-engine/category names and abbreviations both work. `--help` lists the common
-ones. There are no `--engines`, `--categories`, `--language`, `--safesearch`,
-`--page` or `--format` flags.
+Search is direct unless a proxy input wins. When a pool wins, the ordered
+selection of §4 is the invocation's rotation budget. Retry only the failed
+GET on the next distinct endpoint after a qualifying failure: a proxy
+address resolution or connection failure; a network failure during SOCKS
+negotiation, TLS I/O, before response headers, or in the transfer of an
+otherwise successful body (only when the transport identifies a network
+interruption, such as an incomplete body of known length); an explicit
+SOCKS CONNECT rejection; a TLS verification failure; a terminal HTTP error
+status including 202; an unexpected redirect from the fixed origin; or any
+200 the parser cannot use, recognized challenge form or unrecognized
+markup alike — retrying an upstream markup change is accepted as a bounded
+cost (2026-12-14, DECISIONS). A local target DNS failure, a destination
+or redirect refusal, an oversized body, an unsupported content type or an
+extraction outcome never rotates: these are route-independent or
+properties of the answer, so another endpoint only repeats them. An
+exhausted rotation reports the last attempt's existing classification and
+exit. The 30 s request budget includes every retry, each connection keeping
+the 1 s connect budget clipped to the time remaining; cancellation and
+deadline expiry start no further attempt. A single `--proxy` and direct
+modes never retry.
 
-**`!!` external bangs are refused.** SearXNG answers with a 302 pointing
-at a third-party engine rather than returning results. Search never follows
-redirects. When the client receives a 3xx response, it returns exit `2`
-(`external_bang`) if `Location` is an absolute HTTP(S) URL with a hostname
-different from the instance's. The hostname comparison is case-insensitive;
-a change of scheme or port alone does not count. Other 3xx responses are
-exit `4` (`unexpected_redirect`). Both errors say the redirect was not
-followed and name the target if available (2026-11-28, DECISIONS).
-
-**Typo detection without `/config`:** if the echoed `query` still contains a
-token with a `!` or `:` prefix, that bang was not consumed and was searched as
-literal text. Those tokens are reported in `unknown_bangs` and on stderr — a
-warning, not an error, because a literal `!important` in a CSS query is
-legitimate.
-
-One `GET <base>/search?q=<query>&format=json[&time_range=…]` per invocation;
-the query is forwarded verbatim apart from percent-encoding. Timeouts: dial
-1 s, whole request 30 s (SearXNG's own budget is 3 s per engine with a 10 s
-ceiling). No paging flag; re-query instead.
-
-Envelope:
+Issue one HTTPS GET to `https://lite.duckduckgo.com/lite/?q=…` using the
+shared Chrome-shaped navigation profile (§11), without `Referer`. Use
+normal TLS verification, a 1 s connect budget and a 30 s total request
+budget. Cap the decoded response body at 8 MiB. Honor cancellation. No
+cookies, redirects, retries or fetching result links or page assets.
+To check whether search works, run a small search, not a separate probe.
 
 ```json
-{
-  "schema": 1,
-  "query": "nerdctl",
-  "results": [
-    {"title": "...", "url": "...", "content": "...", "truncated": false,
-     "engines": ["google cse"], "published": null}
-  ],
-  "unresponsive_engines": [["brave", "Suspended: too many requests"]],
-  "unknown_bangs": []
-}
+{"query":"example","proxy_rotations":0,"results":[{"title":"Example","url":"https://example.com/","snippet":"Example description.","truncated":false}]}
 ```
 
-- SearXNG returns ~24 keys per result, many UI-only; emit exactly the set
-  above — six keys, no `score`: SearXNG's `score` is a 1/n positional
-  artefact, not a confidence, and the array position is the rank
-  (2026-11-27, DECISIONS).
-- A result whose `url` is not a parseable http(s) URL with a non-empty
-  host is dropped before limit slicing, so a drop never consumes the
-  limit (2026-11-27, DECISIONS; the brave-shell `http:///go/v1/…` class);
-  a result `url` over 4096 runes is dropped by the same rule
-  (2026-11-28, DECISIONS). When every result is dropped, the envelope is
-  `results: []` and the
-  exit is 3 — the zero-results signal, not a failure.
-- Sanitise `title`/`content`: strip HTML entities and tags, strip
-  ANSI/control characters, cap **each** at **500 chars** with
-  `truncated: true` when either fired (2026-11-28, DECISIONS, revising
-  the 2026-11-24 content-only pin — a hostile `--url` instance echoes
-  an 8 MiB title otherwise, measured). `published` passes through only
-  JSON scalars; a string over 500 runes becomes null.
-- `unresponsive_engines` is SearXNG's own field, passed through unmodified
-  (bounded by the instance-facing response-body cap). It is incomplete (an
-  engine can return 0 results with no entry), so an empty list means "no
-  classified failure", not "everything ran". The stderr warnings cap at
-  10 entries plus one summary line (2026-11-28, DECISIONS).
+- `query` is the submitted text. Return the first ten usable organic results
+  in page order, or all usable results if there are fewer. Ads, navigation
+  and unusable URLs do not count toward ten. Do not pad or fetch another page.
+- If an organic result uses DuckDuckGo's `/l/` wrapper, extract its `uddg`
+  destination locally and validate it as a URL. Recognize the wrapper only
+  on `duckduckgo.com`, `www.duckduckgo.com`, or `lite.duckduckgo.com`,
+  including scheme-relative and Lite-origin-relative links. Do not decode
+  other sites' redirects or follow wrappers.
+- Return only parseable absolute HTTP(S) destination URLs with a host, no
+  userinfo, no literal whitespace/control characters, and at most 4096 runes.
+  A missing snippet is an empty string.
+- Extract visible title and snippet text, decoding HTML entities once.
+  Remove ANSI sequences and control characters. Cap each field at 500 runes;
+  `truncated` is true when either was capped.
+- Exit 0 with usable results. Exit 3 requires no organic result candidates,
+  no known challenge structure, and visible text in `.no-results__message`
+  beginning with `No results found for` followed by nonblank text. Match
+  case-sensitively after normalizing whitespace. Exit 3 emits `results: []`.
+  Unknown empty layouts and pages with only unusable result candidates
+  are errors, not empty successes.
+- `proxy_url` is present only when proxied: the endpoint whose attempt
+  completed the response, in its first trimmed spelling. It is not an
+  exit IP or proof of a successful connection. Recognized emptiness
+  carries it like any success.
+- `proxy_rotations` is always present and counts pool advances during
+  the request (0 = none). A single `--proxy` and direct report 0.
 
-**Instance-facing bounds and failure taxonomy** (2026-11-28, DECISIONS):
-one `GET` with dial 1 s / whole request 30 s, and the response body caps
-at **8 MiB** (`too_large`, exit 5). A 403 is `format_refused` (5) with the
-message stating the fact and the advice conditional — the cause is not
-knowable from the 403 itself. A 2xx whose body is not a usable search
-response is `invalid_response` (5) naming what failed — never
-`unreachable`: the instance answered. Any error message echoing caller
-input truncates the echo (200 runes). `--query -` caps stdin at 64 KiB
-(over → `invalid_flag`, never a silent buffer).
+Failures below leave stdout empty. Search diagnostics do not echo the query,
+response body, or redirect location. For HTTP 200, `form#challenge-form`
+or `.anomaly-modal__modal` takes precedence over results and empty text:
+`invalid_response` with the fixed message
+`DuckDuckGo Lite returned a challenge page`.
+
+| code | meaning | exit |
+|---|---|---|
+| `unreachable` | transport failure before headers, or deadline/cancellation during the request | 4 |
+| `unexpected_redirect` | any 3xx response; never followed | 5 |
+| `http_error` | other status besides 200, including 202, 403 or 429; report the status, not a guessed cause | 5 |
+| `too_large` | decoded response body over 8 MiB | 5 |
+| `invalid_response` | unreadable body other than cancellation/deadline, challenge page, or unrecognized/unusable HTML from an HTTP 200 | 5 |
 
 ## 7. `blip read`
 
@@ -264,6 +220,41 @@ blip read <url…>                # 1..N URLs, or - (one URL per line)
 | `--for <query>` | rank sections against the query (BM25 over heading+paragraph chunks); top 3 passages |
 | `--links` | main-content links only (`{text, url}`); navigation and footer excluded |
 | `--allow-private` | permit the §11.3 non-public set (default refused — SSRF guard) |
+| `--proxy URL` | use one SOCKS5 endpoint (§4) |
+| `--proxies FILE` | use the pool's ordered random selection (§4) |
+| `--no-proxy` | use no Blip SOCKS5 proxy for this invocation, regardless of other proxy settings (§4) |
+
+`read` is direct by default. If a pool wins, the ordered selection of §4
+is the invocation's rotation budget, shared across URLs: each fetch uses
+the current endpoint until a qualifying failure advances the pool, and
+later URLs inherit the remaining budget; once it is spent, later URLs run
+on the last selected endpoint. Qualifying failures are search's §6 list
+minus the search-specific classes: a proxy address resolution or
+connection failure; a network failure during SOCKS negotiation, TLS I/O,
+before response headers, or in the transfer of an otherwise successful
+body (only on an identified network interruption); an explicit SOCKS
+CONNECT rejection; a TLS verification failure; and a terminal HTTP error
+status. A local target DNS failure, a destination or redirect refusal (the
+site rule and the private-address guard), an oversized body, an
+unsupported content type or an extraction outcome never rotates, and read
+has no content-level challenge detection; an HTTP status terminates its
+attempt even if its body would also fail to read. A retry repeats only the
+failed hop of the current URL — completed URLs and earlier redirects are
+never replayed, and the redirect count and `Referer` rule are unchanged —
+within the 30 s chain budget, each connection keeping the 5 s connect
+budget clipped to the time remaining. No direct fallback; a single
+`--proxy` and direct modes never retry. An exhausted rotation reports the
+last attempt's existing classification; connection or handshake failure
+exhausting the pool is `unreachable`, and destination refusals retain
+their existing classifications. Each object in the stdout array of a
+proxied invocation, including failed multi-URL entries, carries
+`proxy_url` naming the endpoint selected when that entry completed,
+never rewriting earlier entries, and every object carries
+`proxy_rotations` counting the pool advances during that entry's own fetch
+(0 = none; the invocation total is the sum across entries). `proxy_url`
+is absent on direct reads and is not an exit IP or proof of a successful
+connection. Single-URL failures retain empty stdout and the existing
+stderr error object, which carries no addresses and no new fields.
 
 **The view flags (`--outline`, `--section`, `--for`, `--links`) are mutually
 exclusive.** Any two in one call is exit `2`; an explicitly false view flag
@@ -449,18 +440,9 @@ in `final_url`. The private-address guard runs on every hop against the
 §11.3 set.
 
 **No robots.txt.** `read`'s only requests are the target URL and its
-redirect hops. Read requests (the first hop and every redirect hop) are
-browser-shaped at the header layer for maximum acceptance (user decision
-2026-11-27, reversing §7's earlier honest-UA line): the pinned Chrome UA
-`Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko)
-Chrome/158.0.0.0 Safari/537.36` with `Accept:
-text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8`,
-`Accept-Language: en-US,en;q=0.9`, `Sec-Fetch-Dest: document`,
-`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Site: none`, `Sec-Fetch-User: ?1`
-and `Upgrade-Insecure-Requests: 1`, on a transport with HTTP/2; `Referer`
-same-origin stays as ever. Instance-facing requests — search, doctor, the
-instance readiness poll — keep `User-Agent: blip/<version>` and nothing
-else: blip identifies itself to blip's own destination (§11).
+redirect hops. The first request and every allowed hop use the shared
+Chrome-shaped navigation profile (§11). Only `read` adds a `Referer`, and
+only on same-origin hops under the existing credential-stripping rule.
 
 **Single and multiple URL failures.** After argument validation, a failure
 for a single URL leaves stdout empty and writes the error object to stderr,
@@ -488,425 +470,81 @@ instead of guessing):
 | `blocked_target` | private/refused address without `--allow-private` | 2 |
 | `unsupported_type` | a media type `read` does not extract, led by `application/pdf` and covering images, video and octet-stream; the message names the media type. PDF text extraction is deferred (§13) | 5 |
 
-## 8. `blip doctor`
-
-```
-blip doctor [--probe] [--engines a,b] [--all-engines]
-```
-
-**Default (no engine probes):** report the resolved URL **and its source**
-(`flag|env|state`) and the `instance.json` contents (five keys: `url`,
-`container_id`, `backend`, `version`, `started_at`; no port field). If the
-resolved URL is usable, request `/healthz` to check reachability. There is
-no engine traffic.
-
-**The findings are the payload** (pinned 2026-11-25, DECISIONS): doctor
-writes its single-line JSON diagnosis to stdout, including unreachable
-instances, state problems and failed engines. It reports their severity
-through the exit code, not through a stderr error. Argument errors still
-use the stderr error object with no payload. If no URL resolves and there
-is no state finding, doctor likewise emits no payload and exits `4` with
-the shared `no_url` hint on stderr.
-
-`ok` is `reachable ∧ problems empty ∧ (with --probe) every probed engine
-ok`. Exit: `0` healthy; `4` if an attempted reachability check failed — it
-wins over problems, and the payload carries both; `5` for problems or a
-failed engine otherwise; `2` for argument errors. M15's live acceptance
-budget is ≤ 25 s for a named probe of the five core managed engines below.
-A default probe still checks all seven enabled engines and can exit `5`
-if DuckDuckGo or Brave fails. For comparison, M8's previous 11-engine set
-took 4–9 s in its live measurements (2026-11-27, DECISIONS).
-
-**Problems carry call-level findings, from a closed registry** (pinned
-2026-11-25, DECISIONS): `state.invalid` — the state file exists but
-is unusable (unreadable, malformed, no url, or a url that is not a usable
-http(s) URL — v1's whole definition; container-vs-state checks are M6's);
-the state url's usability is a finding, never a dial gate: the dial
-answers the resolved base whenever that base is usable, and with the
-state url itself as the resolved base an unusable one records no request
-(pinned 2026-11-25, DECISIONS);
-`config.unreadable` — with `--probe`, `/config` is not a usable
-response: non-2xx, undecodable, or without `engines` as a non-null
-array (the probe candidates — the M2 `results`-key precedent, pinned
-2026-11-25 DECISIONS; `version`/`limiter`/`public_instance` decode as
-found), and then `version`/`limiter`/`public_instance`/`engines` are
-omitted; `settings.formats` — the preflight answered 403;
-`search.unavailable` — the preflight failed otherwise: non-2xx, or a
-body unusable as a search response under M2's `results`-key rules —
-the preflight, never the per-engine probe, owns body usability. Unreachable is not a problem entry (`reachable:
-false` carries it) and a failed engine is not a problem entry (`engines[].ok`
-carries it) — but both flip `ok` and the exit. `problems` and `engines` are
-never null: empty arrays.
-
-**`--probe` (online, slower):** `/config` (version, limiter, public_instance,
-engine list) → a `format=json` preflight (`GET /search?q=blip-doctor&format=json`;
-a 403 becomes `problems:[{code:"settings.formats"}]` — it checks the
-*effective* configuration, not the mounted file) → per-engine probes. A
-preflight failure aborts before any engine probe (`engines: []`). Order:
-`/healthz` → `/config` → `--engines` name validation → preflight → probes,
-sequential in `/config` order. Budgets: `/healthz` dial 1 s / total 5 s;
-`/config`, the preflight and each engine probe dial 1 s / total 20 s (the
-constants live in `internal/search`; the caller's context is always
-honoured). Every instance-facing response body caps at 8 MiB — a body
-over the cap is the existing unusable-body finding for its step
-(`config.unreadable` for `/config`, `search.unavailable` for the
-preflight, the engine's `error` for a probe; 2026-11-28, DECISIONS).
-In the JSON payload, `engines[].name` and `engines[].error` echo at most
-their first 500 runes, without a truncation marker. That cap is for display
-only: the full decoded name from `/config` is used for selection, the
-`engines` query value, and exact matching in `unresponsive_engines`.
-Distinct engines can have the same displayed name; the display value is
-not necessarily a valid `--engines` value. There is no total deadline
-across engines: the sequence runs on per-engine budgets, and
-`--all-engines` against a stock instance runs as long as its engine list
-takes — §8's wall-time line describes the managed set only.
-
-**The per-engine probe** is one
-`GET /search?q=blip-doctor&format=json&engines=<name>` — SearXNG's `engines`
-request parameter selects exactly those engines (verified in source,
-`searx/webadapter.py:181-199`; upstream drops unknown names silently, so
-blip validates names against `/config` itself). ok is request-level: a 2xx
-with the engine absent from `unresponsive_engines`. `results` is the raw
-result count, no cap, and **0 results with no unresponsive entry is data,
-not a failure** — the probe query is no ground truth. `error` is the
-unresponsive reason verbatim, else `http <status>` or the transport error;
-`latency_ms` the whole request's wall time.
-
-**Probe-set selection** (pinned 2026-11-25, DECISIONS): candidates are the
-`/config` engine list in order; the default probe set is the enabled ones;
-`--all-engines` probes all; `--engines` selects from the **full** list
-regardless of enabled — the user naming an engine outranks its default. A
-name unknown to `/config` → exit `2` `invalid_flag` naming it, checked
-after `/config` and before any probe request. `--engines`/`--all-engines`
-without `--probe` → exit `2`; both together allowed, the named set wins;
-`--engines` values are trimmed and a blank-after-trim value is
-`invalid_flag`. The trimmed value must match the full decoded name,
-not a displayed prefix.
-
-Output JSON:
-`{ok, url, source, reachable, instance, version, limiter, public_instance,
-problems:[{code, message}], engines:[{name, enabled, ok, results, error,
-latency_ms}]}`. `version`, `limiter`, `public_instance` and `engines` come
-from `/config` and are present only with `--probe`; the payload's `limiter`
-is `/config`'s `limiter.enabled` bool (upstream it is an object). `instance`
-is the state record as read, or null, reported whenever the file is usable,
-whatever resolved the URL; `url` and `source` are null when nothing
-resolved. `version` comes from `/config` verbatim.
-
-**Engine failures are handled statically, not with client-side bookkeeping.**
-SearXNG already suspends engines it can classify; its gaps (engines retried
-every query, engines returning 0 results silently) are reported by
-`doctor --probe`, and the fix is to prune engines in `settings.yml`
-(`use_default_settings: {engines: {remove|keep_only}}`) on an instance you
-run yourself. The managed instance ships a fixed embedded engine set and is
-not user-configurable. M15 keeps seven enabled engines: five core engines
-(`google cse`, `google cse images`, `github`, `stackoverflow`, `mdn`) and
-`duckduckgo` and `brave` for web search. The only DuckDuckGo variant is
-stock `duckduckgo` (`!ddg`), using `https://html.duckduckgo.com/html/`.
-DuckDuckGo and Brave stay enabled regardless of probe or search results.
-`google cse images` is the only image engine. No health.json, no
-`--engine-health`, no hysteresis.
-
-## 9. `blip instance up|down`
-
-```
-blip instance up   [--image TAG]
-blip instance down
-```
-
-nerdctl is the **only managed runtime** (2026-11-27, DECISIONS):
-detection is always `nerdctl` in PATH, there is no `--runtime` flag
-on either command — a passed `--runtime` is an unknown flag under
-§3's ordinary rules. To use another setup, point `--url` at an instance you
-run yourself. M6 shipped Docker and Podman backends; M7 removed them and
-kept nerdctl, the only runtime that passed live checks. Podman's socket
-was off by default, and its settings bind mount was unreadable under
-SELinux (see DECISIONS, 2026-11-27).
-
-`up` is synchronous and single-run. It reuses a healthy instance when the
-selected image ref and settings labels match. A mutable tag moving upstream
-is not a reason to replace a healthy instance.
-
-1. `flock` `instance.lock`.
-2. Detect the runtime (below), read `instance.json`, resolve the container:
-   - no state file, no labelled container → cold start;
-   - no state file but a labelled container exists → exit `5`: `up` never
-     adopts a container whose provenance it cannot verify (run `down`, which
-     sweeps the label, then `up`);
-   - state and container disagree (the recorded backend is not the
-     runtime in effect — 2026-11-28, DECISIONS; recorded backend cannot inspect the
-     recorded id; id resolves to a container without our label; a labelled
-     container is not the recorded id) → exit `5`;
-   - for a **running** recorded container, the recorded URL must exactly
-     equal `http://127.0.0.1:<published-port>` with a valid port (1–65535)
-     and no other components. A disagreement → exit `5` `state_mismatch`
-     identifying the URL disagreement, with empty stdout and no probe,
-     pull, settings change, state repair, or container mutation. A stopped
-     container may report no port; skip the URL comparison and recreate
-     under the same backend, owner and label rules;
-   - state present, container gone, no labelled container → cold start;
-   - labels `com.blip.settings-sha256` or `com.blip.image` differ from the
-     embedded settings or selected ref, or the container is not running
-     or fails readiness → pull the selected ref first, stop, remove, then
-     continue cold start without issuing another pull. There is no
-     `--recreate`. A failed `up` that has already removed the recorded
-     container deletes `instance.json`;
-   - labels match and the canonical endpoint returns a direct `/healthz`
-     2xx → exit `0` and print that canonical URL without pulling or
-     rewriting state or settings. This includes an M16 container created
-     by digest whose selected ref label matches.
-3. Cold start: choose an ephemeral loopback port; provision the embedded
-   settings file at 0644 before create (§10); if not already pulled,
-   pull the selected ref even if it is cached (progress to stderr).
-   Create from that ref with a fresh `SEARXNG_SECRET`, start, and wait
-   for a direct `/healthz` 2xx on the published loopback endpoint. Only
-   then write `instance.json` and print the canonical URL. nerdctl owns
-   image identity and caching: Blip does not resolve digests or create
-   image aliases.
-
-Pull failure is exit `4` `pull_failed`: no URL, no fallback to a cached
-image, and no mutation of an existing container, its settings or its
-state record. The previous dated default differs from `:latest` and is
-replaced on a successful default `up`. To deliberately refresh a healthy
-instance, run `blip instance down` followed by `blip instance up`.
-
-Containers are **single-run**: no restart policy, no `--rm`/AutoRemove
-(nerdctl rootless rejects `-d --rm` anyway). A stopped container is finished;
-it is removed and recreated. Errors are the runtime's own, in the foreground.
-
-`down`: stop (`-t 5`), remove, delete `instance.json`, and always sweep
-labelled containers left by a crashed run; "already gone" is success.
-Down is **best-effort end to end**: every step is attempted, the first
-failure reported once after everything has been tried — one backend
-hiccup never strands the state record or a leftover behind it.
-Exit `0`; `4` no runtime / backend failure.
-
-**Error codes, outputs and pins** (added 2026-11-26, DECISIONS;
-`no_runtime` narrowed 2026-11-27): the
-instance commands speak the §3 stderr object with a closed registry —
-`no_runtime` (exit 4: detection found no nerdctl in PATH; the message
-names nerdctl and suggests `--url`), `pull_failed` (4),
-`start_failed` (4: create or start error, or the readiness ceiling),
-`runtime_error` (4: a backend operation failing mid-flow — list,
-inspect, stop, remove), `adopt_refused` (5), `state_mismatch` (5: every
-state/container disagreement, plus an unreadable, malformed or incomplete
-state file on `up` — blip never silently overwrites a state file it
-cannot read; `down` ignores state readability, deletes the file and
-sweeps by label regardless), `settings_write` (5) — covering any state-home write failure, the
-settings file **or** `instance.json` itself; the message names the
-path. Exit map per §5:
-`up` 0/2/4/5, `down` 0/2/4. stdout on success: `up` prints **only the
-URL line**, `down` prints nothing; stderr: pull progress forwarded
-verbatim, one plain-text line per mutation action, errors the
-single-line JSON object as ever.
-
-Pins, same date (the runtime-flag pins withdrawn 2026-11-27; the lock
-pin revised 2026-11-28): the
-lock is a **blocking** `flock` held by both commands for the whole flow,
-acquired context-aware — no timeout, flock releases on process death, so
-no stale-lock case exists, and a parked `up`/`down` exits promptly when the
-caller's context is cancelled (SIGINT/SIGTERM included; 2026-11-28,
-DECISIONS) — so a second `up` serialises and then
-re-runs the decision table; `--image` takes any non-empty ref and
-an empty one is `invalid_flag` 2. The default is the official
-`docker.io/searxng/searxng:latest`. Default and explicit refs follow the
-same pull-on-create rules. The `com.blip.image` label and state `version`
-retain the selected ref. The stop timeout is
-5 s everywhere (recreate and `down`); the readiness poll goes through
-the egress client with the rule `{127.0.0.1}` (§11.3 — it is a blip
-call) and issues `GET /healthz` at the canonical loopback endpoint.
-Only a direct 2xx is ready; redirects are never followed (even on the
-same origin) and count as failed attempts, not terminal errors.
-The dial timeout is 1 s, the attempt timeout 2 s, the poll interval
-200 ms, and the ceiling 30 s; the caller's context is always honoured.
-On readiness failure after create the new container is stopped and
-removed: a failed start leaves no new container —
-best-effort: the reported failure still wins, the stop/remove is
-attempted even on a wedged path, and a cleanup that itself fails names
-the leftover on stderr after the error object; the detached cleanup
-carries its own deadline (2026-11-28, DECISIONS).
-Doctor is unchanged: container-vs-state checks are `up`'s decision
-table (DECISIONS 2026-11-25 stands).
-
-Runtime detection:
-
-| backend | detection / notes |
-|---|---|
-| nerdctl CLI | `nerdctl` in PATH — see caveats below |
-| none | exit `4`, suggest `--url` |
-
-Detection dials nothing and reads no `DOCKER_HOST`: a docker or podman
-socket on the machine is invisible to blip.
-
-- nerdctl (rootless): allocate the port in Go (`net.Listen("127.0.0.1:0")`,
-  close, retry on bind failure) because rootless auto-allocation is not
-  implemented; no `--rm`; inject settings by read-only **file** bind mount
-  (`nerdctl cp` refuses stopped containers in rootless mode).
-- Mount the settings **file**, never the directory: the entrypoint chowns a
-  bind-mounted config *directory*, which under rootless becomes owned by a
-  subuid the user cannot write. The bind source must be 0644 before create
-  (the container's `searxng` user, uid 977, must read it; it carries no secret).
-
-## 10. Settings provisioning
-
-SearXNG's stock `settings.yml` is ~3500 lines / 353 engines. blip embeds a
-small file that merges over the defaults via `use_default_settings`, its
-engine list pruned by `keep_only` and web engine enablement set by the
-top-level overrides (§8):
-
-```yaml
-use_default_settings:
-  engines:
-    keep_only:
-      - google cse
-      - google cse images
-      - github
-      - stackoverflow
-      - mdn
-      - duckduckgo
-      - brave
-
-engines:
-  - name: duckduckgo
-    disabled: false
-  - name: brave
-    disabled: false
-
-general:
-  instance_name: "blip"
-  # wikipedia, wikidata, openstreetmap refuse to register without this
-  contact_url: "https://example.invalid/contact"
-
-search:
-  formats: [html, json]   # stock is [html] → 403 on format=json
-  autocomplete: ""
-
-server:
-  limiter: false
-  public_instance: false
-  image_proxy: false
-  base_url: false
-
-outgoing:
-  request_timeout: 3.0
-  max_request_timeout: 10.0
-```
-
-`search.formats` has **no** env mapping (`-e SEARXNG_SEARCH_FORMATS=…` still
-yields 403), so a file is unavoidable. `secret_key` does map: the file carries
-no secret and stays byte-identical across installs; `instance up` passes
-`SEARXNG_SECRET=<random>` in the container environment at create time.
-
-The file is owned by blip: written from the embedded bytes when absent or
-when the bytes differ from disk, hand edits overwritten on the next create,
-never parsed by blip (`doctor --probe` checks `format=json` by request, not
-by reading the file). Provision mode 0644 before create even if the bytes
-already match. For matching bytes, change only the mode if needed, without
-rewriting or replacing the file or changing its mtime. Provisioning failure
-is exit 5 `settings_write`, before create. The hash of the embedded bytes is
-stored in the container label `com.blip.settings-sha256`, which `instance up`
-compares **before** the healthy short-circuit. A healthy idempotent `up`
-leaves settings alone; on recreate the order is pull → stop/remove →
-provision → create, so no settings change occurs under the running container.
-
 ## 11. Egress and privacy invariants
 
-1. **One search destination.** No provider registry, no `auto`, no keyless
-   defaults, no multi-backend search. The only search host is the configured
-   instance.
-2. **Errors are terminal.** Unreachable or misconfigured → exit 4/5, never a
-   reroute.
-3. **Verifiable, not documented.** Every call gets a client from
-   `internal/egress` whose `DialContext` rejects any host outside the rule
-   for that call: the instance's host for `search`; for `read`, the hosts the
-   caller named plus redirect hops within their registrable domains. The
-   transport is built with `Proxy: nil` — the proxy environment must not add
-   an egress destination. A test asserts no request dials outside its rule.
-   `search` never follows redirects; §6 defines how it classifies them.
-   `read` refuses non-public addresses unless `--allow-private` is set
-   (2026-11-28, DECISIONS: the refused set is loopback,
-   RFC1918/ULA, link-local, and everything that is not global unicast or
-   sits in an IANA special-purpose block — CGNAT 100.64/10 (cloud metadata
-   lives inside it), benchmarking 198.18/15, 192.0.0.0/24, 192.88.99.0/24,
-   240/4 with broadcast, all multicast; IPv4-mapped addresses unmapped
-   before the check; `--allow-private` permits exactly that set).
-4. **No telemetry, no phone-home, no update checks.**
-5. **`blip doctor` names the destination** in its JSON output, so an agent
-   can verify where its query went.
-6. **Reads are direct.** `blip read` connects to the target site from the
-   user's machine, no instance in front of it; no cookies; `Referer` only on
-   same-origin hops; nothing fetched that the caller did not name, save an
-   in-domain redirect hop.
-7. **Nothing is recorded.** The only files blip creates are `instance.json`,
-   `settings.yml` and the lock file
-   `$XDG_RUNTIME_DIR/blip/instance.lock` (plus its directory; 2026-11-28,
-   DECISIONS) — the first two only via `instance up`, none holding query
-   data.
+1. The only `search` origin is `https://lite.duckduckgo.com` on port 443;
+   no redirects. The connection is direct or tunneled through one explicit
+   SOCKS5 endpoint — or, when a pool wins, through its ordered selection of
+   at most four distinct endpoints (§4), every attempt applying this
+   invariant in full: the origin resolved locally, non-public §11.3
+   destinations refused, only checked IP literals to SOCKS even with
+   `socks5h://`, the original hostname kept for HTTP Host and TLS
+   verification. The proxy, if configured, may itself be private. DNS,
+   proxy connection and negotiation fit within the connect and total
+   request budgets. A destination or security-policy refusal is terminal
+   for the whole invocation: no later endpoint is used to pursue it; only
+   §6's qualifying failures advance a winning pool, and a single-proxy or
+   direct route never retries and never falls back to direct. DuckDuckGo
+   sees the query and the direct or proxy egress IP of each attempt; blip
+   does not anonymize search.
+2. `read` contacts the caller's named targets and same-site redirect hops
+   allowed by §7. Ambient proxy environment variables cannot add a
+   destination. The optional SOCKS5 proxy is separately authorized by the
+   caller and can itself be private. Resolve each destination locally
+   (including with `socks5h://`), enforce the destination rules, then pass
+   only checked IP literals to the proxy. Keep the original hostname for
+   HTTP Host and TLS verification. DNS and SOCKS negotiation remain within
+   the connect and chain budgets. No direct fallback; a winning pool may
+   advance on §7's qualifying failures while local policy refusals stay
+   terminal. No cookies, and `Referer` only on same-origin hops.
+3. The destination check refuses non-global-unicast addresses (including
+   loopback, link-local and multicast), RFC1918/ULA private addresses, and
+   the pinned special-purpose ranges: CGNAT `100.64.0.0/10`, benchmarking `198.18.0.0/15`,
+   `192.0.0.0/24`, `192.88.99.0/24`, and `240.0.0.0/4`. IPv4-mapped
+   addresses are unmapped before the check. Only `read --allow-private`
+   bypasses this address check; it does not bypass the read site rule.
+4. No telemetry, update checks, query logs, or application state files.
 
-**Fingerprint** (2026-11-27, DECISIONS): read requests are Chrome-shaped
-at the header layer and nothing blip-specific remains on the wire (§7);
-below it the TLS and h2 fingerprints are Go's own — classifiable as a
-non-browser client, never as blip. `Accept-Encoding` stays Go's own
-`gzip`: advertise only what is decoded. Composite fake-browser walls exist
-— discord.com, measured 2026-11-27: the honest blip UA passes (200), the
-Chrome-claimed header set is refused (403, deterministic over three runs),
-and uTLS does not unblock it because the tell is the h2 layer — and they
-sit at the browser boundary §7 already draws: closing h2 means replacing
-`net/http` (§12's explicit rejection) and still leaves cookies,
-subresources and h3. No corpus site gates on the TLS ClientHello (probe:
-8 sites × three request shapes — today's blip, the §7 header set over
-Go's TLS, uTLS's Chrome ClientHello); mimicry is deferred (§13).
+**Shared navigation profile.** Both commands use one GET builder with the
+existing read header set:
 
-Honest ceiling: SearXNG hides *who*, not *what* — engines still receive the
-query from the instance's IP. Query-level privacy needs own-index engines; a
-documented trade, not a default.
+```http
+User-Agent: Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36
+Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8
+Accept-Language: en-US,en;q=0.9
+Sec-Fetch-Dest: document
+Sec-Fetch-Mode: navigate
+Sec-Fetch-Site: none
+Sec-Fetch-User: ?1
+Upgrade-Insecure-Requests: 1
+```
+
+The shared transport negotiates HTTP/2 over TLS when the server supports
+it, directly or through the SOCKS tunnel. Go controls compression (its own
+gzip support), TLS and HTTP/2 framing. The profile resembles a Chrome
+navigation at the header layer; it does not reproduce Chrome's wire
+fingerprint, run scripts, add cookies, fetch assets, or change presentation
+on an upstream refusal.
 
 ## 12. Dependencies
 
-Ground rules: stdlib first; no HTTP client library, framework, logger or
-retry library (`net/http`, `log/slog`, explicit budgets); anything parsing
-attacker-controlled HTML gets a mature library. Builds are `CGO_ENABLED=0`,
-no `vendor/` — `go.sum` is the integrity record. Linked module floor: Go
-1.26 toolchain.
+Use `net/http` and explicit bounds, with no HTTP framework or retry library.
+Builds are `CGO_ENABLED=0` with no vendoring; `go.mod` declares the toolchain
+floor and `go.sum` records module integrity.
 
-Direct modules:
+| module | why |
+|---|---|
+| `golang.org/x/net` | HTML parsing and charset decoding; IDNA and public suffix rules for read egress |
+| `codeberg.org/readeck/go-readability/v2` | main-content extraction for reads |
+| `github.com/JohannesKaufmann/html-to-markdown/v2` | render read content as Markdown |
+| `github.com/spf13/pflag` | flags after positionals and repeatable read sections |
 
-| module | packages imported | why |
-|---|---|---|
-| `golang.org/x/net` | `html`, `html/charset`, `idna`, `publicsuffix` | HTML5 parser/DOM for every read view; charset decoding; IDNA host normalisation for the allowlist; eTLD+1 for the redirect policy |
-| `codeberg.org/readeck/go-readability/v2` | root | main-content extraction; `Article.Node` is the document model (the go-shiori fork is deprecated upstream) |
-| `github.com/JohannesKaufmann/html-to-markdown/v2` | root, converter, plugins | HTML → markdown, incl. `ConvertNode` for section subtrees |
-| `github.com/spf13/pflag` | `pflag` | flags after positionals, repeatable `--section`, `-n`/`--limit` pairs |
-| `github.com/gofrs/flock` | `flock` | crash-safe `instance.lock`, Unix and Windows |
-
-Rejected, with reasons: Docker client libraries (19–21 modules incl.
-OpenTelemetry for eight endpoints — and since 2026-11-27 there is no
-Engine API client at all, §9's nerdctl-only decision);
-cobra/kong/urfave (pflag plus ~30 lines of dispatch suffice); goquery (neither
-extraction library imports it); bbolt (no cache); robotstxt (robots.txt not
-consulted); yaml libraries (settings are embedded and written, never
-parsed); `x/term` (stdlib `ModeCharDevice` suffices); testify (stdlib
-testing).
-
-Known dependency risks: `x/net/html` has no node limit — the 5 MiB body cap
-does not bound DOM size, so hostile-page handling pre-scans with
-`html.NewTokenizer` and bails on a start-tag count; `go-shiori/dom` (via
-readability) is the least-maintained piece, a pure transform over
-`x/net/html`, and blip avoids its chardet path by pre-decoding with
-`charset.NewReader`.
+`x/net/html` has no DOM node size limit. The read pipeline pre-scans with
+`html.NewTokenizer` to enforce the start-tag guard in §7 before building a
+DOM. See [PLAN.md](PLAN.md#open-issues) for the tracked IDNA advisory.
 
 ## 13. Deferred
 
-| deferred | why |
-|---|---|
-| `mcp serve` | cheap once the CLI contract is stable; adds a protocol dependency |
-| `search --read-top N` | fan-out reads; `--urls \| blip read` covers it |
-| `completion` | human convenience |
-| `config set` | env + `instance.json` suffice; a fourth source is not worth it |
-| page cache | the only win is a repeat `--outline`→`--section` fetch; revisit with a measured repeat-read rate |
-| engine health tracking / scheduled probing | static pruning (§8) gets the win without client state |
-| auto-start / idle-stop of the container | needs a long-lived owner (IPC, spawn races, adoption, timers); `instance up` is explicit instead |
-| persistent browser navigation | needs an owner process; per-invocation read covers most flows |
-| Windows instance management | untested there; Linux-only in v1 |
-| PDF text extraction | v1 refuses `application/pdf` `unsupported_type` (§7); the fork to settle when taken: poppler `pdftotext` via os/exec (§9's nerdctl is the precedent) vs a pure-Go extractor, weaker on real papers |
-| TLS ClientHello mimicry | uTLS Chrome preset for reads; deferred until a measured corpus site gates on it — none does (2026-11-27, 8-site probe); the h2 layer it does not close needs a `net/http` replacement, which §12 rejects |
+Browser navigation, PDF text extraction, caching, completion and other
+interfaces are outside M23. Search does not fetch articles; use `read`
+explicitly on chosen links.

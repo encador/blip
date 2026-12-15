@@ -1,9 +1,5 @@
 // The read command (DESIGN §7): multi-URL fetch, extraction and the
 // array-always payload.
-//
-// read is direct egress: it names its own targets, never resolves an
-// instance URL and never looks at config. The global --url flag is
-// validated like every command's and then ignored.
 package cli
 
 import (
@@ -35,20 +31,27 @@ const (
 )
 
 // readFailure is the payload entry of a failed URL in a multi-URL run: the
-// named URL and the error object, with no content keys.
+// named URL and the error object, with no content keys, plus the entry's
+// debug routing fields.
 type readFailure struct {
-	URL   string    `json:"url"`
-	Error errorBody `json:"error"`
+	URL            string    `json:"url"`
+	Error          errorBody `json:"error"`
+	ProxyURL       string    `json:"proxy_url,omitempty"`
+	ProxyRotations int       `json:"proxy_rotations"`
 }
 
-// runRead is the read command. Global flags may appear before or after
-// the command word; read never resolves an instance URL (direct
-// egress).
-func runRead(ctx context.Context, args []string, globalURL string, globalURLSet bool, stdout, stderr io.Writer) int {
+// readSuccess is the payload entry of a successful URL: the extracted
+// document plus the always-present rotation count. The document already
+// carries proxy_url when the invocation is proxied (DESIGN §7).
+type readSuccess struct {
+	*read.Document
+	ProxyRotations int `json:"proxy_rotations"`
+}
+
+func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := pflag.NewFlagSet("read", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.SortFlags = false
-	url := fs.String("url", "", "instance URL (unused by read; validated only)")
 	help := fs.Bool("help", false, "show help")
 	maxChars := fs.Int("max-chars", 20000, "output cap in characters")
 	allowPrivate := fs.Bool("allow-private", false, "permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)")
@@ -56,25 +59,14 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 	sections := fs.StringArray("section", nil, "one section by id or heading text; repeatable")
 	forQuery := fs.String("for", "", "rank passages against the query")
 	links := fs.Bool("links", false, "main-content links only")
+	resolveProxy := proxyFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 
-	// --help is always text and wins over a bad --url. --version is
-	// top-level only, so a per-command --version is pflag's unknown-flag
-	// error, exit 2 invalid_flag.
 	if *help {
 		fmt.Fprint(stdout, helpRead)
 		return exitOK
-	}
-
-	// A post-word --url replaces the one parsed before the command word.
-	flagURL, flagURLSet := globalURL, globalURLSet
-	if fs.Changed("url") {
-		flagURL, flagURLSet = *url, true
-	}
-	if !checkURLFlag(stderr, flagURL, flagURLSet) {
-		return exitError
 	}
 
 	// 0 is the package default (Extract's own 20000); a negative cap has
@@ -90,14 +82,18 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 		return fail(stderr, codeInvalidFlag, viewMsg)
 	}
 
+	// One ordered route and one site rule are shared across the invocation.
+	route, err := resolveProxy()
+	if err != nil {
+		return fail(stderr, codeInvalidFlag, err.Error())
+	}
+
 	urls, usageMsg := readNamedURLs(fs.Args())
 	if usageMsg != "" {
 		return fail(stderr, codeInvalidFlag, usageMsg)
 	}
 
-	// One fetcher per invocation, built from every named URL: the call's
-	// site rule is the set of sites it was asked for.
-	fetcher, err := read.NewFetcher(*allowPrivate, urls...)
+	fetcher, err := read.NewFetcherWithProxy(*allowPrivate, route, urls...)
 	if err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
@@ -113,19 +109,22 @@ func runRead(ctx context.Context, args []string, globalURL string, globalURLSet 
 		// payload (DESIGN §7): the stripped URL is what the caller named,
 		// and no userinfo reaches stdout, stderr or the Referer.
 		named := read.StripUserinfo(raw)
-		doc, rerr := readOne(ctx, fetcher, named, view, *maxChars)
+		doc, fr, rerr := readOne(ctx, fetcher, named, view, *maxChars)
 		if rerr != nil {
 			if single {
 				return failAs(stderr, readExitCode(rerr.Code), rerr.Code, rerr.Message)
 			}
 			entries = append(entries, readFailure{
-				URL:   named,
-				Error: errorBody{Code: rerr.Code, Message: rerr.Message},
+				URL:            named,
+				Error:          errorBody{Code: rerr.Code, Message: rerr.Message},
+				ProxyURL:       fr.ProxyURL,
+				ProxyRotations: fr.Rotations,
 			})
 			continue
 		}
 		produced++
-		entries = append(entries, doc)
+		doc.ProxyURL = fr.ProxyURL
+		entries = append(entries, readSuccess{Document: doc, ProxyRotations: fr.Rotations})
 	}
 
 	payload, merr := json.Marshal(entries)
@@ -231,17 +230,18 @@ func readNamedURLs(args []string) (urls []string, usageMsg string) {
 
 // readOne fetches one URL and extracts it under the invocation's view; the
 // failure is the read library's taxonomy error, or an unreachable one for an
-// error outside it.
-func readOne(ctx context.Context, fetcher *read.Fetcher, named string, view read.View, maxChars int) (*read.Document, *read.Error) {
+// error outside it. The returned result carries the entry's route metadata
+// on success and failure alike.
+func readOne(ctx context.Context, fetcher *read.Fetcher, named string, view read.View, maxChars int) (*read.Document, *read.FetchResult, *read.Error) {
 	fr, err := fetcher.Fetch(ctx, named)
 	if err != nil {
-		return nil, readError(err)
+		return nil, fr, readError(err)
 	}
 	doc, err := read.ExtractView(named, fr, view, maxChars)
 	if err != nil {
-		return nil, readError(err)
+		return nil, fr, readError(err)
 	}
-	return doc, nil
+	return doc, fr, nil
 }
 
 // readError renders a fetch or extraction failure as the read taxonomy

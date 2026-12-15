@@ -2,25 +2,16 @@ package egress
 
 import (
 	"context"
-	"fmt"
-	"net"
 	"net/http"
 	"strings"
-	"time"
 
 	"golang.org/x/net/idna"
-
-	"github.com/encador/blip/internal/build"
 )
 
-// Rule is the host allowlist for one call: the instance's host for search;
-// the hosts the caller named (plus in-domain redirect hops) for read.
+// Rule is read's host allowlist: exact hosts and the registrable domains
+// derived by SiteRule from the caller's named URLs.
 type Rule struct {
-	Hosts []string
-	// domains holds the derived registrable domains (eTLD+1) of the name
-	// hosts a read call named. SiteRule is its only filler; an empty set
-	// leaves Allows with its exact-host behaviour, so a Rule built from
-	// Hosts alone (search) is unchanged.
+	Hosts   []string
 	domains []string
 }
 
@@ -70,68 +61,7 @@ func (r Rule) Allows(host string) bool {
 	return false
 }
 
-// New returns an http.Client whose dialer connects only to hosts the rule
-// allows, and whose transport ignores the proxy environment.
-func New(hosts ...string) *http.Client {
-	rule := Rule{Hosts: append([]string(nil), hosts...)}
-	dialer := &net.Dialer{}
-	transport := &http.Transport{
-		// No proxy: HTTP(S)_PROXY must not divert or break a request.
-		Proxy: nil,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("egress: bad dial address %q: %w", addr, err)
-			}
-			if !rule.Allows(host) {
-				return nil, fmt.Errorf("egress: host %q is outside the rule", host)
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
-		},
-	}
-	return &http.Client{Transport: transport}
-}
-
-// NewWithTimeout is New with the connect timeout dial and the overall
-// per-request timeout total (DESIGN §6: dial 1 s, whole call 30 s). The
-// rule, the proxy refusal and the dialer check are the same as New's; New
-// itself is unchanged.
-func NewWithTimeout(dial, total time.Duration, hosts ...string) *http.Client {
-	rule := Rule{Hosts: append([]string(nil), hosts...)}
-	dialer := &net.Dialer{Timeout: dial}
-	transport := &http.Transport{
-		// No proxy: HTTP(S)_PROXY must not divert or break a request.
-		Proxy: nil,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("egress: bad dial address %q: %w", addr, err)
-			}
-			if !rule.Allows(host) {
-				return nil, fmt.Errorf("egress: host %q is outside the rule", host)
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
-		},
-	}
-	return &http.Client{Transport: transport, Timeout: total}
-}
-
-// NewRequest builds a request that carries blip's User-Agent
-// ("blip/<version>"). It is the instance-facing builder: search, doctor
-// and the instance readiness poll identify blip to blip's own destination
-// (DESIGN §7, §11). Reads use NewBrowserRequest instead.
-func NewRequest(ctx context.Context, method, rawURL string) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "blip/"+build.Version)
-	return req, nil
-}
-
-// browserHeaders is the DESIGN §7 pinned request shape reads carry on the
-// wire: the Chrome UA and the accept/sec-fetch set, so a read is
-// browser-shaped at the header layer (DECISIONS 2026-11-27).
+// browserHeaders is the shared Chrome navigation profile (DESIGN §11).
 // Accept-Encoding is deliberately absent: Go's transport advertises its own
 // gzip, and blip advertises only what it decodes (DESIGN §11).
 var browserHeaders = [][2]string{
@@ -145,9 +75,8 @@ var browserHeaders = [][2]string{
 	{"Upgrade-Insecure-Requests", "1"},
 }
 
-// NewBrowserRequest builds the GET request a read issues: the pinned
-// browser header set and no blip UA (DESIGN §7, §11). Referer is not part
-// of the set — same-origin only is the fetch loop's decision, set per hop.
+// NewBrowserRequest builds a GET with the pinned navigation headers.
+// Referer is not part of the set; read alone adds it on same-origin hops.
 func NewBrowserRequest(ctx context.Context, rawURL string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
