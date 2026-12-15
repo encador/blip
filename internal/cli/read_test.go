@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
@@ -923,7 +924,7 @@ func TestReadHelpIsItsOwnSection(t *testing.T) {
 // Cases pinned by review 0060 (task 3 triage).
 
 func TestReadMalformedInMultiFailsWholeCall(t *testing.T) {
-	good := readPage(t, readBodyPage)
+	good, hits := readCountingPage(t, "text/html; charset=utf-8", readBodyPage)
 
 	var out, errb bytes.Buffer
 	code := runCLI(t, &out, &errb, "read", "--allow-private", good, "not a url")
@@ -932,6 +933,9 @@ func TestReadMalformedInMultiFailsWholeCall(t *testing.T) {
 	}
 	if out.Len() != 0 {
 		t.Fatalf("a bad-argument call writes nothing to stdout, got %q", out.String())
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("every named URL must be validated before any request, got %d origin hits", hits.Load())
 	}
 	errCode, _ := decodeErr(t, strings.TrimSpace(errb.String()))
 	if errCode != "invalid_flag" {
@@ -2304,6 +2308,89 @@ func TestReadStripsUserinfoCutsAtLastAt(t *testing.T) {
 	}
 }
 
+func TestReadNamedCredentialsPositionalAndStdin(t *testing.T) {
+	type seen struct{ path, auth, referer string }
+	for _, tc := range []struct {
+		name  string
+		stdin bool
+	}{
+		{name: "positional"},
+		{name: "stdin", stdin: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var reqs []seen
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				reqs = append(reqs, seen{r.URL.Path, r.Header.Get("Authorization"), r.Referer()})
+				mu.Unlock()
+				switch r.URL.Path {
+				case "/start":
+					http.Redirect(w, r, "/next", http.StatusFound)
+				case "/next":
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					fmt.Fprint(w, readBodyPage)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			raw := strings.Replace(srv.URL, "http://", "http://user:sekret@", 1) + "/start"
+			wantURL := srv.URL + "/start"
+			wantFinal := srv.URL + "/next"
+			var out, errb bytes.Buffer
+			var code int
+			if tc.stdin {
+				stdinOf(t, raw+"\n")
+				code = runCLI(t, &out, &errb, "read", "--allow-private", "--no-proxy", "-")
+			} else {
+				code = runCLI(t, &out, &errb, "read", "--allow-private", "--no-proxy", raw)
+			}
+			if code != 0 {
+				t.Fatalf("read credentialed %s: exit code %d, want 0; stderr %q", tc.name, code, errb.String())
+			}
+			if errb.Len() != 0 {
+				t.Fatalf("credentialed %s stderr %q, want empty", tc.name, errb.String())
+			}
+			if strings.Count(out.String(), "\n") != 1 || !strings.HasSuffix(out.String(), "\n") {
+				t.Fatalf("credentialed %s stdout %q, want one single-line JSON array", tc.name, out.String())
+			}
+			if strings.Contains(out.String(), "sekret") {
+				t.Fatalf("stdout must not carry credentials: %q", out.String())
+			}
+			arr := decodeReadArray(t, out.String())
+			if len(arr) != 1 {
+				t.Fatalf("credentialed %s yielded %d entries, want 1", tc.name, len(arr))
+			}
+			wantReadKeys(t, "credentialed "+tc.name, arr[0], readSuccessKeys("content", "chars")...)
+			if arr[0]["url"] != wantURL {
+				t.Fatalf("url %v, want the redacted named URL %q", arr[0]["url"], wantURL)
+			}
+			if arr[0]["final_url"] != wantFinal {
+				t.Fatalf("final_url %v, want the redacted redirect target %q", arr[0]["final_url"], wantFinal)
+			}
+			if content, _ := arr[0]["content"].(string); !strings.Contains(content, "## Service") {
+				t.Fatalf("content %q, want the extracted page", content)
+			}
+
+			mu.Lock()
+			got := append([]seen(nil), reqs...)
+			mu.Unlock()
+			if len(got) != 2 {
+				t.Fatalf("origin requests %+v, want /start then /next", got)
+			}
+			wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("user:sekret"))
+			if got[0].path != "/start" || got[0].auth != wantAuth || got[0].referer != "" {
+				t.Fatalf("named hop = %+v, want Basic auth on /start with no Referer", got[0])
+			}
+			if got[1].path != "/next" || got[1].auth != "" || got[1].referer != wantURL {
+				t.Fatalf("relative hop = %+v, want no Authorization and exact Referer %q", got[1], wantURL)
+			}
+		})
+	}
+}
+
 // Cases pinned by job 0270 for the M9 task 6 diff (DESIGN §6–§7,
 // 2026-11-28): read's stdin cap and the bounded `--for` no_match echo.
 
@@ -2526,9 +2613,44 @@ func TestReadHelpContent(t *testing.T) {
 		{
 			name: "redirects",
 			args: args,
-			want: []string{"registrable", "redirect", "silent"},
+			want: []string{"redirect", "redirect_blocked"},
 			wantAny: [][]string{
-				{"5 hops", "five hops", "≤ 5", "<= 5", "max 5", "at most 5"},
+				{"five redirects per URL", "5 redirects per URL"},
+			},
+			regexps: []string{
+				`(?i)redirects?[^.]{0,70}(cross[- ]?(sites?|hosts?)|across[^.]{0,30}(sites?|hosts?)|any[^.]{0,30}(site|host)|not limited to)`,
+				`(?i)(five|5)[- ]redirects? per URL[^.]{0,80}(across[^.]{0,40}retr|retr[^.]{0,40}across)`,
+			},
+		},
+		{
+			name: "redirect safety rules",
+			args: args,
+			want: []string{"redirect_blocked"},
+			wantAny: [][]string{
+				{"guard", "private-address", "private address", "address guard"},
+				{"downgrade", "https→http", "https->http", "https to http"},
+				{"every destination", "every hop", "each hop", "each destination", "all destinations", "redirect hops", "every redirect"},
+				{"non-http", "non-http(s)", "http or https", "http(s) only", "http(s) URLs", "http(s) target"},
+			},
+		},
+		{
+			name: "final_url",
+			args: args,
+			want: []string{"final_url"},
+			regexps: []string{
+				`(?i)final_url[^.]{0,100}((resulting|final|reached) URL|URL (reached|resulting|final))`,
+				`(?i)final_url[^.]{0,100}((without|no|free of|stripped of) userinfo|userinfo (removed|stripped|redacted|omitted))`,
+			},
+		},
+		{
+			name: "credentials and plain HTTP",
+			args: args,
+			want: []string{"credentials"},
+			regexps: []string{
+				`(?i)\b(Basic|Authorization)\b`,
+				`(?i)credentials?[^.]{0,80}(own|their|its|that)[^.]{0,30}request`,
+				`(?i)(not|never) (forwarded|passed|sent)[^.]{0,60}(later|subsequent|next|redirect) hops?`,
+				`(?i)(unencrypted|cleartext)[^.]{0,60}plain ?HTTP|plain ?HTTP[^.]{0,60}(unencrypted|cleartext)`,
 			},
 		},
 		{
@@ -2567,7 +2689,7 @@ func TestReadHelpRemovesRankingAndDescribesViews(t *testing.T) {
 }
 
 // Case 3 of job 0299's contract, frozen by job 0301: read's exit-5 line names
-// its DESIGN §7 causes — a refused cross-site redirect (redirect_blocked), an
+// its DESIGN §7 causes — a refused redirect (redirect_blocked), an
 // unsupported media type led by PDFs (unsupported_type: the 2026-11-27
 // DECISIONS row makes every PDF exit 5), a body over the internal cap
 // (too_large), and a non-2xx final status (http_error). The case's other half,
@@ -2585,7 +2707,7 @@ func TestReadHelpExitFiveNamesItsDesignCauses(t *testing.T) {
 		name    string
 		markers []string
 	}{
-		{name: "a refused cross-site redirect (redirect_blocked)", markers: []string{"redirect_blocked", "redirect"}},
+		{name: "a refused redirect (redirect_blocked)", markers: []string{"redirect_blocked", "redirect"}},
 		{name: "an unsupported media type (unsupported_type)", markers: []string{"unsupported_type", "unsupported media type", "unsupported type"}},
 		{name: "a body over the internal cap (too_large)", markers: []string{"too_large", "too large", "cap"}},
 		{name: "a non-2xx final status (http_error)", markers: []string{"http_error", "non-2xx", "status"}},
@@ -3021,7 +3143,7 @@ func TestReadProxyPoolUsesOneEndpoint(t *testing.T) {
 	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		if r.URL.Path == "/blocked" {
-			http.Redirect(w, r, "http://192.0.2.9/elsewhere", http.StatusFound)
+			http.Redirect(w, r, "ftp://192.0.2.9/elsewhere", http.StatusFound)
 			return
 		}
 		w.Header().Set("Connection", "close") // Force an independent dial for the second URL.
@@ -3105,17 +3227,59 @@ func TestReadProxyDestinationGuard(t *testing.T) {
 	}
 }
 
+func TestReadProxyFollowsCrossSiteRedirect(t *testing.T) {
+	clearReadProxyEnv(t)
+	var hits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/done" {
+			http.NotFound(w, r)
+			return
+		}
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, readBodyPage)
+	}))
+	defer target.Close()
+	targetPort := readPort(t, target)
+	// 127.0.0.2 is a different site from the named 127.0.0.1 origin;
+	// the proxy fixture tunnels its port to the 127.0.0.1 target server.
+	location := "http://127.0.0.2:" + targetPort + "/done"
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, location, http.StatusFound)
+	}))
+	defer origin.Close()
+	p := newReadSOCKS(t, "", readPort(t, origin), targetPort)
+	out, errOut := runReadProxy(t, 0, "--allow-private", "--proxy", p.endpoint, origin.URL)
+	if errOut != "" {
+		t.Fatalf("cross-site redirect through proxy stderr %q, want empty", errOut)
+	}
+	arr := decodeReadArray(t, out)
+	if len(arr) != 1 || arr[0]["url"] != origin.URL || arr[0]["final_url"] != location || hits.Load() != 1 {
+		t.Fatalf("cross-site redirect through proxy: %s (hits %d)", out, hits.Load())
+	}
+	if content, _ := arr[0]["content"].(string); !strings.Contains(content, "## Service") {
+		t.Fatalf("content %q, want the extracted target page", content)
+	}
+	wantConnects := origin.Listener.Addr().String() + ",127.0.0.2:" + targetPort
+	if strings.Join(p.connects(), ",") != wantConnects {
+		t.Fatalf("SOCKS CONNECTs %v, want %s", p.connects(), wantConnects)
+	}
+}
+
 func TestReadProxyForbiddenRedirect(t *testing.T) {
 	clearReadProxyEnv(t)
 	var hits atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
 	defer target.Close()
-	location := "http://localhost:" + readPort(t, target)
+	targetPort := readPort(t, target)
+	// A non-http(s) Location is still a genuine refusal after the site
+	// allowlist is retired, so it must be refused before any routing.
+	location := "ftp://127.0.0.2:" + targetPort + "/x"
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, location, http.StatusFound)
 	}))
 	defer origin.Close()
-	p := newReadSOCKS(t, "", readPort(t, origin), readPort(t, target))
+	p := newReadSOCKS(t, "", readPort(t, origin), targetPort)
 	out, errOut := runReadProxy(t, 5, "--allow-private", "--proxy", p.endpoint, origin.URL)
 	msg := wantReadProxyError(t, out, errOut, "redirect_blocked")
 	if !strings.Contains(msg, location) || strings.Join(p.connects(), ",") != origin.Listener.Addr().String() || hits.Load() != 0 {
@@ -3581,7 +3745,7 @@ func TestReadPoolEntryRoutingFields(t *testing.T) {
 				return
 			}
 		case "/blocked":
-			http.Redirect(w, r, "http://192.0.2.9:80/elsewhere", http.StatusFound)
+			http.Redirect(w, r, "ftp://192.0.2.9/x", http.StatusFound)
 			return
 		}
 		fmt.Fprint(w, readBodyPage)

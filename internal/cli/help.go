@@ -136,9 +136,21 @@ advances during its own fetch, so the invocation total is the sum across
 entries. Direct entries omit proxy_url. Both fields are debug routing,
 not an exit IP or proof of a connection.
 
-Redirects are followed only within the named site's registrable domain, at
-most 5 hops; a refused hop is error.code redirect_blocked naming the target,
-so no silent destination change ever happens.
+Redirects follow cross-site HTTP(S) targets, with one flat limit of five
+redirects per URL across retries. Every destination is validated by the
+address guard (non-public targets are refused unless --allow-private); a
+private-address refusal is error.code blocked_target. A hop is refused
+before any request as error.code redirect_blocked when its Location is
+invalid or unusable, its target is non-HTTP(S), it downgrades HTTPS to
+HTTP, or it would be the sixth hop; the refused target is named when it
+can be rendered. A redirect status without a Location is http_error. HTTPS
+upgrades are allowed, with normal TLS verification and no bypass. The
+Referer header is sent on same-origin hops only, without userinfo.
+final_url is the URL reached after redirects, with userinfo stripped; URL
+fields and diagnostics also omit userinfo. URL credentials are sent as
+Basic Authorization on their own request only and are never forwarded to
+later redirect hops; a Location with its own userinfo authenticates that
+hop only and survives retries. Credentials on plain HTTP are unencrypted.
 
 Bounding output:
   Bound every call with --max-chars; never pipe blip through head or wc: one

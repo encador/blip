@@ -1,7 +1,7 @@
 // Package read is blip's one-shot page fetch and extraction (DESIGN §7).
 //
 // This file is the fetch engine: one GET per URL, manual redirects under
-// the call's site rule, the private-address guard and the 5 MiB body cap.
+// the hop policy, the private-address guard and the 5 MiB body cap.
 package read
 
 import (
@@ -72,13 +72,12 @@ type FetchResult struct {
 	Rotations   int
 }
 
-// Fetcher applies one call's egress rule: the sites of every URL the
-// caller named, plus redirect hops within those sites. It is built once
-// per `read` invocation and carries that invocation's ordered route: the
-// current endpoint serves every hop until a qualifying failure advances
-// the pool (DESIGN §7).
+// Fetcher applies one call's hop policy: the private-address guard, the
+// redirect refusals and the body cap. It is built once per `read`
+// invocation and carries that invocation's ordered route: the current
+// endpoint serves every hop until a qualifying failure advances the pool
+// (DESIGN §7).
 type Fetcher struct {
-	rule           egress.Rule
 	client         *http.Client
 	transports     []http.RoundTripper
 	connTransports []*http.Transport
@@ -107,22 +106,20 @@ func NewFetcherWithTLSRoot(rootCAs *x509.CertPool, allowPrivate bool, namedURLs 
 	return newFetcher(rootCAs, allowPrivate, nil, namedURLs)
 }
 
-// newFetcher parses the named URLs, derives the call's site rule from their
-// hosts and builds the ordered route every fetch of the call shares.
+// newFetcher validates the named URLs and builds the ordered route every
+// fetch of the call shares. Read imposes no host allowlist: its authority
+// callback permits every destination and the address guard and hop policy
+// decide what may be reached.
 func newFetcher(rootCAs *x509.CertPool, allowPrivate bool, route []string, namedURLs []string) (*Fetcher, error) {
-	hosts := make([]string, 0, len(namedURLs))
 	for i, raw := range namedURLs {
-		u, err := parseHTTPURL(raw)
-		if err != nil {
+		if _, err := parseHTTPURL(raw); err != nil {
 			// The raw input may carry credentials, so the error names
 			// the argument by position and the reason, nothing more.
 			return nil, fmt.Errorf("read: named URL %d is not a usable http(s) URL", i+1)
 		}
-		hosts = append(hosts, u.Hostname())
 	}
 
-	rule := egress.SiteRule(hosts...)
-	allows := func(host, _ string) bool { return rule.Allows(host) }
+	allows := func(string, string) bool { return true }
 	transports := make([]http.RoundTripper, 0, max(len(route), 1))
 	connTransports := make([]*http.Transport, 0, max(len(route), 1))
 	endpoints := make([]string, 0, max(len(route), 1))
@@ -157,7 +154,7 @@ func newFetcher(rootCAs *x509.CertPool, allowPrivate bool, route []string, named
 		// Fetch follows redirects manually under the per-hop policy.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return &Fetcher{rule: rule, client: client, transports: transports, connTransports: connTransports, endpoints: endpoints}, nil
+	return &Fetcher{client: client, transports: transports, connTransports: connTransports, endpoints: endpoints}, nil
 }
 
 // parseHTTPURL accepts only a parseable http(s) URL with a host.
@@ -175,11 +172,13 @@ func parseHTTPURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// Fetch fetches one URL, following at most five redirect hops, each hop
-// within the named sites (exact IP literal or eTLD+1), http→https only,
-// Referer on same-origin hops only, the private-address guard on every
-// dial, the 5 MiB body cap. The returned result carries the entry's route
-// metadata; on error only ProxyURL and Rotations are meaningful.
+// Fetch fetches one URL, following at most five redirect hops across
+// any http(s) origin; hops must be http(s), never downgrade https→http,
+// and are refused before a request when malformed or over the limit.
+// Referer is sent on same-origin hops only, the private-address guard
+// applies on every dial and the body is capped at 5 MiB. The returned
+// result carries the entry's route metadata; on error only ProxyURL and
+// Rotations are meaningful.
 func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error) {
 	u, err := parseHTTPURL(rawURL)
 	if err != nil {
@@ -234,7 +233,12 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 
 		location := resp.Header.Get("Location")
 		if isRedirect(resp.StatusCode) && location != "" {
-			next, perr := u.Parse(location)
+			// Resolve against a copy without userinfo so a relative reference
+			// cannot inherit the previous hop's credentials; an explicit
+			// Location userinfo stays on the target for that hop only.
+			base := *u
+			base.User = nil
+			next, perr := base.Parse(location)
 			resp.Body.Close()
 			if perr != nil || next.Hostname() == "" {
 				return f.routeMeta(rotations), badLocationRefusal(u)
@@ -362,17 +366,14 @@ func (f *Fetcher) advance() int {
 }
 
 // refuseHop applies the redirect policy to one hop before it is requested:
-// http(s) only, no https→http downgrade, and the target host inside the
-// call's site rule. It returns "" when the hop may be followed.
+// http(s) only and no https→http downgrade. It returns "" when the hop may
+// be followed.
 func (f *Fetcher) refuseHop(cur, next *url.URL) string {
 	if next.Scheme != "http" && next.Scheme != "https" {
 		return fmt.Sprintf("redirect to non-http(s) target %s", targetName(next))
 	}
 	if cur.Scheme == "https" && next.Scheme == "http" {
 		return fmt.Sprintf("refusing https→http downgrade to %s", targetName(next))
-	}
-	if !f.rule.Allows(next.Hostname()) {
-		return fmt.Sprintf("hop to %s is outside the named sites", targetName(next))
 	}
 	return ""
 }

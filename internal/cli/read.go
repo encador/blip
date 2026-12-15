@@ -81,7 +81,7 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, codeInvalidFlag, viewMsg)
 	}
 
-	// One ordered route and one site rule are shared across the invocation.
+	// One ordered route is shared across the invocation.
 	route, err := resolveProxy()
 	if err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
@@ -104,11 +104,12 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	entries := make([]any, 0, len(urls))
 	produced := 0
 	for _, raw := range urls {
-		// One credential-free name feeds the fetch, the extraction and the
-		// payload (DESIGN §7): the stripped URL is what the caller named,
-		// and no userinfo reaches stdout, stderr or the Referer.
+		// The named URL drives the fetch so URL credentials authenticate
+		// their own request; the credential-free rendering feeds extraction
+		// and the payload (DESIGN §7), so no userinfo reaches stdout, stderr
+		// or the Referer.
 		named := read.StripUserinfo(raw)
-		doc, fr, rerr := readOne(ctx, fetcher, named, view, *maxChars)
+		doc, fr, rerr := readOne(ctx, fetcher, raw, named, view, *maxChars)
 		if rerr != nil {
 			if single {
 				return failAs(stderr, readExitCode(rerr.Code), rerr.Code, rerr.Message)
@@ -220,12 +221,13 @@ func readNamedURLs(args []string) (urls []string, usageMsg string) {
 	return urls, ""
 }
 
-// readOne fetches one URL and extracts it under the invocation's view; the
-// failure is the read library's taxonomy error, or an unreachable one for an
-// error outside it. The returned result carries the entry's route metadata
-// on success and failure alike.
-func readOne(ctx context.Context, fetcher *read.Fetcher, named string, view read.View, maxChars int) (*read.Document, *read.FetchResult, *read.Error) {
-	fr, err := fetcher.Fetch(ctx, named)
+// readOne fetches one URL under its original named spelling and extracts it
+// under the credential-free rendering; the failure is the read library's
+// taxonomy error, or an unreachable one for an error outside it. The
+// returned result carries the entry's route metadata on success and failure
+// alike.
+func readOne(ctx context.Context, fetcher *read.Fetcher, rawURL, named string, view read.View, maxChars int) (*read.Document, *read.FetchResult, *read.Error) {
+	fr, err := fetcher.Fetch(ctx, rawURL)
 	if err != nil {
 		return nil, fr, readError(err)
 	}
