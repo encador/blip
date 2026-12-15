@@ -34,7 +34,7 @@ recorded at `095a0bc`.
 | M23 | Direct DuckDuckGo Lite | Stateless `search` and independent `read`; remove `doctor`, SearXNG, the managed instance, and associated code and tests ([job 0430](work/0430-ddg-lite.architect/job.md)) | done |
 | M24 | Local search validation and SOCKS5 pool failover | Reject `site:` before proxy resolution; rotate a winning pool for `search` and `read` on network failures, SOCKS rejections, TLS verification failures, and any detected external error — terminal HTTP statuses, challenges, unexpected redirects, and unusable search pages; expose `proxy_url` and rotation counts on stdout payloads ([job 0443](work/0443-site-and-proxy-failover.architect/job.md)) | done |
 | M25 | Pool failover repair and IDNA advisory | Enforce M24's transfer, read replay and endpoint deduplication rules; upgrade x/net to fix GO-2026-7051 ([job 0449](work/0449-pool-failover-contract.architect/job.md)) | done |
-
+| M26 | Focused `read` output and cross-site redirects | Remove `--for`; emit only the selected view and never clip a link; follow cross-site redirects within the existing five-hop limit with per-request URL credentials, preserving the address guard and HTTPS ([job 0465](work/0465-read-views-and-redirects.architect/job.md)) | open |
 
 ## Open Issues
 
@@ -44,6 +44,12 @@ neither schedules work nor authorizes a fix. Move it into milestone scope
 when an approved job takes it on.
 
 The IDNA advisory formerly tracked here was resolved in [M25](#m25--pool-failover-repair-and-idna-advisory).
+
+- `read -` rejects a UTF-8 BOM at the very start of stdin as part of the
+  first URL (`invalid_flag`, exit 2). Observed in the 2026-12-15
+  `~/plans/blip/read-findings.md` §6 and consistent with `readNamedURLs`,
+  which trims whitespace but not U+FEFF. A future fix should preserve the
+  1 MiB byte cap, per-line validation, and existing positional URL rules.
 
 ## M1 — Skeleton & configuration
 
@@ -540,3 +546,22 @@ the M24 close `9346718` still reported it. The M25 closing scan on
 `079a83b` exited 0 with no findings, and the project gate and isolated CLI
 checks preserved the existing hostname, site-rule and routing behavior.
 See the [closing log](work/0449-pool-failover-contract.architect/log.md).
+
+## M26 — Focused `read` output and cross-site redirects
+
+[Job 0465](work/0465-read-views-and-redirects.architect/job.md) turns the
+2026-12-15 `read` findings into two tasks. First, remove passage ranking and
+stop unrelated view data from spending the caller's budget. Only explicit
+`--outline` returns `outline`. Outline and links carry no body or marker
+prose; `truncated` reports omissions, and links are never cut inside an
+entry. Keep the JSON array, common metadata, and failure and proxy fields.
+
+Second, follow cross-site HTTP(S) redirects under one five-hop limit per URL,
+with no HTTPS downgrade. Check addresses on every hop unless explicitly
+overridden by `--allow-private`; preserve same-origin-only `Referer`,
+`final_url`, time limits, and the existing proxy and search rules. Honor
+credentials in a supplied URL on that URL's request only. A redirect uses
+only credentials explicitly supplied in its own Location, never the prior
+URL's, and Blip's output and diagnostics still redact URL userinfo.
+Acceptance is `task check` plus the controlled candidate cases in the job.
+DESIGN records the approved contract; M26 remains open until verified.

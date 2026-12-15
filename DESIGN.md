@@ -3,7 +3,9 @@
 This is the M23 redesign contract. See [PLAN.md](PLAN.md) for its delivery
 status and [job 0430](work/0430-ddg-lite.architect/job.md) for acceptance.
 The previous app is recorded at `095a0bc`. Sections 8–10 are retired; section
-numbers are retained for references in code and history.
+numbers are retained for references in code and history. M26's approved
+`read` contract is described here; see [PLAN.md](PLAN.md#m26--focused-read-output-and-cross-site-redirects)
+for delivery status.
 
 blip is a stateless Go CLI for AI agents: search the web through
 DuckDuckGo Lite, or read a named resource as Markdown or verbatim text
@@ -25,7 +27,7 @@ directory or background process. Other platforms are not gated.
 | `main.go`, `internal/build` | signal cancellation, process exit, build metadata |
 | `internal/cli` | flags, dispatch, bounded stdin, output and exit codes |
 | `internal/search` | fixed DuckDuckGo origin, single-response policy, organic result parsing and sanitization |
-| `internal/read` | caller-named sites, allowed redirect hops, extraction, document model and views |
+| `internal/read` | caller-named URLs and bounded redirect chains, extraction, document model and views |
 | `internal/egress` | shared browser-shaped GET builder and guarded direct/SOCKS transport; the caller supplies its destination policy |
 | `internal/proxyconfig` | shared SOCKS5 flag/environment precedence, validation and per-invocation route selection |
 
@@ -217,7 +219,6 @@ blip read <url…>                # 1..N URLs, or - (one URL per line)
 | `--max-chars` | character budget per URL, default **20000** (0 selects the default); shared by `content` and the view arrays. Omission markers are not charged to the budget, and it does not bound the size of the serialized JSON response. See allocation and truncation rules below. |
 | `--outline` | only the heading outline: `[{id, level, title, chars}]` |
 | `--section <id\|heading>` | one section by id or heading text; repeatable |
-| `--for <query>` | rank sections against the query (BM25 over heading+paragraph chunks); top 3 passages |
 | `--links` | main-content links only (`{text, url}`); navigation and footer excluded |
 | `--allow-private` | permit the §11.3 non-public set (default refused — SSRF guard) |
 | `--proxy URL` | use one SOCKS5 endpoint (§4) |
@@ -234,9 +235,9 @@ connection failure; a network failure during SOCKS negotiation, TLS I/O,
 before response headers, or in the transfer of an otherwise successful
 body (only on an identified network interruption); an explicit SOCKS
 CONNECT rejection; a TLS verification failure; and a terminal HTTP error
-status. A local target DNS failure, a destination or redirect refusal (the
-site rule and the private-address guard), an oversized body, an
-unsupported content type or an extraction outcome never rotates, and read
+status. A local target DNS failure, a private-address or redirect refusal,
+an oversized body, an unsupported content type or an extraction outcome
+never rotates, and read
 has no content-level challenge detection; an HTTP status terminates its
 attempt even if its body would also fail to read. A retry repeats only the
 failed hop of the current URL — completed URLs and earlier redirects are
@@ -256,11 +257,11 @@ is absent on direct reads and is not an exit IP or proof of a successful
 connection. Single-URL failures retain empty stdout and the existing
 stderr error object, which carries no addresses and no new fields.
 
-**The view flags (`--outline`, `--section`, `--for`, `--links`) are mutually
-exclusive.** Any two in one call is exit `2`; an explicitly false view flag
-(`--outline=false`) selects nothing (2026-11-28, DECISIONS). `--max-chars`
-composes with any
-of them. An agent that wants two views makes two calls.
+**The view flags (`--outline`, `--section`, `--links`) are mutually
+exclusive.** Combining different active views is exit `2`; an explicitly
+false boolean view flag selects nothing. `--max-chars` composes with any
+view. An agent that wants two views makes two calls. `--for` was removed
+in M26 and is rejected as an unknown flag.
 
 When `read` emits a stdout payload, it is a JSON array with one object per
 URL, in input order, even for one URL:
@@ -269,10 +270,8 @@ URL, in input order, even for one URL:
 [
   {"url": "…", "final_url": "…", "title": "…", "published": null, "modified": null,
    "lang": "en", "content_type": "text/html", "extraction": "http",
-   "chars": 12, "truncated": false, "needs_js": false,
-   "content": "## Service\n…",
-   "outline": [{"id": "service", "level": 2, "title": "Service", "chars": 12}],
-   "sections": [], "links": []}
+   "chars": 11, "truncated": false, "needs_js": false,
+   "content": "## Service\n", "proxy_rotations": 0}
 ]
 ```
 
@@ -283,9 +282,10 @@ URL, in input order, even for one URL:
 - **No token accounting.** `chars` counts runes in `content` alone
   (2026-11-28, DECISIONS). It does not measure how much of the shared
   `--max-chars` budget was used.
-- **The payload's `url` is the caller's named URL with userinfo stripped**
-  (as `final_url` always was; 2026-11-28, DECISIONS): a credential in a URL
-  never reaches stdout, stderr or the `Referer`.
+- **Blip redacts URL userinfo from its output and `Referer`**: `url` is
+  the caller's named URL with exactly the userinfo removed; `final_url` and
+  diagnostics are also userinfo-free. See the per-request authentication
+  rule below.
 - **Extraction produces a document model, not a blob**: an ordered list of
   sections (id, level, heading title, char count) plus front matter, links and
   metadata. The flags select views of that model; the same budget applies
@@ -293,22 +293,13 @@ URL, in input order, even for one URL:
 - **Section ids** are slugs of the heading with a numeric suffix on
   duplicates (`service`, `service-2`), stable within a run so a follow-up
   `--section` call addresses the same content.
-- **Chunking for `--for`**: sections split further at paragraph boundaries to
-  ≤900 chars, so ranking works on pages with few or one huge heading. Output
-  is deterministic — BM25, no model calls.
-- **Bounded default**: a page larger than `--max-chars` returns its leading
-  sections *plus* the outline, so the next call can be targeted instead of
-  re-fetching blindly.
-- **Truncation markers** (2026-11-27, DECISIONS): `… 7 sections omitted
-  (14,300 chars)` — sections, paragraphs, links, passages, outline entries
-  and section entries counted whole; the mixed form `… 2 sections, 3
-  paragraphs omitted (C chars)` when whole
-  sections were dropped and a kept section was cut inside; and `… C chars
-  omitted` for a tail cut inside a single item. The marker is never charged
-  against the cap (a bounded overshoot), and `chars` never exceeds the cap
-  plus the marker's own length. `truncated: true` iff anything was dropped
-  or cut anywhere in the payload (2026-11-28, DECISIONS) — the flag is the
-  payload's, not `content`'s.
+- **Body truncation markers** keep the existing forms, including
+  `… 7 sections omitted (14,300 chars)`, `… 2 sections, 3 paragraphs omitted
+  (C chars)` for mixed omissions, and `… C chars omitted` for a tail cut
+  within a single item. Section metadata omissions still use the section
+  entries noun. Markers are not charged to the cap; `chars` still counts
+  the emitted content, markers included. Array-only views use `truncated`
+  without marker prose.
 - **Links** are filtered to the main content region.
 
 **Content types** (2026-11-27, DECISIONS; revised 2026-11-28): the branch
@@ -323,7 +314,7 @@ windows-1252 fallback; a leading BOM is stripped; 2026-11-28, DECISIONS),
 no start-tag guard, no HTML parse, no readability, no escaping, the
 shared cap's cascade on `--max-chars`, `title` and `lang` empty;
 `text/markdown` (and `text/x-markdown`) additionally feeds its own ATX
-headings into the section model, so `--outline`, `--section` and `--for`
+headings into the section model, so `--outline` and `--section`
 work on raw markdown, fences atomic as ever — and a `text/plain` (and
 `text/x-plain`) body that passes a conservative markdown test — at least
 one ATX heading plus a fenced block or a second ATX heading — feeds the
@@ -344,7 +335,7 @@ transform is generic, no class names, no site list (the GitHub
 restored to 15 by the unwrap). Tables render as GFM markdown tables with
 minimal cell padding, from the stock `plugin/table` of the html-to-markdown
 module (§12's listed packages unchanged). Markdown sniffing, section
-splitting, passage packing and scoring, and the cap cascade use the same
+splitting, and the cap cascade use the same
 raw-line fence rule (2026-12-04, DECISIONS). An opener has zero to three
 ASCII spaces (no leading tab), then a run of at least three backticks or
 at least three tildes. Only the backtick form forbids backticks in its
@@ -362,58 +353,30 @@ setext (`===`/`---`) headings are not recognised — the markdown branch is
 ATX-only; `<h1>` surfaces as level 2 (upstream go-readability rewrites
 h1→h2 before the html-to-markdown render, so `level` is relative order,
 not absolute depth); `--links` resolves against the userinfo-stripped
-`final_url`, not `<base href>`; a `--for` passage before the first heading
-carries the preamble's empty parent entry (`id`, `level`, `title` all
-empty — unaddressable by `--section`, by design); a section ends at the
-next heading of any level (no subtree selection).
+`final_url`, not `<base href>`; a section ends at the next heading of
+any level (no subtree selection).
 
-**View payloads and cap composition** (the shared budget, 2026-11-28,
-DECISIONS, revising the 2026-11-25/27 cap-composition pins): each URL gets
-its own budget. The outline draws first, then the view's `sections`
-metadata. For both arrays, an entry costs the rune count of its `id` and
-`title` plus the decimal digits of its `level` and `chars`; whole trailing
-entries drop. The main field — content, links or passages — takes
-the remainder through the 2026-11-27 cascade unchanged within it: whole
-items drop from the tail first, and when a single remaining item alone
-exceeds the remainder it is cut at its finest internal boundary —
-paragraphs (blank lines outside fences), then lines, then runes. A
-recognized fence is atomic throughout and drops whole if it cannot fit.
-The marker counts what was omitted; a section is never reduced below its
-heading line, and the headingless default view is preamble-only and
-rides the same cascade. Every field reports its own omissions through
-the marker forms (`… M outline entries omitted (C chars)` and the
-section-entry noun join them), so a partial or empty list is explicit;
-`truncated: true` iff anything was dropped or cut anywhere in the
-payload; the marker is never charged against the cap (the 2026-11-25
-pin, a bounded overshoot). One 20000 default serves every view. Per
-view:
+**View payloads and cap composition** (M26): each successful URL object
+keeps the common metadata, `truncated` and applicable routing fields, plus
+only the data keys for the selected view. A selected array is `[]` when
+empty; unselected keys are absent. Each URL gets its own budget in runes,
+20000 by default. `truncated` is true exactly when the cap dropped or cut
+selected data, even if no array entry fits. An empty array with no omitted
+entries has `truncated: false`.
 
-- `--outline`: `outline` populated, `content` empty (or the marker),
-  `sections` and `links` empty; the outline can use the full budget.
-- `--section`: `sections` carries the matched entries in document order
-  (argument order is irrelevant), `content` their markdown joined in the
-  same order. An id match is exact and wins over a title collision; a
-  title match is the exact plain-text heading title, first match on
-  duplicates. All-or-nothing per URL: one unmatched value fails the URL
-  with `no_section` naming every missing value. The cap drops whole
-  matched sections from the end; a single matched section alone over the
-  cap is cut within it by the cascade, never kept whole.
-- `--for`: **positive only** — up to 3 passages that each carry at
-  least one query term, in rank order, ties broken by document order;
-  zero-score chunks are never filler (DECISIONS 2026-11-25: the model
-  has no score field, so filler would look ranked). BM25 with k1=1.2,
-  b=0.75, idf=ln(1+(N-df+0.5)/(df+0.5)), the length unit the rune
-  count of the chunk text. Packing keeps recognized fences atomic, even
-  when one exceeds the packing target. Scoring tokenizes fenced code as
-  code; ordinary inline link destinations outside fences are excluded.
-  `sections` carries one entry per passage —
-  the parent section's
-  `id`/`level`/`title` and the passage's own `chars` (duplicate parent ids
-  allowed) — and `content` is the passages in rank order, each under its
-  parent heading line. Every score zero — no chunk carries any query term
-  — is `no_match`, never a document-order fallback. The cap drops whole
-  passages from the rank tail; a single passage alone over the cap is cut
-  within it by the cascade.
+- Default: `content` and `chars`. The full budget goes to the existing
+  body cascade: drop whole trailing sections first, then fit the first
+  section or preamble at paragraph, line, or rune boundaries. Drop a
+  recognized fence whole if it cannot fit; never cut a heading line.
+- `--outline`: `outline` only. Fit the longest prefix of whole entries
+  within the full budget. Each entry costs the runes in `id` and `title`
+  plus the decimal digits in `level` and `chars`.
+- `--section`: `sections`, `content` and `chars`. Match exact ID first,
+  else exact plain-text title (first match on duplicate titles). One
+  missing value fails the URL (`no_section`, naming all misses). Matched
+  entries are deduplicated, in document order, with the same cost as
+  outline entries; fit the metadata first, then use the rest of the
+  budget for their Markdown with the existing body cascade.
 - `--links`: `links` in document order as `{text, url}`, no dedup;
   fragment-only hrefs, non-http(s) schemes and empty-text anchors are
   skipped; hrefs resolved absolute against the userinfo-stripped
@@ -423,21 +386,25 @@ view:
   first (browsers do the same), an http(s) scheme is kept, a
   non-http(s) scheme is skipped, and any other control byte before
   the scheme terminator marks a smuggled or corrupt target, skipped
-  (DECISIONS 2026-11-25); the cap bounds the cumulative text+url chars,
-  whole trailing links dropped, and a single link alone over the cap is
-  cut within it by the cascade — the uniform rule's honest corner.
+  (DECISIONS 2026-11-25). Only `links` is emitted. Fit the longest prefix
+  of whole entries within the full budget, each costing the sum of its
+  text and URL runes. Never clip or skip ahead past a non-fitting link.
 
-**Redirects stay within the named site.** A hop is followed when its hostname
-shares the registrable domain (eTLD+1) of a URL the caller named in that
-call; IP literals compare by exact host; `http`→`https` is allowed,
-`https`→`http` never; at most 5 hops. `Referer` is sent only on same-origin
-hops, built from the userinfo-stripped URL. A refused hop — outside the
-named site's registrable domain, or a `Location` that cannot be used for
-any reason, control bytes included (2026-11-28, DECISIONS) — is exit `5`
-with `error.code: redirect_blocked` and the
-target URL, so the agent can fetch it explicitly; followed hops are reported
-in `final_url`. The private-address guard runs on every hop against the
-§11.3 set.
+**Redirects may cross sites.** Follow at most five redirects per named URL
+regardless of sites or retries; `http`→`https` is allowed, `https`→`http`
+never. Malformed or unusable `Location` values, non-HTTP(S) targets and a
+sixth redirect are `redirect_blocked`; a 3xx without Location remains an
+`http_error`. `Referer` is sent only on same-origin hops and is built from
+the userinfo-stripped previous URL. `final_url` reports the resulting URL.
+The §11.3 address guard applies on every hop unless `--allow-private` was
+explicitly selected for the invocation.
+
+**URL credentials apply only to their own request.** A caller's URL or a
+redirect's Location can explicitly supply Basic auth userinfo for that
+request, also retained on a retry of the same hop. A redirect never
+inherits userinfo from the previous URL, even on the same origin. Basic
+auth is not encrypted on plain HTTP. Blip does not echo userinfo in URL
+fields, diagnostics, or `Referer`.
 
 **No robots.txt.** `read`'s only requests are the target URL and its
 redirect hops. The first request and every allowed hop use the shared
@@ -462,11 +429,10 @@ instead of guessing):
 | `unreachable` | the request failed at the transport layer (dial, TLS, refused, stalled); the message names the failure class (2026-11-28, DECISIONS — joined the closed table) | 4 |
 | `paywall` | reserved — never emitted in v1 (DECISIONS 2026-11-24); a paywalled page surfaces as whatever a plain fetch yields | — |
 | `too_large` | body over the internal 5 MiB cap | 5 |
-| `redirect_blocked` | hop outside the named site's registrable domain | 5 |
+| `redirect_blocked` | malformed or otherwise unusable redirect target, non-HTTP(S) hop, HTTPS downgrade, or hop limit exceeded | 5 |
 | `needs_js` | an extracted body that is empty or a placeholder shell while the page carries scripts (2026-11-28, DECISIONS: a below-threshold body that still has content returns normally with `needs_js: true` on the URL object — the flag, not the error, is the agent's escalation hint; the error never discards content blip actually extracted) | 3 |
 | `empty` | nothing extractable | 3 |
 | `no_section` | a `--section` value matched no section of the page (DECISIONS 2026-11-25); per-URL, all-or-nothing per URL | 3 |
-| `no_match` | a `--for` query matched no passage — every BM25 chunk scored zero (DECISIONS 2026-11-25) | 3 |
 | `blocked_target` | private/refused address without `--allow-private` | 2 |
 | `unsupported_type` | a media type `read` does not extract, led by `application/pdf` and covering images, video and octet-stream; the message names the media type. PDF text extraction is deferred (§13) | 5 |
 
@@ -487,8 +453,8 @@ instead of guessing):
    direct route never retries and never falls back to direct. DuckDuckGo
    sees the query and the direct or proxy egress IP of each attempt; blip
    does not anonymize search.
-2. `read` contacts the caller's named targets and same-site redirect hops
-   allowed by §7. Ambient proxy environment variables cannot add a
+2. `read` contacts the caller's named targets and redirect hops allowed
+   by §7, including cross-site hops. Ambient proxy environment variables cannot add a
    destination. The optional SOCKS5 proxy is separately authorized by the
    caller and can itself be private. Resolve each destination locally
    (including with `socks5h://`), enforce the destination rules, then pass
@@ -502,7 +468,8 @@ instead of guessing):
    the pinned special-purpose ranges: CGNAT `100.64.0.0/10`, benchmarking `198.18.0.0/15`,
    `192.0.0.0/24`, `192.88.99.0/24`, and `240.0.0.0/4`. IPv4-mapped
    addresses are unmapped before the check. Only `read --allow-private`
-   bypasses this address check; it does not bypass the read site rule.
+   bypasses this address check for both named and redirected targets; it
+   does not relax the HTTPS, redirect count or other redirect checks.
 4. No telemetry, update checks, query logs, or application state files.
 
 **Shared navigation profile.** Both commands use one GET builder with the
