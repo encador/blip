@@ -35,7 +35,7 @@ recorded at `095a0bc`.
 | M24 | Local search validation and SOCKS5 pool failover | Reject `site:` before proxy resolution; rotate a winning pool for `search` and `read` on network failures, SOCKS rejections, TLS verification failures, and any detected external error — terminal HTTP statuses, challenges, unexpected redirects, and unusable search pages; expose `proxy_url` and rotation counts on stdout payloads ([job 0443](work/0443-site-and-proxy-failover.architect/job.md)) | done |
 | M25 | Pool failover repair and IDNA advisory | Enforce M24's transfer, read replay and endpoint deduplication rules; upgrade x/net to fix GO-2026-7051 ([job 0449](work/0449-pool-failover-contract.architect/job.md)) | done |
 | M26 | Focused `read` output and cross-site redirects | Remove `--for`; emit only the selected view and never clip a link; follow cross-site redirects within the existing five-hop limit with per-request URL credentials, preserving the address guard and HTTPS ([job 0465](work/0465-read-views-and-redirects.architect/job.md)) | done |
-| M27 | Search quote validation and bare help | Reject literal ASCII double quotes before proxy resolution, explain both search restrictions, and show complete help on bare `blip` ([job 0491](work/0491-reject-search-double-quotes.architect/job.md)) | open |
+| M27 | Search quote validation and bare help | Reject literal ASCII double quotes before proxy resolution, explain both search restrictions, and show complete help on bare `blip` ([job 0491](work/0491-reject-search-double-quotes.architect/job.md)) | done |
 
 ## Open Issues
 
@@ -573,5 +573,6 @@ vulnerability scan on integration. See the [closing log](work/0465-read-views-an
 literal ASCII double quotes anywhere in search input before proxy resolution.
 Search help and both local syntax errors explain the `site:` and double-quote
 restrictions; help shows which shell quoting reaches Blip. Bare `blip` prints
-the same complete help as `blip --help`. Acceptance is `task check` and bounded
-offline CLI checks on the built candidate.
+the same complete help as `blip --help`. Closed after `task check` and
+27 bounded offline CLI checks on the integrated build; see the
+[closing log](work/0491-reject-search-double-quotes.architect/log.md).
