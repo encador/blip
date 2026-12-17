@@ -283,8 +283,10 @@ func TestSearchInvalidQueryBeforeHTTP(t *testing.T) {
 		{"blank positional", []string{" \t", "　"}, "", "no query"},
 		{"blank stdin", []string{"-"}, "", "no query"},
 		{"padded empty stdin", []string{"-"}, " \r\n\t 　", "no query"},
-		{"oversized stdin", []string{"-"}, strings.Repeat(" ", 64<<10) + "x", "64 KiB"},
 		{"over 500 runes", []string{strings.Repeat("é", 501)}, "", "500"},
+		{"over 500 runes with quote", []string{strings.Repeat("é", 501) + "\""}, "", "500"},
+		{"oversized stdin", []string{"-"}, strings.Repeat(" ", (64<<10)+1), "64 KiB"},
+		{"oversized quote stdin", []string{"-"}, strings.Repeat(" ", 64<<10) + "\"", "64 KiB"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stdinOf(t, tc.stdin)
@@ -305,19 +307,32 @@ func TestSearchInvalidQueryBeforeHTTP(t *testing.T) {
 }
 
 // siteOperatorMsg is the fixed diagnostic for rejected site: queries (DESIGN §6).
-const siteOperatorMsg = "specifying a site with site: is not supported"
+const (
+	siteOperatorMsg = "search query contains a site: operator. Do not use site: or literal double quotes in search queries."
+	doubleQuoteMsg  = "search query contains a literal double quote. Do not use site: or literal double quotes in search queries."
+)
 
-// Help wins over a site-tainted query, as over any invalid query input.
-func TestSearchSiteOperatorHelpWins(t *testing.T) {
+// Help wins over a site- or quote-tainted query and an explicit bad pool, as
+// over any invalid query input: the output is the ordinary search help.
+func TestSearchHelpWinsOverInvalidInput(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "absent")
 	clearReadProxyEnv(t)
 	stdinOf(t, "")
-	code, out, errOut := runSearchCanceledRaw(t, "--proxies", missing, "site:example.org", "--help")
-	if code != 0 || errOut != "" || !strings.HasPrefix(out, "Usage:") {
-		t.Fatalf("exit %d, stdout %q, stderr %q; want help with empty stderr", code, out, errOut)
-	}
-	if !strings.Contains(out, siteHelpLine) {
-		t.Fatalf("help missing the site: limitation %q", siteHelpLine)
+	ordinary := runHelp(t, "search", "--help")
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{name: "site query", query: "site:example.org"},
+		{name: "quoted query", query: `"test"`},
+		{name: "site and quote", query: `site:example.org "test"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, errOut := runSearchCanceledRaw(t, "--proxies", missing, tc.query, "--help")
+			if code != 0 || errOut != "" || out != ordinary {
+				t.Fatalf("help with invalid input: exit %d, stdout %q, stderr %q; want ordinary search help", code, out, errOut)
+			}
+		})
 	}
 }
 
@@ -337,6 +352,7 @@ func TestSearchSiteOperatorRejected(t *testing.T) {
 		// A missing winning pool still gives the query diagnostic, not a
 		// proxy error, so the check runs before proxy validation.
 		{name: "positional alone", pool: missing, args: []string{"site:example.org"}},
+		{name: "both site and quote", pool: missing, args: []string{"site:example.org", `"test"`}},
 		{name: "positional after a word", pool: missing, args: []string{"ducks", "site:example.org"}},
 		{name: "mixed case", pool: missing, args: []string{"Site:EXAMPLE.ORG"}},
 		{name: "bare operator", pool: missing, args: []string{"site:"}},
@@ -359,6 +375,9 @@ func TestSearchSiteOperatorRejected(t *testing.T) {
 			if code != 2 || out != "" {
 				t.Fatalf("exit %d, stdout %q, stderr %q; want invalid_flag with empty stdout", code, out, errOut)
 			}
+			if strings.Count(errOut, "\n") != 1 || !strings.HasSuffix(errOut, "\n") {
+				t.Fatalf("want one JSON stderr line, got %q", errOut)
+			}
 			kind, msg := decodeErr(t, strings.TrimSpace(errOut))
 			if kind != "invalid_flag" || msg != siteOperatorMsg {
 				t.Fatalf("error (%q, %q), want invalid_flag with the fixed diagnostic %q", kind, msg, siteOperatorMsg)
@@ -373,6 +392,42 @@ func TestSearchSiteOperatorRejected(t *testing.T) {
 	}
 }
 
+// Literal ASCII double quotes are rejected locally in any position: validation
+// fails before proxy resolution and any egress, with a fixed diagnostic that
+// does not echo the query.
+func TestSearchDoubleQuoteRejected(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "absent")
+	for _, tc := range []struct {
+		name  string
+		args  []string
+		stdin string
+	}{
+		{name: "quoted word", args: []string{`"test"`}},
+		{name: "quoted prefix with words", args: []string{`"test" in here`}},
+		{name: "quote after a word", args: []string{"another", `"test"`}},
+		{name: "quote inside a word", args: []string{`ab"cd`}},
+		{name: "single unmatched quote", args: []string{`"`}},
+		{name: "escaped quote", args: []string{`test\"`}},
+		{name: "padded multiline stdin quote", args: []string{"-"}, stdin: " \r\n\tfirst line with \"quoted\" text\nsecond line\t \n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdinOf(t, tc.stdin)
+			clearReadProxyEnv(t)
+			code, out, errOut := runSearchCanceledRaw(t, append([]string{"--proxies", missing}, tc.args...)...)
+			if code != 2 || out != "" {
+				t.Fatalf("exit %d, stdout %q, stderr %q; want invalid_flag with empty stdout", code, out, errOut)
+			}
+			if strings.Count(errOut, "\n") != 1 || !strings.HasSuffix(errOut, "\n") {
+				t.Fatalf("want one JSON stderr line, got %q", errOut)
+			}
+			kind, msg := decodeErr(t, strings.TrimSpace(errOut))
+			if kind != "invalid_flag" || msg != doubleQuoteMsg {
+				t.Fatalf("error (%q, %q), want invalid_flag with the fixed diagnostic %q", kind, msg, doubleQuoteMsg)
+			}
+		})
+	}
+}
+
 // The existing stdin and size diagnostics still win over the site: check.
 func TestSearchSiteOperatorOrdering(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "absent")
@@ -382,8 +437,8 @@ func TestSearchSiteOperatorOrdering(t *testing.T) {
 		stdin string
 		want  string
 	}{
-		{name: "rune cap wins", args: []string{strings.Repeat("é", 501) + " site:x"}, want: "500"},
-		{name: "stdin cap wins", args: []string{"-"}, stdin: strings.Repeat("site:x ", (64<<10)/7+1), want: "64 KiB"},
+		{name: "rune cap wins", args: []string{strings.Repeat("é", 501) + `" site:x`}, want: "500"},
+		{name: "stdin cap wins", args: []string{"-"}, stdin: strings.Repeat("site:x ", (64<<10)/7+1) + `"`, want: "64 KiB"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stdinOf(t, tc.stdin)
@@ -400,8 +455,9 @@ func TestSearchSiteOperatorOrdering(t *testing.T) {
 	}
 }
 
-// Ordinary words and URLs that merely contain site: pass the new check and
-// reach existing proxy validation, proven without egress by a missing pool.
+// Ordinary words and URLs that merely contain site: — plus apostrophes,
+// typographic quotes, and plain stdin — pass both query checks and reach
+// existing proxy validation, proven without egress by a missing pool.
 func TestSearchSiteOperatorPassedThrough(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "absent")
 	for _, tc := range []struct {
@@ -418,6 +474,10 @@ func TestSearchSiteOperatorPassedThrough(t *testing.T) {
 		// One leading "-" is stripped; two dashes are not the exclusion form.
 		{name: "two leading dashes", args: []string{"--", "--site:ducks"}},
 		{name: "stdin embedded word", args: []string{"-"}, stdin: "website:ducks"},
+		{name: "plain word test", args: []string{"test"}},
+		{name: "apostrophe", args: []string{"don't"}},
+		{name: "typographic quotes", args: []string{"“test”"}},
+		{name: "plain stdin", args: []string{"-"}, stdin: "test"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stdinOf(t, tc.stdin)
@@ -430,16 +490,17 @@ func TestSearchSiteOperatorPassedThrough(t *testing.T) {
 			if kind != "invalid_flag" || !strings.Contains(msg, "invalid --proxies: cannot open") {
 				t.Fatalf("error (%q, %q), want the missing-pool proxy diagnostic", kind, msg)
 			}
-			if strings.Contains(msg, "not supported") {
-				t.Fatalf("ordinary query was rejected by the site: check: %q", msg)
+			if strings.Contains(msg, "search query contains") || strings.Contains(msg, "Do not use site:") {
+				t.Fatalf("accepted query was rejected by query validation: %q", msg)
 			}
 		})
 	}
 }
 
 // The search help carries the pool's retry limit, the qualifying-failure
-// rule and the two debug routing fields (DESIGN §6), and drops the stale
-// claim that search does not report the selected proxy.
+// rule and the two debug routing fields (DESIGN §6), drops stale claims,
+// and states the query warning once on its own line immediately before the
+// shell/script guidance.
 func TestSearchHelpContent(t *testing.T) {
 	args := []string{"search", "--help"}
 	runHelpFactCases(t, []helpFactCase{
@@ -465,13 +526,29 @@ func TestSearchHelpContent(t *testing.T) {
 		},
 	})
 	text := runHelp(t, args...)
-	for _, stale := range []string{"does not report the selected proxy", "no proxy retry"} {
-		if strings.Contains(text, stale) {
-			t.Errorf("search help keeps the stale claim %q", stale)
+	composed := runHelp(t, "--help")
+	for _, stale := range []string{
+		"does not report the selected proxy",
+		"no proxy retry",
+		"Specifying a site with site: is not supported.",
+	} {
+		for name, doc := range map[string]string{"search": text, "top-level": composed} {
+			if strings.Contains(doc, stale) {
+				t.Errorf("%s help keeps the stale claim %q", name, stale)
+			}
 		}
 	}
-	// The same section appears verbatim in the composed top-level help.
-	if composed := runHelp(t, "--help"); !strings.Contains(composed, text) {
-		t.Error("composed help does not carry the search section verbatim")
+	if got := exactLineCount(text, searchWarningLine); got != 1 {
+		t.Errorf("search help carries the query warning on its own line %d times, want exactly 1", got)
+	}
+	if got := strings.Count(text, searchWarningLine); got != 1 {
+		t.Errorf("search help carries the query warning %d times, want exactly 1", got)
+	}
+	flat := strings.Join(strings.Fields(text), " ")
+	if got := strings.Count(flat, searchShellGuidance); got != 1 {
+		t.Errorf("search help carries the shell/script guidance %d times, want exactly 1", got)
+	}
+	if !strings.Contains(flat, searchWarningLine+" "+searchShellGuidance) {
+		t.Error("search help does not place the shell/script guidance directly after the query warning")
 	}
 }

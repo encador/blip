@@ -57,7 +57,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
-	if *help {
+	if *help || len(args) == 0 {
 		fmt.Fprint(stdout, helpDocument())
 		return exitOK
 	}

@@ -42,6 +42,8 @@ Per-command details:
   blip <command> --help prints that command's section.
 `
 
+const searchQueryRule = "Do not use site: or literal double quotes in search queries."
+
 const helpSearch = `Usage:
   blip search [flags] <query…>
   blip search [flags] -
@@ -49,7 +51,10 @@ const helpSearch = `Usage:
 Search DuckDuckGo Lite with one request and no setup. Words are joined
 with spaces and sent literally. A lone "-" reads stdin (64 KiB cap) and
 trims surrounding whitespace. The query must be 1–500 runes.
-Specifying a site with site: is not supported.
+` + searchQueryRule + `
+Shell quoting is fine: blip search "two words" passes one argument without
+quote characters. blip search '"two words"' passes literal quotes and is
+rejected. In scripts, pass the query text as an argument, not its JSON encoding.
 
 Search flags:
 ` + proxyFlagsHelp + `

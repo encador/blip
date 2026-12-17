@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -48,6 +49,27 @@ func TestVersionPrintsBuildInfo(t *testing.T) {
 	}
 }
 
+func TestBareHelpMatchesHelpFlag(t *testing.T) {
+	clearReadProxyEnv(t)
+	t.Setenv("BLIP_PROXIES", filepath.Join(t.TempDir(), "absent"))
+	var bareOut, bareErr bytes.Buffer
+	bareCode := cli.Run(context.Background(), nil, &bareOut, &bareErr)
+	if bareCode != 0 || bareErr.Len() != 0 {
+		t.Fatalf("bare blip: exit %d, stdout %q, stderr %q; want exit 0 with empty stderr", bareCode, &bareOut, &bareErr)
+	}
+	var helpOut, helpErr bytes.Buffer
+	helpCode := cli.Run(context.Background(), []string{"--help"}, &helpOut, &helpErr)
+	if helpCode != 0 || helpErr.Len() != 0 {
+		t.Fatalf("--help: exit %d, stdout %q, stderr %q; want exit 0 with empty stderr", helpCode, &helpOut, &helpErr)
+	}
+	if bareOut.String() != helpOut.String() {
+		t.Fatalf("bare output differs from --help:\nbare: %q\nhelp: %q", bareOut.String(), helpOut.String())
+	}
+	if !strings.HasPrefix(bareOut.String(), "Usage:") {
+		t.Fatalf("bare output is not the help document: %q", bareOut.String())
+	}
+}
+
 func TestComposedHelp(t *testing.T) {
 	text := runHelp(t, "--help", "--version")
 	search := runHelp(t, "search", "--help")
@@ -66,17 +88,14 @@ func TestComposedHelp(t *testing.T) {
 			t.Errorf("header missing %q", want)
 		}
 	}
-	for _, want := range []string{"DuckDuckGo Lite", "blip search [flags] -", "0 success", "2 bad arguments", "3 no results", "4 unreachable", "5 upstream", siteHelpLine} {
+	for _, want := range []string{"DuckDuckGo Lite", "blip search [flags] -", "0 success", "2 bad arguments", "3 no results", "4 unreachable", "5 upstream"} {
 		if !strings.Contains(search, want) {
 			t.Errorf("search help missing %q", want)
 		}
 	}
-	// The search section states the site: limitation, and the same section
-	// appears verbatim in the composed top-level help — exactly once, so no
-	// other section grows a duplicate limitation line.
-	if got := strings.Count(text, siteHelpLine); got != 1 {
-		t.Errorf("composed help carries the site: limitation %d times, want exactly 1", got)
-	}
+	// The search wording and layout are pinned once in TestSearchHelpContent;
+	// cutting the exact section above already pins its single verbatim copy
+	// in the composed top-level help.
 	for _, retired := range []string{"SearXNG", "doctor", "instance up", "instance down", "--url", "--limit", "--time-range", "--query"} {
 		if strings.Contains(text, retired) {
 			t.Errorf("help advertises retired surface %q", retired)
@@ -109,8 +128,23 @@ func TestComposedHelp(t *testing.T) {
 
 var proxyPrecedence = regexp.MustCompile(`(?i)--no-proxy\s*>\s*--proxies(?:\s+FILE)?\s*>\s*--proxy(?:\s+URL)?\s*>\s*BLIP_PROXIES\s*>\s*BLIP_PROXY\s*>\s*direct`)
 
-// siteHelpLine is the composed search-help sentence for the site: operator.
-const siteHelpLine = "Specifying a site with site: is not supported."
+// searchWarningLine is the composed search-help sentence for rejected query
+// syntax.
+const searchWarningLine = "Do not use site: or literal double quotes in search queries."
+
+// searchShellGuidance is the approved shell example and script guidance,
+// flattened for matching across help line wraps.
+const searchShellGuidance = `Shell quoting is fine: blip search "two words" passes one argument without quote characters. blip search '"two words"' passes literal quotes and is rejected. In scripts, pass the query text as an argument, not its JSON encoding.`
+
+func exactLineCount(text, line string) int {
+	count := 0
+	for _, candidate := range strings.Split(text, "\n") {
+		if candidate == line {
+			count++
+		}
+	}
+	return count
+}
 
 func TestCommandErrors(t *testing.T) {
 	for _, tc := range []struct {
@@ -118,7 +152,9 @@ func TestCommandErrors(t *testing.T) {
 		code string
 		text string
 	}{
-		{nil, "usage", "blip --help"},
+		{[]string{"--help=false"}, "usage", "blip --help"},
+		{[]string{"--version=false"}, "usage", "blip --help"},
+		{[]string{"--"}, "usage", "blip --help"},
 		{[]string{"frobnicate"}, "unknown_command", "frobnicate"},
 		{[]string{"doctor"}, "unknown_command", "doctor"},
 		{[]string{"instance", "up"}, "unknown_command", "instance up"},

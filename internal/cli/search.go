@@ -59,7 +59,10 @@ func runSearch(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return fail(stderr, codeInvalidFlag, "query exceeds the 500 rune cap")
 	}
 	if hasSiteOperator(query) {
-		return fail(stderr, codeInvalidFlag, "specifying a site with site: is not supported")
+		return fail(stderr, codeInvalidFlag, "search query contains a site: operator. "+searchQueryRule)
+	}
+	if strings.Contains(query, "\"") {
+		return fail(stderr, codeInvalidFlag, "search query contains a literal double quote. "+searchQueryRule)
 	}
 
 	endpoint, err := resolveProxy()
