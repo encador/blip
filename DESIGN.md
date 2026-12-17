@@ -47,16 +47,17 @@ at the top level and on each command; `--version` is top-level only. Version
 prints three text lines: `blip <version>`, `commit <commit>`, `date <date>`
 (ldflags-injected, with development defaults).
 
-Help is one composed document. Top-level `--help` prints the shared header
-and both sections; command help prints exactly its section. Help and version
-are text, exit 0, and make no requests. Global help describes the stream
-split and exit codes, and warns that piping output to another command can
-mask blip's exit status.
+Help is one composed document. Bare `blip` and top-level `--help` print
+exactly the same shared header and both sections; command help prints
+exactly its section. Help and version are text, exit 0, and make no
+requests. Global help describes the stream split and exit codes, and warns
+that piping output to another command can mask blip's exit status.
 
 Stdout carries only the payload: one JSON value on one line, except help
 and version, which are text. Stderr carries errors as
-`{"error":{"code":"…","message":"…"}}`. CLI errors are `usage` for no
-command, `unknown_command` for an unrecognized command (with a
+`{"error":{"code":"…","message":"…"}}`. CLI errors are `usage` when
+arguments are present but no command is parsed and neither help nor version
+is selected, `unknown_command` for an unrecognized command (with a
 `blip --help` hint), and `invalid_flag` for an invalid flag or argument.
 Unknown flags are rejected, including the old global `--url`.
 
@@ -124,16 +125,26 @@ blip search -
 
 A lone `-` argument reads the query from stdin and trims surrounding
 whitespace. Otherwise positional words are joined with spaces, including
-any `-` among them. A blank query, a query over 500 runes, stdin over
-64 KiB, or any whitespace-delimited query field beginning with `site:`
-(case-insensitively, including after one leading `-`; a bare `site:` too,
-for argv and stdin alike, with no substring test inside other words or
-URLs) is exit 2 before any request and before any proxy validation; the
-fixed diagnostic is `specifying a site with site: is not supported`, never
-echoing the query or site value. The query is otherwise sent as text,
-percent-encoded; no client-side engine, language, category or bang special
-cases. The only search-specific flags are `--no-proxy`, `--proxy URL` and
-`--proxies FILE` (§4).
+any `-` among them. A blank query, a query over 500 runes, or stdin over
+64 KiB is exit 2. After those checks, reject a whitespace-delimited query
+field beginning with `site:` (case-insensitively, including after one
+leading `-` and including a bare `site:`; no substring test inside other
+words or URLs). Then reject a literal ASCII double quote (U+0022) anywhere
+in the query, even if unmatched or preceded by a backslash. These checks
+apply to both assembled argv and stdin before any request or proxy
+resolution. Each returns exit 2 `invalid_flag`, empty stdout, and the
+corresponding fixed message on stderr without echoing the input:
+
+- `search query contains a site: operator. Do not use site: or literal double quotes in search queries.`
+- `search query contains a literal double quote. Do not use site: or literal double quotes in search queries.`
+
+Search help warns against both and illustrates shell quoting: `blip search
+"two words"` passes text without quotes, while `blip search '"two words"'`
+passes literal quotes. Scripts should pass the query text, not its JSON
+encoding. Apostrophes and typographic quotes are not affected. The query
+is otherwise sent as text, percent-encoded; no client-side engine, language,
+category or bang special cases. The only search-specific flags are
+`--no-proxy`, `--proxy URL` and `--proxies FILE` (§4).
 
 Search is direct unless a proxy input wins. When a pool wins, the ordered
 selection of §4 is the invocation's rotation budget. Retry only the failed
