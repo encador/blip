@@ -52,6 +52,18 @@ func runSearchCanceled(t *testing.T, args ...string) (int, string, string) {
 	return runSearchCanceledRaw(t, append(args, "test")...)
 }
 
+// runSearchLiveRaw runs search with a context that stays live while finite
+// stdin is collected, so validation cases test their local checks rather than
+// pre-input cancellation.
+func runSearchLiveRaw(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out, errOut bytes.Buffer
+	code := cli.Run(ctx, append([]string{"search"}, args...), &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
 func TestSearchProxySelectionCanceled(t *testing.T) {
 	p := newReadSOCKS(t, "")
 	pool := readProxyPool(t, p.endpoint)
@@ -371,7 +383,11 @@ func TestSearchSiteOperatorRejected(t *testing.T) {
 			stdinOf(t, tc.stdin)
 			clearReadProxyEnv(t)
 			before := p.accepts.Load()
-			code, out, errOut := runSearchCanceledRaw(t, append([]string{"--proxies", tc.pool}, tc.args...)...)
+			run := runSearchCanceledRaw
+			if tc.stdin != "" {
+				run = runSearchLiveRaw
+			}
+			code, out, errOut := run(t, append([]string{"--proxies", tc.pool}, tc.args...)...)
 			if code != 2 || out != "" {
 				t.Fatalf("exit %d, stdout %q, stderr %q; want invalid_flag with empty stdout", code, out, errOut)
 			}
@@ -413,7 +429,11 @@ func TestSearchDoubleQuoteRejected(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stdinOf(t, tc.stdin)
 			clearReadProxyEnv(t)
-			code, out, errOut := runSearchCanceledRaw(t, append([]string{"--proxies", missing}, tc.args...)...)
+			run := runSearchCanceledRaw
+			if tc.stdin != "" {
+				run = runSearchLiveRaw
+			}
+			code, out, errOut := run(t, append([]string{"--proxies", missing}, tc.args...)...)
 			if code != 2 || out != "" {
 				t.Fatalf("exit %d, stdout %q, stderr %q; want invalid_flag with empty stdout", code, out, errOut)
 			}
@@ -443,7 +463,11 @@ func TestSearchSiteOperatorOrdering(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stdinOf(t, tc.stdin)
 			clearReadProxyEnv(t)
-			code, out, errOut := runSearchCanceledRaw(t, append([]string{"--proxies", missing}, tc.args...)...)
+			run := runSearchCanceledRaw
+			if tc.stdin != "" {
+				run = runSearchLiveRaw
+			}
+			code, out, errOut := run(t, append([]string{"--proxies", missing}, tc.args...)...)
 			if code != 2 || out != "" {
 				t.Fatalf("exit %d, stdout %q, stderr %q; want invalid_flag with empty stdout", code, out, errOut)
 			}
@@ -482,7 +506,11 @@ func TestSearchSiteOperatorPassedThrough(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stdinOf(t, tc.stdin)
 			clearReadProxyEnv(t)
-			code, out, errOut := runSearchCanceledRaw(t, append([]string{"--proxies", missing}, tc.args...)...)
+			run := runSearchCanceledRaw
+			if tc.stdin != "" {
+				run = runSearchLiveRaw
+			}
+			code, out, errOut := run(t, append([]string{"--proxies", missing}, tc.args...)...)
 			if code != 2 || out != "" {
 				t.Fatalf("exit %d, stdout %q, stderr %q; want invalid_flag with empty stdout", code, out, errOut)
 			}

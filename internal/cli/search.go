@@ -41,8 +41,11 @@ func runSearch(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	words := fs.Args()
 	var query string
 	if len(words) == 1 && words[0] == "-" {
-		body, tooLarge, err := readCappedStdin(os.Stdin, maxQueryStdinBytes)
+		body, tooLarge, err := readCappedStdin(ctx, os.Stdin, maxQueryStdinBytes)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return fail(stderr, codeInvalidFlag, "interrupted while reading query from stdin")
+			}
 			return fail(stderr, codeInvalidFlag, "cannot read query from stdin")
 		}
 		if tooLarge {

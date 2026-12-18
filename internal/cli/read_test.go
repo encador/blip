@@ -961,6 +961,79 @@ func TestReadStdinSingleKeepsSingleExits(t *testing.T) {
 	}
 }
 
+// Cancellation while either command waits for an open empty stdin pipe must
+// return promptly with one invalid_flag JSON line saying stdin was interrupted,
+// before the writer closes and without starting a request.
+func TestCLIStdinCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "read", args: []string{"read", "--no-proxy", "-"}},
+		{name: "search", args: []string{"search", "--no-proxy", "-"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearReadProxyEnv(t)
+			oldStdin := os.Stdin
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.Stdin = r
+			ctx, cancel := context.WithCancel(context.Background())
+			var out, errb bytes.Buffer
+			started := make(chan struct{})
+			done := make(chan struct{})
+			var code int
+			go func() {
+				close(started)
+				code = cli.Run(ctx, tc.args, &out, &errb)
+				close(done)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				_ = w.Close()
+				_ = r.Close()
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					t.Errorf("%s: command did not return after cleanup closed stdin", tc.name)
+				}
+				os.Stdin = oldStdin
+			})
+			<-started
+			// Give the live command time to enter its stdin wait without an
+			// internal hook; the writer stays open throughout.
+			select {
+			case <-done:
+				t.Fatalf("%s: command returned exit %d before stdin cancellation", tc.name, code)
+			case <-time.After(200 * time.Millisecond):
+			}
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s: command did not return within 2s of cancellation while the pipe writer stayed open", tc.name)
+			}
+			stderr := errb.String()
+			if code != 2 || out.Len() != 0 {
+				t.Fatalf("%s: exit %d, stdout %q, stderr %q; want exit 2 with empty stdout", tc.name, code, out.String(), stderr)
+			}
+			if strings.Count(stderr, "\n") != 1 || !strings.HasSuffix(stderr, "\n") {
+				t.Fatalf("%s: stderr %q, want exactly one JSON line", tc.name, stderr)
+			}
+			kind, msg := decodeErr(t, stderr)
+			if kind != "invalid_flag" {
+				t.Fatalf("%s: error code %q, want invalid_flag", tc.name, kind)
+			}
+			lower := strings.ToLower(msg)
+			if !strings.Contains(lower, "stdin") || !strings.Contains(lower, "interrupt") {
+				t.Fatalf("%s: message %q does not say stdin was interrupted", tc.name, msg)
+			}
+		})
+	}
+}
+
 func TestReadMultiAllBlockedExit7(t *testing.T) {
 	dead1, dead2 := deadURL(t), deadURL(t)
 

@@ -87,7 +87,7 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 
-	urls, usageMsg := readNamedURLs(fs.Args())
+	urls, usageMsg := readNamedURLs(ctx, fs.Args())
 	if usageMsg != "" {
 		return fail(stderr, codeInvalidFlag, usageMsg)
 	}
@@ -184,10 +184,13 @@ func readView(fs *pflag.FlagSet, outline bool, sections []string, links bool) (r
 // readNamedURLs returns the URLs one read invocation names: the positional
 // arguments, or one URL per stdin line when the only argument is "-". A
 // non-empty usageMsg reports the shapes that are refused.
-func readNamedURLs(args []string) (urls []string, usageMsg string) {
+func readNamedURLs(ctx context.Context, args []string) (urls []string, usageMsg string) {
 	if len(args) == 1 && args[0] == "-" {
-		body, tooLarge, err := readCappedStdin(os.Stdin, maxReadStdinBytes)
+		body, tooLarge, err := readCappedStdin(ctx, os.Stdin, maxReadStdinBytes)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, "interrupted while reading URLs from stdin"
+			}
 			return nil, fmt.Sprintf("cannot read URLs from stdin: %v", err)
 		}
 		if tooLarge {
