@@ -1,13 +1,13 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -106,13 +106,9 @@ identical wrapper.
 `
 
 type skillOutcome struct {
-	Path   string `json:"path"`
-	Status string `json:"status"`
-	Reason string `json:"reason,omitempty"`
-}
-
-type skillPayload struct {
-	Paths []skillOutcome `json:"paths"`
+	Path   string
+	Status string
+	Reason string
 }
 
 type skillFailure struct {
@@ -221,7 +217,8 @@ func runSkillLeaf(leaf string, args []string, stdout, stderr io.Writer) int {
 func runSkillChange(op string, stdout, stderr io.Writer) int {
 	shared, claude, err := resolveSkillPaths()
 	if err != nil {
-		return fail(stderr, codeSkillIO, fmt.Sprintf("skill %s failed: %v", op, err))
+		fmt.Fprintf(stderr, "skill %s failed: %s\n", op, err)
+		return exitError
 	}
 
 	results := make([]skillPathResult, 0, 2)
@@ -236,42 +233,28 @@ func runSkillChange(op string, stdout, stderr io.Writer) int {
 		results = append(results, handleSkillPath(op, claude))
 	}
 
-	hasConflict, hasIO := false, false
-	outcomes := make([]skillOutcome, 0, len(results))
+	failed := false
 	for _, result := range results {
-		outcomes = append(outcomes, result.outcome)
-		if result.failure == nil {
-			continue
-		}
-		if result.failure.code == codeSkillIO {
-			hasIO = true
-		} else {
-			hasConflict = true
+		if result.failure != nil {
+			failed = true
+			break
 		}
 	}
-	if hasConflict || hasIO {
-		code := codeSkillConflict
-		if hasIO {
-			code = codeSkillIO
-		}
-		return fail(stderr, code, fmt.Sprintf("skill %s failed: %s", op, formatSkillResults(results)))
+	if failed {
+		fmt.Fprintf(stderr, "skill %s failed\n%s\n", op, formatSkillResults(results))
+		return exitError
 	}
-
-	payload, err := json.Marshal(skillPayload{Paths: outcomes})
-	if err != nil {
-		return fail(stderr, codeSkillIO, fmt.Sprintf("skill %s failed: could not render result", op))
-	}
-	fmt.Fprintf(stdout, "%s\n", payload)
+	fmt.Fprintln(stdout, formatSkillResults(results))
 	return exitOK
 }
 
 func resolveSkillPaths() (shared, claude string, err error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "", "", fmt.Errorf("cannot determine home directory: %v", err)
+		return "", "", fmt.Errorf("cannot determine home directory: %s", skillEscape(err.Error()))
 	}
 	if !filepath.IsAbs(home) {
-		return "", "", fmt.Errorf("home directory %q is not absolute", home)
+		return "", "", fmt.Errorf("home directory %s is not absolute", strconv.Quote(home))
 	}
 	shared = filepath.Join(home, ".agents", "skills", "blip", "SKILL.md")
 	claude = filepath.Join(home, ".claude", "skills", "blip", "SKILL.md")
@@ -300,10 +283,10 @@ func handleSkillPath(op, wrapper string) skillPathResult {
 				return completedSkillPath(wrapper, "absent")
 			}
 			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return failedSkillPath(wrapper, codeSkillIO, fmt.Sprintf("cannot create skill directory: %v", err))
+				return failedSkillPath(wrapper, codeSkillIO, skillErrorReason("cannot create skill directory", err))
 			}
 		} else {
-			return failedSkillPath(wrapper, codeSkillIO, fmt.Sprintf("cannot inspect skill directory: %v", err))
+			return failedSkillPath(wrapper, codeSkillIO, skillErrorReason("cannot inspect skill directory", err))
 		}
 	} else {
 		if info.Mode()&os.ModeSymlink != 0 {
@@ -324,11 +307,11 @@ func handleSkillPath(op, wrapper string) skillPathResult {
 				return completedSkillPath(wrapper, "absent")
 			}
 			if err := createSkillWrapperExclusive(wrapper); err != nil {
-				return failedSkillPath(wrapper, codeSkillIO, fmt.Sprintf("cannot create skill wrapper: %v", err))
+				return failedSkillPath(wrapper, codeSkillIO, skillErrorReason("cannot create skill wrapper", err))
 			}
 			return completedSkillPath(wrapper, "installed")
 		}
-		return failedSkillPath(wrapper, codeSkillIO, fmt.Sprintf("cannot inspect skill wrapper: %v", err))
+		return failedSkillPath(wrapper, codeSkillIO, skillErrorReason("cannot inspect skill wrapper", err))
 	}
 
 	if !wrapperInfo.Mode().IsRegular() {
@@ -344,7 +327,7 @@ func handleSkillPath(op, wrapper string) skillPathResult {
 
 	matches, err := wrapperMatches(wrapper, wrapperInfo.Size())
 	if err != nil {
-		return failedSkillPath(wrapper, codeSkillIO, fmt.Sprintf("cannot read skill wrapper: %v", err))
+		return failedSkillPath(wrapper, codeSkillIO, skillErrorReason("cannot read skill wrapper", err))
 	}
 	if !matches {
 		return failedSkillPath(wrapper, codeSkillConflict, "existing skill wrapper differs from the bundled wrapper")
@@ -353,7 +336,7 @@ func handleSkillPath(op, wrapper string) skillPathResult {
 		return completedSkillPath(wrapper, "unchanged")
 	}
 	if err := os.Remove(wrapper); err != nil {
-		return failedSkillPath(wrapper, codeSkillIO, fmt.Sprintf("cannot remove skill wrapper: %v", err))
+		return failedSkillPath(wrapper, codeSkillIO, skillErrorReason("cannot remove skill wrapper", err))
 	}
 	return completedSkillPath(wrapper, "removed")
 }
@@ -392,17 +375,36 @@ func wrapperMatches(path string, size int64) (bool, error) {
 	return string(data) == skillWrapper, nil
 }
 
+// skillEscape renders dynamic text as printable single-line data, preserving
+// printable Unicode while escaping quotes, backslashes, controls, and invalid
+// UTF-8 bytes.
+func skillEscape(s string) string {
+	quoted := strconv.Quote(s)
+	return quoted[1 : len(quoted)-1]
+}
+
+func skillErrorReason(action string, err error) string {
+	return action + ": " + skillEscape(err.Error())
+}
+
 func formatSkillResults(results []skillPathResult) string {
-	parts := make([]string, 0, len(results))
+	lines := make([]string, 0, len(results))
 	for _, result := range results {
-		switch {
-		case result.failure != nil:
-			parts = append(parts, fmt.Sprintf("%s: %s: %s", result.failure.code, result.outcome.Path, result.failure.detail))
-		case result.outcome.Reason != "":
-			parts = append(parts, fmt.Sprintf("%s: %s (%s)", result.outcome.Status, result.outcome.Path, result.outcome.Reason))
-		default:
-			parts = append(parts, fmt.Sprintf("%s: %s", result.outcome.Status, result.outcome.Path))
+		status := result.outcome.Status
+		reason := result.outcome.Reason
+		if result.failure != nil {
+			status = "filesystem error"
+			if result.failure.code == codeSkillConflict {
+				status = "conflict"
+			}
+			reason = result.failure.detail
+		}
+		path := strconv.Quote(result.outcome.Path)
+		if reason != "" {
+			lines = append(lines, fmt.Sprintf("%s: %s (%s)", status, path, reason))
+		} else {
+			lines = append(lines, fmt.Sprintf("%s: %s", status, path))
 		}
 	}
-	return strings.Join(parts, "; ")
+	return strings.Join(lines, "\n")
 }

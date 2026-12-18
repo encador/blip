@@ -5,11 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -375,29 +375,56 @@ func globalFlags(t *testing.T, text string) []string {
 }
 
 type skillOutcome struct {
-	Path   string `json:"path"`
-	Status string `json:"status"`
-	Reason string `json:"reason,omitempty"`
+	Path   string
+	Status string
+	Reason string
+}
+
+func requirePlainSkillOutput(t *testing.T, label, text string) {
+	t.Helper()
+	for _, r := range text {
+		if r != '\n' && !strconv.IsPrint(r) {
+			t.Fatalf("%s: output contains raw nonprintable %q (U+%04X): %q", label, r, r, text)
+		}
+	}
+}
+
+func hasSkillStatusPrefix(line, status string) bool {
+	if !strings.HasPrefix(line, status) {
+		return false
+	}
+	if len(line) == len(status) {
+		return true
+	}
+	b := line[len(status)]
+	return !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_')
+}
+
+func checkSkillLine(t *testing.T, label, line string, want skillOutcome) {
+	t.Helper()
+	if !hasSkillStatusPrefix(line, want.Status) {
+		t.Errorf("%s: line %q does not start with status %q", label, line, want.Status)
+	}
+	if quoted := strconv.Quote(want.Path); !strings.Contains(line, quoted) {
+		t.Errorf("%s: line %q lacks Go-quoted path %s", label, line, quoted)
+	}
+	if want.Reason != "" && !strings.Contains(line, want.Reason) {
+		t.Errorf("%s: line %q lacks reason %q", label, line, want.Reason)
+	}
 }
 
 func wantSkillOutcomes(t *testing.T, label, stdout string, want ...skillOutcome) {
 	t.Helper()
-	var top map[string][]map[string]string
-	if strings.Count(stdout, "\n") != 1 || !strings.HasSuffix(stdout, "\n") || json.Unmarshal([]byte(stdout), &top) != nil {
-		t.Fatalf("%s: want one JSON line with paths object, got %q", label, stdout)
+	requirePlainSkillOutput(t, label, stdout)
+	if stdout == "" || !strings.HasSuffix(stdout, "\n") {
+		t.Fatalf("%s: want newline-terminated plain lines, got %q", label, stdout)
 	}
-	got, ok := top["paths"]
-	if !ok || len(top) != 1 || len(got) != len(want) {
-		t.Fatalf("%s: got %q, want only paths with %d entries %+v", label, stdout, len(want), want)
+	lines := strings.Split(strings.TrimSuffix(stdout, "\n"), "\n")
+	if len(lines) != len(want) {
+		t.Fatalf("%s: got %d plain lines %q, want %d outcomes %+v", label, len(lines), stdout, len(want), want)
 	}
 	for i, w := range want {
-		wantEntry := map[string]string{"path": w.Path, "status": w.Status}
-		if w.Reason != "" {
-			wantEntry["reason"] = w.Reason
-		}
-		if !maps.Equal(got[i], wantEntry) {
-			t.Errorf("%s: paths[%d] = %v, want %v", label, i, got[i], wantEntry)
-		}
+		checkSkillLine(t, label, lines[i], w)
 	}
 }
 
@@ -523,24 +550,53 @@ func checkReadSizeAndStreamAdvice(t *testing.T, surface, out string) {
 	}
 }
 
-func wantMessagePathStatus(t *testing.T, label, msg, path, otherPath, status, reason string) {
+func wantSkillFailure(t *testing.T, label, op string, code int, stdout, stderr string, want ...skillOutcome) []string {
 	t.Helper()
-	if reason != "" && !strings.Contains(msg, reason) {
-		t.Errorf("%s: message %q lacks exact reason %q for %q", label, msg, reason, path)
+	if code != 2 || stdout != "" {
+		t.Fatalf("%s: want exit 2 with empty stdout, got exit %d, stdout %q, stderr %q", label, code, stdout, stderr)
 	}
-	pathAt, otherAt := strings.Index(msg, path), strings.Index(msg, otherPath)
-	for _, loc := range regexp.MustCompile(`(?i)\b`+regexp.QuoteMeta(status)+`\b`).FindAllStringIndex(msg, -1) {
-		fields := strings.Fields(strings.TrimRight(msg[:loc[0]], " \t\r\n(\"'[].,;:"))
-		negated := false
-		if len(fields) > 0 {
-			prev := strings.ToLower(strings.Trim(fields[len(fields)-1], ".,;:()[]\"'"))
-			negated = prev == "not" || prev == "never" || prev == "no" || strings.HasSuffix(prev, "n't")
-		}
-		if !negated && max(loc[0]-pathAt, pathAt-loc[0]) < max(loc[0]-otherAt, otherAt-loc[0]) {
-			return
+	requirePlainSkillOutput(t, label, stderr)
+	if stderr == "" || !strings.HasSuffix(stderr, "\n") {
+		t.Fatalf("%s: want newline-terminated plain text on stderr, got %q", label, stderr)
+	}
+	lines := strings.Split(strings.TrimSuffix(stderr, "\n"), "\n")
+	if len(lines) != len(want)+1 {
+		t.Fatalf("%s: want one heading line and %d destination lines, got %d lines: %q", label, len(want), len(lines), stderr)
+	}
+	diagnostic := "skill " + op + " failed"
+	if !strings.HasPrefix(lines[0], diagnostic) {
+		t.Fatalf("%s: first line %q lacks operation heading %q", label, lines[0], diagnostic)
+	}
+	dest := lines[1:]
+	for i, w := range want {
+		checkSkillLine(t, label, dest[i], w)
+	}
+	return dest
+}
+
+func wantSkillTextCLIError(t *testing.T, label, op string, code int, stdout, stderr string, wants ...string) string {
+	t.Helper()
+	if code != 2 || stdout != "" {
+		t.Fatalf("%s: want exit 2 with empty stdout, got exit %d, stdout %q, stderr %q", label, code, stdout, stderr)
+	}
+	requirePlainSkillOutput(t, label, stderr)
+	if stderr == "" || !strings.HasSuffix(stderr, "\n") || strings.Count(stderr, "\n") != 1 {
+		t.Fatalf("%s: want one newline-terminated text line on stderr, got %q", label, stderr)
+	}
+	line := strings.TrimSuffix(stderr, "\n")
+	if json.Valid([]byte(line)) {
+		t.Fatalf("%s: want human-readable diagnostic, got JSON %q", label, line)
+	}
+	diagnostic := "skill " + op + " failed"
+	if !strings.Contains(line, diagnostic) {
+		t.Fatalf("%s: line %q lacks operation diagnostic %q", label, line, diagnostic)
+	}
+	for _, want := range wants {
+		if !strings.Contains(line, want) {
+			t.Fatalf("%s: line %q lacks %q", label, line, want)
 		}
 	}
-	t.Errorf("%s: message %q does not associate %s status with path %q", label, msg, status, path)
+	return line
 }
 
 func wantSkillWrapper(t *testing.T, content string) {
@@ -722,6 +778,8 @@ func TestSkillMissingHome(t *testing.T) {
 		for _, op := range []string{"install", "remove"} {
 			name := op + " " + home.name + " HOME"
 			t.Run(name, func(t *testing.T) {
+				work := t.TempDir()
+				t.Chdir(work)
 				t.Setenv("PATH", t.TempDir())
 				t.Setenv("HOME", "")
 				if !home.empty {
@@ -730,9 +788,31 @@ func TestSkillMissingHome(t *testing.T) {
 					}
 				}
 				code, out, errOut := runCLIRaw("skill", op)
-				wantJSONCLIError(t, name, code, out, errOut, "skill_io")
+				wantSkillTextCLIError(t, name, op, code, out, errOut, "home directory", "not defined")
+				if entries, err := os.ReadDir(work); err != nil || len(entries) != 0 {
+					t.Fatalf("%s: unresolved HOME touched paths: %v (%v)", name, entries, err)
+				}
 			})
 		}
+	}
+}
+
+func TestSkillRelativeHome(t *testing.T) {
+	clearReadProxyEnv(t)
+	work, bin := t.TempDir(), t.TempDir()
+	t.Chdir(work)
+	relative := "relative-home-café-\n-\x1b[31m"
+	t.Setenv("HOME", relative)
+	t.Setenv("PATH", bin)
+	for _, op := range []string{"install", "remove"} {
+		t.Run(op, func(t *testing.T) {
+			code, out, errOut := runCLIRaw("skill", op)
+			wantSkillTextCLIError(t, op+" relative HOME", op, code, out, errOut,
+				"home directory", "not absolute", "relative-home-café-", `\n`, `\x1b`)
+			if entries, err := os.ReadDir(work); err != nil || len(entries) != 0 {
+				t.Fatalf("%s: relative HOME touched paths: %v (%v)", op, entries, err)
+			}
+		})
 	}
 }
 
@@ -829,6 +909,92 @@ func TestSkillInstallSkipsWithoutInspectingClaude(t *testing.T) {
 	}
 }
 
+func TestSkillInstallAndRemoveWithEscapedHome(t *testing.T) {
+	clearReadProxyEnv(t)
+	home := filepath.Join(t.TempDir(), "café-\"q\"-\\-\n-\x1b[31m-\u2028-home")
+	must(t, os.MkdirAll(home, 0o755))
+	bin := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", bin)
+	t.Setenv("BLIP_PROXIES", filepath.Join(t.TempDir(), "absent"))
+	shared, claude := skillHomePaths(home)
+	skipped := skillOutcome{Path: claude, Status: "skipped", Reason: reasonClaudeNotFound}
+
+	wantSkillOutcomes(t, "escaped install without Claude",
+		runSkillSuccess(t, "escaped install without Claude", "skill", "install"),
+		skillOutcome{Path: shared, Status: "installed"}, skipped)
+	wantSkillWrapper(t, readTestFile(t, shared))
+	requireAbsent(t, "escaped install without Claude", claude)
+
+	marker := addClaudeSentinel(t, bin)
+	wantSkillOutcomes(t, "escaped install with Claude",
+		runSkillSuccess(t, "escaped install with Claude", "skill", "install"),
+		skillOutcome{Path: shared, Status: "unchanged"}, skillOutcome{Path: claude, Status: "installed"})
+	requireClaudeNotInvoked(t, "escaped install with Claude", marker)
+	wantSkillWrapper(t, readTestFile(t, claude))
+
+	wantSkillOutcomes(t, "escaped remove",
+		runSkillSuccess(t, "escaped remove", "skill", "remove"),
+		skillOutcome{Path: shared, Status: "removed"}, skillOutcome{Path: claude, Status: "removed"})
+	requireClaudeNotInvoked(t, "escaped remove", marker)
+	requireAbsent(t, "escaped remove", shared)
+	requireAbsent(t, "escaped remove", claude)
+}
+
+func TestSkillFailureEscapesDynamicFilesystemDiagnostic(t *testing.T) {
+	clearReadProxyEnv(t)
+	home := filepath.Join(t.TempDir(), "café-\"q\"-\\-\n-\x1b[31m-\u2028-home")
+	must(t, os.MkdirAll(home, 0o755))
+	bin := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", bin)
+	t.Setenv("BLIP_PROXIES", filepath.Join(t.TempDir(), "absent"))
+	shared, claude := skillHomePaths(home)
+	skillDir := filepath.Dir(shared)
+	const agentsContent = "regular file at .agents\n"
+	agents := filepath.Join(home, ".agents")
+	writeTestFile(t, agents, agentsContent, 0o600)
+	checkAgents := func(label string) {
+		t.Helper()
+		if info, err := os.Lstat(agents); err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("%s: .agents regular file not preserved: info %v error %v", label, info, err)
+		}
+		wantFileContent(t, label+" .agents", agents, agentsContent)
+	}
+	marker := addClaudeSentinel(t, bin)
+	quotedSkillDir := strconv.Quote(skillDir)
+	bareSkillDir := strings.TrimSuffix(strings.TrimPrefix(quotedSkillDir, `"`), `"`)
+	checkDiagnostic := func(label, line string) {
+		t.Helper()
+		_, reason, ok := strings.Cut(line, "cannot inspect skill directory")
+		if !ok {
+			t.Errorf("%s: line %q lacks existing inspect failure reason", label, line)
+			return
+		}
+		if !strings.Contains(reason, quotedSkillDir) && !strings.Contains(reason, bareSkillDir) {
+			t.Errorf("%s: reason %q lacks escaped embedded path %s", label, reason, quotedSkillDir)
+		}
+	}
+
+	code, out, errOut := runCLIRaw("skill", "install")
+	dest := wantSkillFailure(t, "escaped dynamic filesystem diagnostic/install", "install", code, out, errOut,
+		skillOutcome{Path: shared, Status: "filesystem error", Reason: "not a directory"},
+		skillOutcome{Path: claude, Status: "installed"})
+	checkDiagnostic("escaped dynamic filesystem diagnostic/install", dest[0])
+	requireClaudeNotInvoked(t, "escaped dynamic filesystem diagnostic/install", marker)
+	wantSkillWrapper(t, readTestFile(t, claude))
+	checkAgents("escaped dynamic filesystem diagnostic/install")
+
+	code, out, errOut = runCLIRaw("skill", "remove")
+	dest = wantSkillFailure(t, "escaped dynamic filesystem diagnostic/remove", "remove", code, out, errOut,
+		skillOutcome{Path: shared, Status: "filesystem error", Reason: "not a directory"},
+		skillOutcome{Path: claude, Status: "removed"})
+	checkDiagnostic("escaped dynamic filesystem diagnostic/remove", dest[0])
+	requireClaudeNotInvoked(t, "escaped dynamic filesystem diagnostic/remove", marker)
+	requireAbsent(t, "escaped dynamic filesystem diagnostic/remove claude", claude)
+	checkAgents("escaped dynamic filesystem diagnostic/remove")
+}
+
 const (
 	foreignWrapper = "foreign wrapper\n"
 	editedWrapper  = "---\nname: blip\ndescription: edited regular wrapper\n---\n\nEdited wrapper body.\n"
@@ -915,31 +1081,53 @@ func setupSkillFixture(t *testing.T, kind, op, home, wrapper string) func() {
 }
 
 func TestSkillConflictAndIO(t *testing.T) {
+	type expectation struct {
+		status, reason string
+	}
 	type failureCase struct {
-		name, op, kind, failSide, wantCode, wantOther string
-		claude                                        bool
+		name, op, kind, failSide, wantOther string
+		wantShared, wantClaude              expectation
+		claude                              bool
 	}
 	var cases []failureCase
-	for _, fixture := range []struct{ name, kind, wantCode string }{
-		{"foreign regular wrapper", "foreign", "skill_conflict"},
-		{"edited regular wrapper", "edited", "skill_conflict"},
-		{"partial regular wrapper", "partial", "skill_conflict"},
-		{"symlink at wrapper", "symlink-wrapper", "skill_conflict"},
-		{"symlink at skill directory", "symlink-dir", "skill_conflict"},
-		{"directory at wrapper", "dir-wrapper", "skill_conflict"},
-		{"regular file at parent", "parent-file", "skill_io"},
+	for _, fixture := range []struct{ name, kind, status, reason string }{
+		{"foreign regular wrapper", "foreign", "conflict", "existing skill wrapper differs from the bundled wrapper"},
+		{"edited regular wrapper", "edited", "conflict", "existing skill wrapper differs from the bundled wrapper"},
+		{"partial regular wrapper", "partial", "conflict", "existing skill wrapper differs from the bundled wrapper"},
+		{"symlink at wrapper", "symlink-wrapper", "conflict", "skill wrapper is a symlink"},
+		{"symlink at skill directory", "symlink-dir", "conflict", "skill directory is a symlink"},
+		{"directory at wrapper", "dir-wrapper", "conflict", "skill wrapper is a directory, not a regular file"},
+		{"regular file at parent", "parent-file", "filesystem error", "skill directory path is a regular file, not a directory"},
 	} {
+		failed := expectation{status: fixture.status, reason: fixture.reason}
 		cases = append(cases,
-			failureCase{name: fixture.name + "/install", op: "install", kind: fixture.kind, failSide: "shared", wantCode: fixture.wantCode, wantOther: "installed", claude: true},
-			failureCase{name: fixture.name + "/remove", op: "remove", kind: fixture.kind, failSide: "shared", wantCode: fixture.wantCode, wantOther: "removed", claude: true},
+			failureCase{name: fixture.name + "/install", op: "install", kind: fixture.kind, failSide: "shared",
+				wantShared: failed, wantClaude: expectation{status: "installed"}, wantOther: "installed", claude: true},
+			failureCase{name: fixture.name + "/remove", op: "remove", kind: fixture.kind, failSide: "shared",
+				wantShared: failed, wantClaude: expectation{status: "removed"}, wantOther: "removed", claude: true},
 		)
 	}
 	cases = append(cases,
-		failureCase{name: "claude parent regular file/install", op: "install", kind: "parent-file", failSide: "claude", wantCode: "skill_io", wantOther: "installed", claude: true},
-		failureCase{name: "claude symlink at wrapper/remove", op: "remove", kind: "symlink-wrapper", failSide: "claude", wantCode: "skill_conflict", wantOther: "removed", claude: true},
-		failureCase{name: "mixed conflict and IO/install", op: "install", kind: "mixed", wantCode: "skill_io", claude: true},
-		failureCase{name: "mixed conflict and IO/remove", op: "remove", kind: "mixed", wantCode: "skill_io", claude: true},
-		failureCase{name: "shared conflict without Claude/install", op: "install", kind: "foreign", failSide: "shared", wantCode: "skill_conflict", wantOther: "skipped", claude: false},
+		failureCase{name: "claude parent regular file/install", op: "install", kind: "parent-file", failSide: "claude",
+			wantShared: expectation{status: "installed"},
+			wantClaude: expectation{status: "filesystem error", reason: "skill directory path is a regular file, not a directory"},
+			wantOther:  "installed", claude: true},
+		failureCase{name: "claude symlink at wrapper/remove", op: "remove", kind: "symlink-wrapper", failSide: "claude",
+			wantShared: expectation{status: "removed"},
+			wantClaude: expectation{status: "conflict", reason: "skill wrapper is a symlink"},
+			wantOther:  "removed", claude: true},
+		failureCase{name: "mixed conflict and IO/install", op: "install", kind: "mixed",
+			wantShared: expectation{status: "conflict", reason: "existing skill wrapper differs from the bundled wrapper"},
+			wantClaude: expectation{status: "filesystem error", reason: "skill directory path is a regular file, not a directory"},
+			claude:     true},
+		failureCase{name: "mixed conflict and IO/remove", op: "remove", kind: "mixed",
+			wantShared: expectation{status: "conflict", reason: "existing skill wrapper differs from the bundled wrapper"},
+			wantClaude: expectation{status: "filesystem error", reason: "skill directory path is a regular file, not a directory"},
+			claude:     true},
+		failureCase{name: "shared conflict without Claude/install", op: "install", kind: "foreign", failSide: "shared",
+			wantShared: expectation{status: "conflict", reason: "existing skill wrapper differs from the bundled wrapper"},
+			wantClaude: expectation{status: "skipped", reason: reasonClaudeNotFound},
+			wantOther:  "skipped", claude: false},
 	)
 
 	for _, tc := range cases {
@@ -976,16 +1164,10 @@ func TestSkillConflictAndIO(t *testing.T) {
 			}
 
 			code, out, errOut := runCLIRaw("skill", tc.op)
-			msg := wantJSONCLIError(t, tc.name, code, out, errOut, tc.wantCode)
-			if !strings.Contains(msg, shared) || !strings.Contains(msg, claude) {
-				t.Errorf("failure message %q lacks full paths %q and %q", msg, shared, claude)
-			}
+			wantSkillFailure(t, tc.name, tc.op, code, out, errOut,
+				skillOutcome{Path: shared, Status: tc.wantShared.status, Reason: tc.wantShared.reason},
+				skillOutcome{Path: claude, Status: tc.wantClaude.status, Reason: tc.wantClaude.reason})
 			if tc.wantOther != "" {
-				reason := ""
-				if tc.wantOther == "skipped" {
-					reason = reasonClaudeNotFound
-				}
-				wantMessagePathStatus(t, tc.name, msg, otherPath, failPath, tc.wantOther, reason)
 				if tc.wantOther == "installed" {
 					wantSkillWrapper(t, readTestFile(t, otherPath))
 				} else {
