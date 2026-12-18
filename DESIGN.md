@@ -10,8 +10,9 @@ for delivery status.
 blip is a stateless Go CLI for AI agents: search the web through
 DuckDuckGo Lite, or read a named resource as Markdown or verbatim text
 according to its media type. Every invocation is one short-lived
-process. There is no service to start, no managed state, no cache or history,
-and no prompts. Search has one provider and one fixed origin. It never falls
+process. There is no service to start, no cache or history, and no prompts.
+Search and read keep no managed state; explicit skill installation only
+manages the wrapper files in §3. Search has one provider and one fixed origin. It never falls
 back to direct or another provider, but a winning proxy pool may retry
 through its alternates on qualifying failures (§6).
 
@@ -25,7 +26,7 @@ directory or background process. Other platforms are not gated.
 | path | responsibility |
 |---|---|
 | `main.go`, `internal/build` | signal cancellation, process exit, build metadata |
-| `internal/cli` | flags, dispatch, bounded stdin, output and exit codes |
+| `internal/cli` | flags, dispatch, help and skill, bounded stdin, output and exit codes |
 | `internal/search` | fixed DuckDuckGo origin, single-response policy, organic result parsing and sanitization |
 | `internal/read` | caller-named URLs and bounded redirect chains, extraction, document model and views |
 | `internal/egress` | shared browser-shaped GET builder and guarded direct/SOCKS transport; the caller supplies its destination policy |
@@ -42,24 +43,65 @@ teardown, use the old binary separately before replacing it.
 
 ## 3. Command surface
 
-The only commands are `blip search` and `blip read`. `--help` is available
-at the top level and on each command; `--version` is top-level only. Version
-prints three text lines: `blip <version>`, `commit <commit>`, `date <date>`
-(ldflags-injected, with development defaults).
+The commands are `blip search`, `blip read`, and `blip skill`. `--help` is
+available at the top level and on each command and skill subcommand;
+`--version` is top-level only. Version prints three text lines:
+`blip <version>`, `commit <commit>`, `date <date>` (ldflags-injected, with
+development defaults).
 
-Help is one composed document. Bare `blip` and top-level `--help` print
-exactly the same shared header and both sections; command help prints
-exactly its section. Help and version are text, exit 0, and make no
-requests. Global help describes the stream split and exit codes, and warns
-that piping output to another command can mask blip's exit status.
+Bare `blip` and top-level `--help` print the same compact index: the three
+commands, global flags, and pointers to command help and `blip skill show`.
+Bare `blip skill` and `blip skill --help` print the same subcommand index.
+Search and read help remain command references for syntax, flags, output,
+exit codes, proxy and target rules. On Linux terminal stdout, only the
+command names in the two indexes are cyan (SGR 36 and reset). Non-terminal
+stdout, nonempty `NO_COLOR`, and other platforms use plain help. Other
+output is never colored.
 
-Stdout carries only the payload: one JSON value on one line, except help
-and version, which are text. Stderr carries errors as
+`blip skill show` prints a complete, plain Markdown agent guide. It teaches
+the search-to-bounded-read workflow, search restrictions, choosing a read
+view, checking truncation and final URL, preserving exit status instead of
+piping to a reducer, and inspecting errors even on partial success. It
+points to command help for exact flags and proxy rules. Help, version,
+and the guide are text, exit 0, and need no home, harness, proxy, or network.
+
+Stdout carries only the payload: one JSON value on one line, except help,
+version, and the guide, which are text. Stderr carries errors as
 `{"error":{"code":"…","message":"…"}}`. CLI errors are `usage` when
 arguments are present but no command is parsed and neither help nor version
-is selected, `unknown_command` for an unrecognized command (with a
-`blip --help` hint), and `invalid_flag` for an invalid flag or argument.
-Unknown flags are rejected, including the old global `--url`.
+is selected, `unknown_command` for an unrecognized command (with a help
+hint), and `invalid_flag` for an invalid flag or argument. Unknown flags are
+rejected, including the old global `--url`. The three skill subcommands
+accept no arguments or options other than help.
+
+### Skill installation and removal
+
+`blip skill install` installs one portable Agent Skills wrapper under
+`~/.agents/skills/blip/SKILL.md` and also at `~/.claude/skills/blip/SKILL.md`
+if an executable named `claude` is on `PATH`. It does not run Claude. The
+wrapper requires agents to read the full `blip skill show` output without
+piping it into `head`, `tail`, or another reducer. Both copies have the
+same bytes; an installed exact match is unchanged. These are the default
+paths in the invoking user's home; project and custom harness paths are
+not managed. No settings, hooks, automatic install, or network activity.
+
+`blip skill remove` checks both paths regardless of `PATH` and removes
+only exact matching regular wrappers. Missing files are already absent.
+Both commands leave different content, nonregular or symlinked wrapper
+files, and symlinked `blip` skill directories untouched and report conflicts.
+Remove leaves directories and other files alone. Destinations are processed
+independently, without rollback, locks, or crash recovery.
+
+On success, install and remove emit a single JSON object with a `paths`
+array in shared-then-Claude order. Each entry has the resolved wrapper
+`path` and a `status`. Install uses `installed` or `unchanged`; when Claude
+is not detected it does not inspect the destination and reports `skipped`
+with `reason: "claude not found on PATH"`. Remove uses `removed` or `absent`
+and never skips on `PATH`. Only a skip has `reason`. A conflict or home or
+filesystem failure returns exit 2 and empty stdout, with `skill_conflict`
+or `skill_io` on stderr (`skill_io` wins if both occur). When paths are
+resolved, the error message names failures and reports the outcomes at the
+other paths, including changes already made or a skip and its reason.
 
 ## 4. Configuration
 
@@ -110,7 +152,7 @@ mode ever falls back to direct.
 | code | meaning |
 |---|---|
 | 0 | success (for multi-URL `read`: at least one URL produced content) |
-| 2 | bad arguments or blocked read target |
+| 2 | bad arguments, blocked read target, or skill installation/removal conflict or local I/O failure |
 | 3 | no search results or no extractable read content |
 | 4 | target unavailable: request transport failure |
 | 5 | upstream or policy error: unexpected response, too large, blocked redirect, unsupported media type, or HTTP error |
