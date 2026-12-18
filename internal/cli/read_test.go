@@ -131,11 +131,18 @@ func wantReadKeys(t *testing.T, label string, obj map[string]any, want ...string
 }
 
 // readSuccessKeys is the common direct success metadata plus the view's
-// data keys.
+// data keys. Body views (the views that carry chars) also carry the additive
+// full_chars field; array-only outline and links views omit it.
 func readSuccessKeys(data ...string) []string {
 	keys := []string{
 		"url", "final_url", "title", "published", "modified", "lang",
 		"content_type", "extraction", "needs_js", "truncated", "proxy_rotations",
+	}
+	for _, d := range data {
+		if d == "chars" {
+			keys = append(keys, "full_chars")
+			break
+		}
 	}
 	return append(keys, data...)
 }
@@ -297,6 +304,18 @@ func wantReadChars(t *testing.T, label string, doc map[string]any, want int) {
 	}
 	if c, _ := doc["content"].(string); v != float64(len([]rune(c))) {
 		t.Errorf("%s: chars %v does not equal the %d runes of content", label, v, len([]rune(c)))
+	}
+}
+
+func wantReadFullChars(t *testing.T, label string, doc map[string]any, want int) {
+	t.Helper()
+	v, ok := doc["full_chars"]
+	if !ok {
+		t.Errorf("%s: missing full_chars key", label)
+		return
+	}
+	if v != float64(want) {
+		t.Errorf("%s: full_chars %v, want %d", label, v, want)
 	}
 }
 
@@ -713,7 +732,7 @@ func TestReadInlineScriptNeedsJSFalse(t *testing.T) {
 func TestReadPassthroughNeedsJSKeyPresentAndFalse(t *testing.T) {
 	// A text/plain body cannot carry a script, so the passthrough branch
 	// emits the same fixed key false (measured: exit 0, content
-	// "Release notes are plain text.\n", chars 30, content_type echoed).
+	// "Release notes are plain text.", chars 29, content_type echoed).
 	page := readPageType(t, "text/plain; charset=utf-8", "Release notes are plain text.")
 
 	var out, errb bytes.Buffer
@@ -733,7 +752,7 @@ func TestReadPassthroughNeedsJSKeyPresentAndFalse(t *testing.T) {
 	if v != false {
 		t.Fatalf("needs_js %v, want false for a body that cannot carry a script", v)
 	}
-	if c, _ := doc["content"].(string); c != "Release notes are plain text.\n" {
+	if c, _ := doc["content"].(string); c != "Release notes are plain text." {
 		t.Fatalf("content %q, want the body emitted verbatim", c)
 	}
 	if ct, _ := doc["content_type"].(string); ct != "text/plain; charset=utf-8" {
@@ -758,6 +777,7 @@ func TestReadMultiMixedExit0(t *testing.T) {
 		t.Fatalf("every URL is an entry, got %d", len(arr))
 	}
 	wantReadDirectSuccess(t, "mixed good entry", arr[0], good, "Manual", "en", "text/html; charset=utf-8", false, "content", "chars")
+	wantReadFullChars(t, "mixed good entry", arr[0], 226)
 	if c, _ := arr[0]["content"].(string); !strings.Contains(c, "## Service") {
 		t.Fatalf("the good entry carries content, got %q", c)
 	}
@@ -903,6 +923,10 @@ func TestReadHelpStaysText(t *testing.T) {
 	if !strings.Contains(out.String(), "Usage:") {
 		t.Fatalf("read --help must print usage, got %q", out.String())
 	}
+}
+
+func TestReadHelpFullCharsAndStreams(t *testing.T) {
+	checkReadSizeAndStreamAdvice(t, "read help", runHelp(t, "read", "--help"))
 }
 
 // Case 2 of job 0289 (routing) — `read --help` prints read's own section,
@@ -1951,26 +1975,31 @@ const readSectionSelectPage = `<!doctype html>
 func TestReadSectionSelectionAndCaps(t *testing.T) {
 	const contentType = "text/html; charset=utf-8"
 	page := readPage(t, readSectionSelectPage)
+	reverseDuplicate := []string{"--section", "setup", "--section", "service", "--section", "service"}
 
 	for _, tc := range []struct {
-		name string
-		args []string
-		want []struct {
+		name      string
+		args      []string
+		maxChars  string
+		truncated bool
+		want      []struct {
 			id, title string
 			chars     int
 		}
-		content string
-		chars   int
+		content   string
+		chars     int
+		fullChars int
 	}{
 		{
 			name: "id order and repeat",
-			args: []string{"--section", "setup", "--section", "service", "--section", "service"},
+			args: reverseDuplicate,
 			want: []struct {
 				id, title string
 				chars     int
 			}{{"service", "Service", 90}, {"setup", "Setup", 79}},
-			content: "## Service\n\nThe service handles requests with care and answers politely every single time.\n\n## Setup\n\nRun the installer once and follow the steps it prints on the console.\n",
-			chars:   172,
+			content:   "## Service\n\nThe service handles requests with care and answers politely every single time.\n\n## Setup\n\nRun the installer once and follow the steps it prints on the console.\n",
+			chars:     172,
+			fullChars: 172,
 		},
 		{
 			name: "exact title",
@@ -1979,8 +2008,9 @@ func TestReadSectionSelectionAndCaps(t *testing.T) {
 				id, title string
 				chars     int
 			}{{"setup", "Setup", 79}},
-			content: "## Setup\n\nRun the installer once and follow the steps it prints on the console.\n",
-			chars:   80,
+			content:   "## Setup\n\nRun the installer once and follow the steps it prints on the console.\n",
+			chars:     80,
+			fullChars: 80,
 		},
 		{
 			name: "duplicate title first match",
@@ -1989,8 +2019,9 @@ func TestReadSectionSelectionAndCaps(t *testing.T) {
 				id, title string
 				chars     int
 			}{{"using-service", "Using Service", 82}},
-			content: "## Using Service\n\nFirst using-service section with its own prose to fill the line.\n",
-			chars:   83,
+			content:   "## Using Service\n\nFirst using-service section with its own prose to fill the line.\n",
+			chars:     83,
+			fullChars: 83,
 		},
 		{
 			name: "id wins over literal title",
@@ -1999,12 +2030,25 @@ func TestReadSectionSelectionAndCaps(t *testing.T) {
 				id, title string
 				chars     int
 			}{{"service-2", "Service", 87}},
-			content: "## Service\n\nThe second service section repeats the heading with different prose inside.\n",
-			chars:   88,
+			content:   "## Service\n\nThe second service section repeats the heading with different prose inside.\n",
+			chars:     88,
+			fullChars: 88,
+		},
+		{
+			name:      "reverse duplicate metadata does not fit",
+			args:      reverseDuplicate,
+			maxChars:  "1",
+			truncated: true,
+			content:   "… 2 section entries omitted (30 chars)\n",
+			chars:     39,
+			fullChars: 172,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := append([]string{"read", "--allow-private", "--no-proxy"}, tc.args...)
+			if tc.maxChars != "" {
+				args = append(args, "--max-chars", tc.maxChars)
+			}
 			args = append(args, page)
 			var out, errb bytes.Buffer
 			code := runCLI(t, &out, &errb, args...)
@@ -2012,7 +2056,7 @@ func TestReadSectionSelectionAndCaps(t *testing.T) {
 				t.Fatalf("%s: exit code %d, want 0", tc.name, code)
 			}
 			doc := decodeReadArray(t, out.String())[0]
-			wantReadDirectSuccess(t, tc.name, doc, page, "Operations Guide", "en", contentType, false, "sections", "content", "chars")
+			wantReadDirectSuccess(t, tc.name, doc, page, "Operations Guide", "en", contentType, tc.truncated, "sections", "content", "chars")
 			sections := wantReadEntryArray(t, tc.name, doc, "sections", len(tc.want))
 			for i, w := range tc.want {
 				wantReadSectionEntry(t, fmt.Sprintf("%s entry %d", tc.name, i), sections[i], w.id, 2, w.title, w.chars)
@@ -2021,6 +2065,7 @@ func TestReadSectionSelectionAndCaps(t *testing.T) {
 				t.Fatalf("%s: content %q, want %q", tc.name, c, tc.content)
 			}
 			wantReadChars(t, tc.name, doc, tc.chars)
+			wantReadFullChars(t, tc.name, doc, tc.fullChars)
 		})
 	}
 

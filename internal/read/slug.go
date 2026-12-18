@@ -532,15 +532,18 @@ func looksLikeAutolink(s string) bool {
 // and rides the same cascade. The truncation flag is the cascade's own
 // outcome, never merely the fact that the cascade ran: a body that lands
 // exactly at the cap by the fit measure (its terminator's newline is the
-// accepted overshoot) drops and cuts nothing, so it is not truncated.
-func assemble(preamble string, sections []mdSection, maxChars int) (string, bool) {
+// accepted overshoot) drops and cuts nothing, so it is not truncated. The
+// returned total is the complete uncapped joined width the fit test
+// measured, reused by the default HTML view for full_chars.
+func assemble(preamble string, sections []mdSection, maxChars int) (string, bool, int) {
 	parts := chunks(sections)
-	if joinedTotal(preamble, parts) <= maxChars {
+	total := joinedTotal(preamble, parts)
+	if total <= maxChars {
 		// The whole body fits the cap: nothing was dropped or cut.
-		return joinParts(preamble, parts, ""), false
+		return joinParts(preamble, parts, ""), false, total
 	}
 	r := capCascade(preamble, parts, maxChars, true)
-	return r.content("sections"), r.truncated()
+	return r.content("sections"), r.truncated(), total
 }
 
 func chunks(sections []mdSection) []string {

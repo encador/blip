@@ -93,8 +93,12 @@ const helpRead = `Usage:
 Read URLs are positional and repeatable; "-" reads the URL list from stdin,
 one URL per line.
 
-Output is one JSON array on stdout, one object per URL, in input order —
-whatever the count.
+One successful URL returns a one-element JSON array on stdout, including
+array-only outline or links results and marker-only section results. For a
+failed single-URL invocation, one failed URL leaves stdout empty and writes
+a JSON error to stderr with its specific exit status; a single URL keeps
+its own exit code (2, 3, 4 or 5), including 2 for a blocked_target, rather
+than the multi-URL exits.
 
 Read flags:
   --max-chars int         character budget per URL (default 20000; 0 means the default)
@@ -110,25 +114,41 @@ per-URL rune budget (not a JSON size limit), 20000 by default and 0 selecting
 the default.
 
 Each view carries the common metadata and only its selected data keys: the
-default view returns content and chars from the full body cascade; --outline
-returns only outline, the whole-entry prefix by the existing entry weights;
---section returns sections, content and chars, drawing only the selected
-section metadata first by entry weights and giving the body cascade the
-remainder; --links returns only links, the longest document-order whole-entry
-prefix weighed by text plus URL runes, with no clipping and no skip-ahead. An
-applicable array is [] when empty, never null or absent; an unselected data
-key is absent. Array-only views report omission only through truncated (true
-when nonempty data was cut or none fit, false when there was nothing to omit)
-and emit no marker prose. Body views count chars as the runes in emitted
-content, including markers; omission markers do not count against the budget
-and can put output over it. truncated is true exactly when selected data was
-cut or omitted by the cap.
+default view returns content, chars and full_chars from the full body
+cascade; --outline returns only outline, the whole-entry prefix by the
+existing entry weights; --section returns sections, content, chars and
+full_chars, drawing only the selected section metadata first by entry
+weights and giving the body cascade the remainder; --links returns only
+links, the longest document-order whole-entry prefix weighed by text plus
+URL runes, with no clipping and no skip-ahead. An applicable array is []
+when empty, never null or absent; an unselected data key is absent.
+Array-only views report omission only through truncated (true when nonempty
+data was cut or none fit, false when there was nothing to omit) and emit no
+marker prose. Body views (default and --section) always carry full_chars,
+even when the content is marker-only or the count is zero: full_chars counts
+runes in the complete selected body before the cap, with no omission
+markers, metadata weights, JSON bytes or transport bytes. For a default read
+of a non-HTML media type it counts the decoded pass-through body; for a
+default HTML read it counts the untruncated assembled Markdown with its own
+joins and final newline; for --section it counts all matched sections
+deduplicated in document order, with no preamble or unselected sections.
+For a default read, rerun with --max-chars set to full_chars; that cap
+returns the complete, unchanged content exactly. --section needs extra
+budget for metadata, so its full_chars is not the whole section-view
+budget. chars counts emitted runes including markers; omission markers do
+not count against the budget and can put output over it. truncated is true
+exactly when selected data was cut or omitted by the cap, including a
+pass-through default preview that loses original whitespace even when the
+normalized preview fits.
 
-Multi-URL semantics: every URL is processed even if some fail. A failed URL
-is an entry pairing its url with an error object whose code and message keys
-mirror the stderr error; check error.code per entry. At least one URL that
-produced content is exit 0, none at all is exit 7. A single URL keeps its
-own 3/4/5.
+Multi-URL semantics: multiple URLs return a JSON array on stdout in input
+order, after argument validation - a bad or missing argument fails the whole
+call at exit 2 before any request, with empty stdout and a JSON error on
+stderr. Every URL is processed even if some fail; failed entries carry an
+error object inline in the array, with code and message keys matching the
+single-URL stderr error; check error.code on each failed entry. exit 0 if
+any URL succeeds (at least one URL produced content), and exit 7 if all URLs
+fail.
 
 ` + proxyRulesHelp + `
 A winning pool draws one initial endpoint plus up to three distinct

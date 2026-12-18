@@ -495,6 +495,34 @@ func anyParagraph(text string, match func(string) bool) bool {
 	return false
 }
 
+// checkReadSizeAndStreamAdvice pins the Task 3 help/guide clauses shared by
+// `read --help` and `skill show`. Wrapping, case and technical markup are
+// normalized; each row is one expected clause, not a synonym bag.
+func checkReadSizeAndStreamAdvice(t *testing.T, surface, out string) {
+	t.Helper()
+	norm := strings.ToLower(out)
+	norm = strings.NewReplacer("`", "", "–", "-", "—", "-").Replace(norm)
+	norm = strings.Join(strings.Fields(norm), " ")
+	clauses := []struct{ name, want string }{
+		{"full_chars definition", "full_chars counts runes in the complete selected body before the cap"},
+		{"full_chars rerun", "for a default read, rerun with --max-chars set to full_chars"},
+		{"section metadata budget", "--section needs extra budget for metadata"},
+		{"one success stream", "one successful url returns a one-element json array on stdout"},
+		{"one failure stream", "one failed url leaves stdout empty and writes a json error to stderr with its specific exit status"},
+		{"multi-url stream", "multiple urls return a json array on stdout in input order"},
+		{"failed entry check", "check error.code on each failed entry"},
+		{"partial success exit", "exit 0 if any url succeeds"},
+		{"all failed exit", "exit 7 if all urls fail"},
+	}
+	for _, c := range clauses {
+		t.Run(c.name, func(t *testing.T) {
+			if !strings.Contains(norm, c.want) {
+				t.Errorf("%s: missing clause %q", surface, c.want)
+			}
+		})
+	}
+}
+
 func wantMessagePathStatus(t *testing.T, label, msg, path, otherPath, status, reason string) {
 	t.Helper()
 	if reason != "" && !strings.Contains(msg, reason) {
@@ -647,6 +675,7 @@ func TestSkillShowGuide(t *testing.T) {
 			}
 		})
 	}
+	checkReadSizeAndStreamAdvice(t, "skill show", out)
 }
 
 func TestSkillInvalidInvocations(t *testing.T) {

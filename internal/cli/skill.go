@@ -54,13 +54,17 @@ const skillGuide = "" +
 	"    blip read --section \"Example Heading\" --max-chars 8000 https://example.com/article\n" +
 	"    blip read --links --max-chars 8000 https://example.com/article\n\n" +
 	"The `--outline`, `--section`, and `--links` views are mutually exclusive, so do not combine them in one call.\n\n" +
+	"Every successful body result carries `full_chars` beside `chars`: full_chars counts runes in the complete selected body before the cap, and chars counts emitted runes including any omission markers. " +
+	"For a default read, rerun with `--max-chars` set to `full_chars`; that cap returns the complete, unchanged content. " +
+	"A section result counts only its matched sections in document order without duplicates, and --section needs extra budget for metadata, so allow room above full_chars for the section entries.\n\n" +
 	"## Streams and failures\n\n" +
-	"Successful JSON payloads go to stdout. Errors are single-line JSON objects on stderr. " +
+	"JSON results go to stdout. A bad argument fails the whole call at exit 2 before any request, with empty stdout and a single-line JSON error object on stderr. " +
 	"Preserve and report Blip's process exit status: do not pipe the command into `head`, `tail`, `wc`, or any other filter or reducer, because a pipeline reports the last stage's status instead of Blip's.\n\n" +
-	"Read prints one array with one entry per URL and continues past individual failures. " +
-	"A failed entry has an `error` object whose `error.code` mirrors the stderr error. " +
-	"Exit status 0 means at least one URL produced content, so check each result's `error` object even at exit 0; another URL may have failed. " +
-	"Exit status 7 means no URL produced content.\n\n" +
+	"After argument validation, a single-URL read distinguishes success and failure: one successful URL returns a one-element JSON array on stdout, including array-only outline or links results and marker-only section results; one failed URL leaves stdout empty and writes a JSON error to stderr with its specific exit status (2, 3, 4 or 5). " +
+	"Multiple URLs return a JSON array on stdout in input order, one entry per URL; every URL is processed even if some fail, and failed entries carry their `error` object inline in the array rather than on stderr, with code and message matching the single-URL stderr error. " +
+	"Check error.code on each failed entry. " +
+	"exit 0 if any URL succeeds, so check each result's error object even at exit 0; another URL may have failed. " +
+	"exit 7 if all URLs fail.\n\n" +
 	"Run `blip search --help` and `blip read --help` for flags, exit codes, target rules, and exact proxy rules.\n"
 
 const helpSkillShow = `Usage:

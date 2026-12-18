@@ -35,8 +35,8 @@ const (
 // shared cascade: whole sections drop from the tail, then the first kept
 // section is cut within at its paragraph, line or rune boundary, its
 // heading line never cut, with the marker counting what was omitted. The
-// default view gives the full cap to the body cascade and emits content
-// and chars only (defaultPayload).
+// default view gives the full cap to the body cascade and emits content,
+// chars and full_chars (defaultPayload).
 func Extract(rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 	if maxChars == 0 {
 		maxChars = defaultMaxChars
@@ -60,6 +60,10 @@ type extraction struct {
 	sections []mdSection
 	outline  []Section
 	links    []Link
+	// passthrough is the decoded non-HTML body exactly as it arrived, after
+	// decoding and BOM stripping: the verbatim branch alone sets it, and the
+	// nonempty body it checked keeps the field a guaranteed nonempty marker.
+	passthrough string
 }
 
 // buildExtraction runs the fetch-to-model pipeline. The branch keys on the
@@ -379,7 +383,7 @@ func buildPassthrough(fr *FetchResult, mediaType string) (*extraction, error) {
 	if strings.TrimSpace(body) == "" {
 		return nil, &Error{Code: CodeEmpty, Message: "nothing extractable on the page"}
 	}
-	ex := &extraction{meta: pageInfo{}, links: []Link{}}
+	ex := &extraction{meta: pageInfo{}, links: []Link{}, passthrough: body}
 	if markdownMediaType(mediaType) || (plainMediaType(mediaType) && markdownSniff(body)) {
 		ex.preamble, ex.sections = splitSections(body)
 		ex.outline = sectionModel(ex.sections)

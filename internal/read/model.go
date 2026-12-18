@@ -19,16 +19,19 @@ type Link struct {
 }
 
 // contentData is the optional embedded body payload: the default and
-// --section views carry content and chars, while the array-only views
-// leave the pointer nil so both keys are absent (even when zero).
+// --section views carry content, chars and full_chars, while the array-only
+// views leave the pointer nil so every key is absent (even when zero).
 type contentData struct {
-	Content string `json:"content"`
-	Chars   int    `json:"chars"`
+	Content   string `json:"content"`
+	Chars     int    `json:"chars"`
+	FullChars int    `json:"full_chars"`
 }
 
-// setContent attaches the selected body payload to a body view.
-func (d *Document) setContent(content string) {
-	d.contentData = &contentData{Content: content, Chars: runeCount(content)}
+// setContent attaches the selected body payload to a body view. fullChars
+// is the complete selected body's rune count before the cap, independent of
+// the emitted content and its markers.
+func (d *Document) setContent(content string, fullChars int) {
+	d.contentData = &contentData{Content: content, Chars: runeCount(content), FullChars: fullChars}
 }
 
 // Document is the extracted payload for one URL (DESIGN §7): the common

@@ -1,6 +1,6 @@
 // The read views (DESIGN §7): the default view is the body cascade with
-// content and chars; --outline, --section and --links each carry only
-// their selected data under one per-URL rune budget.
+// content, chars and full_chars; --outline, --section and --links each
+// carry only their selected data under one per-URL rune budget.
 package read
 
 import (
@@ -122,12 +122,28 @@ func entryWeight(s Section) int {
 }
 
 // defaultPayload is the default view's payload: the full cap goes to the
-// body's content cascade, which emits content and chars only.
+// body's content cascade, while an exact decoded passthrough body that fits
+// is emitted byte for byte; full_chars always counts the complete selected
+// body before the cap.
 func defaultPayload(ex *extraction, rawURL string, fr *FetchResult, maxChars int) *Document {
-	content, truncated := assemble(ex.preamble, ex.sections, maxChars)
+	var content string
+	var truncated bool
+	var fullChars int
+	if ex.passthrough != "" {
+		fullChars = runeCount(ex.passthrough)
+		if fullChars <= maxChars {
+			content = ex.passthrough
+		} else {
+			preview, cut, _ := assemble(ex.preamble, ex.sections, maxChars)
+			content = preview
+			truncated = cut || content != ex.passthrough
+		}
+	} else {
+		content, truncated, fullChars = assemble(ex.preamble, ex.sections, maxChars)
+	}
 
 	doc := ex.document(rawURL, fr)
-	doc.setContent(content)
+	doc.setContent(content, fullChars)
 	doc.Truncated = truncated
 	return doc
 }
@@ -215,16 +231,21 @@ func sectionPayload(ex *extraction, args []string, rawURL string, fr *FetchResul
 		chosen = append(chosen, i)
 		candidates = append(candidates, ex.outline[i])
 	}
+	// The complete matched body, deduplicated in document order with no
+	// preamble or unselected sections, is measured before either metadata or
+	// content allocation; the join rules and terminator are the cascade's.
+	parts := make([]string, len(chosen))
+	for i, idx := range chosen {
+		parts[i] = ex.sections[idx].chunk
+	}
+	fullChars := joinedTotal("", parts)
+
 	// The full candidate list is fitted before the main field: the entries
 	// of the matched sections draw from the cap, whole trailing entries
 	// dropping and being counted apart from the chunks the cascade then
 	// drops.
 	chosen = chosen[:b.drawEntries(sectionEntries, candidates)]
-
-	parts := make([]string, len(chosen))
-	for i, idx := range chosen {
-		parts[i] = ex.sections[idx].chunk
-	}
+	parts = parts[:len(chosen)]
 	r := capCascade("", parts, b.remaining, true)
 
 	doc := ex.document(rawURL, fr)
@@ -233,7 +254,7 @@ func sectionPayload(ex *extraction, args []string, rawURL string, fr *FetchResul
 		sections[i] = ex.outline[chosen[i]]
 	}
 	doc.Sections = sections
-	doc.setContent(b.compose(r.content("sections")))
+	doc.setContent(b.compose(r.content("sections")), fullChars)
 	doc.Truncated = r.truncated() || b.truncated
 	return doc, nil
 }

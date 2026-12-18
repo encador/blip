@@ -3,6 +3,7 @@ package read_test
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -259,7 +260,7 @@ func TestExtractNeedsJSFlagCarriesEveryView(t *testing.T) {
 		t.Fatalf("outline %+v, want the one measured entry (id version-2-4)", outline.Outline)
 	}
 	requireJSONArray(t, outline, "outline", 1)
-	requireJSONAbsent(t, outline, "content", "chars", "sections", "links")
+	requireJSONAbsent(t, outline, "content", "chars", "full_chars", "sections", "links")
 
 	links, err := read.ExtractView("http://example.org/release", fr, read.View{Kind: read.ViewLinks}, 0)
 	if err != nil {
@@ -272,7 +273,7 @@ func TestExtractNeedsJSFlagCarriesEveryView(t *testing.T) {
 		t.Fatal("the links list is present as an empty array on a link-free article")
 	}
 	requireJSONArray(t, links, "links", 0)
-	requireJSONAbsent(t, links, "content", "chars", "outline", "sections")
+	requireJSONAbsent(t, links, "content", "chars", "full_chars", "outline", "sections")
 
 	section, err := read.ExtractView("http://example.org/release", fr, read.View{Kind: read.ViewSection, Sections: []string{"version-2-4"}}, 0)
 	if err != nil {
@@ -926,6 +927,26 @@ func documentJSON(t *testing.T, doc *read.Document) map[string]any {
 	return m
 }
 
+// documentFullChars reads full_chars from the JSON payload (never from a new
+// Go field) and returns its integer value, failing when the key is absent,
+// null or fractional.
+func documentFullChars(t *testing.T, doc *read.Document) int {
+	t.Helper()
+	m := documentJSON(t, doc)
+	v, ok := m["full_chars"]
+	if !ok {
+		t.Fatalf("JSON payload is missing full_chars: %v", m)
+	}
+	f, ok := v.(float64)
+	if !ok {
+		t.Fatalf("JSON full_chars is %T (%v), want an integer", v, v)
+	}
+	if f != math.Trunc(f) {
+		t.Fatalf("JSON full_chars is %v, want an integer", f)
+	}
+	return int(f)
+}
+
 // requireJSONAbsent asserts that every named key is omitted from the decoded
 // payload, never present as null, empty or zero.
 func requireJSONAbsent(t *testing.T, doc *read.Document, keys ...string) {
@@ -983,7 +1004,7 @@ func TestExtractOutlineView(t *testing.T) {
 		t.Fatalf("title %q, want the page title: views keep the metadata", doc.Title)
 	}
 	requireJSONArray(t, doc, "outline", 2)
-	requireJSONAbsent(t, doc, "content", "chars", "sections", "links")
+	requireJSONAbsent(t, doc, "content", "chars", "full_chars", "sections", "links")
 }
 
 func TestExtractOutlineViewSmallCap(t *testing.T) {
@@ -1039,7 +1060,7 @@ func TestExtractLinksView(t *testing.T) {
 		t.Fatal("a small page must not be truncated")
 	}
 	requireJSONArray(t, doc, "links", 2)
-	requireJSONAbsent(t, doc, "content", "chars", "outline", "sections")
+	requireJSONAbsent(t, doc, "content", "chars", "full_chars", "outline", "sections")
 }
 
 const linksFilterPage = `<!doctype html>
@@ -6425,7 +6446,7 @@ func linearCapSectionsBody() string {
 func TestExtractLinearCapKeepsWholeSections(t *testing.T) {
 	// Case 2 (selected-data-only budget): at the 1 500 000-char cap the
 	// default view gives the whole budget to the body cascade. The whole
-	// 12 000-section content measures 1 356 889 runes and fits, so nothing
+	// 12 000-section content measures 1 356 890 runes and fits, so nothing
 	// is dropped or cut: all 12 000 ordered headings are emitted whole and
 	// truncated is false. The explicit outline view carries all 12 000
 	// entries (outline weight 289 780 runes, both measured through the real
@@ -6439,13 +6460,13 @@ func TestExtractLinearCapKeepsWholeSections(t *testing.T) {
 		t.Fatalf("a 12 000-section body must extract: %v", err)
 	}
 	if doc.Truncated {
-		t.Fatal("the whole 1 356 889-rune content fits 1 500 000: truncated must be false")
+		t.Fatal("the whole 1 356 890-rune content fits 1 500 000: truncated must be false")
 	}
 	if strings.Contains(doc.Content, "…") {
 		t.Fatalf("content %s carries a marker: nothing was dropped or cut", shortContent(doc.Content))
 	}
-	if doc.Chars != 1356889 {
-		t.Fatalf("chars %d, want the measured 1 356 889 runes of the whole content", doc.Chars)
+	if doc.Chars != 1356890 {
+		t.Fatalf("chars %d, want the measured 1 356 890 runes of the whole content", doc.Chars)
 	}
 	var gotHeadings []string
 	for _, line := range strings.Split(doc.Content, "\n") {
@@ -6669,6 +6690,18 @@ func TestExtractRawLineFenceMarkdownViews(t *testing.T) {
 			close := strings.Index(doc.Content, "~~~~")
 			if open < 0 || hidden <= open || close <= hidden {
 				t.Fatalf("content %s, want the hidden heading retained inside the fenced block between its delimiter lines", shortContent(doc.Content))
+			}
+			// The fenced heading is not a section either: --section by its
+			// would-be id answers no_section, while the real headings resolve.
+			_, err = read.ExtractView("http://example.org/page", pageResult(tc.body, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewSection, Sections: []string{"not-a-section"}}, 0)
+			if rerr := fetchErr(t, err); rerr.Code != read.CodeNoSection {
+				t.Fatalf("code %q, want no_section: the fenced heading is content, not a selectable section", rerr.Code)
+			}
+			for _, id := range []string{"opening", "closing"} {
+				sec, serr := read.ExtractView("http://example.org/page", pageResult(tc.body, "text/markdown; charset=utf-8"), read.View{Kind: read.ViewSection, Sections: []string{id}}, 0)
+				if serr != nil || len(sec.Sections) != 1 || sec.Sections[0].ID != id {
+					t.Fatalf("--section %q = %v, %v; want the one real heading", id, sec, serr)
+				}
 			}
 		})
 
@@ -6904,4 +6937,202 @@ func TestExtractCapIndentedInlineSpanKeepsIndent(t *testing.T) {
 		t.Fatalf("content first line %q, want the rune-cut prefix %q: the four literal spaces and the triple backticks are kept, never stripped into a synthesized fence", first, want)
 	}
 	markerMatch(t, reTailCutMarker, doc.Content, "within-item tail-cut marker")
+}
+
+// --- Task 3 freeze (work/0530-pin-read-body-size.writer): exact decoded
+// passthrough text, full_chars on successful body views, whitespace-loss
+// truncation and the reported-size HTML rerun. Every fixture below was
+// measured through the real read.Extract/read.ExtractView pipeline on the
+// baseline before pinning; the pre-fix measurement sits on each case. ---
+
+// TestExtractPassthroughExactCapTable pins the exact-decoded rule at the cap
+// equal to each body's own rune count. Baseline measurements: the markdown
+// bodies gain a seam newline or drop blank edges; plainBlanks loses its final
+// newline (14 runes), jsonNoLF gains a terminator (8 runes), crlf gains a seam
+// newline; all lack full_chars.
+func TestExtractPassthroughExactCapTable(t *testing.T) {
+	cases := []struct {
+		name        string
+		body        string
+		contentType string
+	}{
+		{name: "markdown seam newlines", body: "# A\ntext\n# B\nmore\n", contentType: "text/markdown; charset=utf-8"},
+		{name: "markdown blank edges and excess seams", body: "\n\n# A\n\n\nseam text\n\n\n\n# B\n\nmore\n\n\n", contentType: "text/markdown; charset=utf-8"},
+		{name: "sniffed text/plain markdown", body: "# A\ntext\n\n# B\nmore\n", contentType: "text/plain; charset=utf-8"},
+		{name: "plain excess newlines", body: "line1\n\n\nline2\n\n", contentType: "text/plain; charset=utf-8"},
+		{name: "json without terminal newline", body: `{"a":1}`, contentType: "application/json"},
+		{name: "markdown CRLF unicode", body: "# Café\r\ntext 日本\r\n# B\r\nmore\r\n", contentType: "text/markdown; charset=utf-8"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantRunes := len([]rune(tc.body))
+			doc, err := read.Extract("http://example.org/page", pageResult(tc.body, tc.contentType), wantRunes)
+			if err != nil {
+				t.Fatalf("a %s body at its exact rune cap must extract: %v", tc.contentType, err)
+			}
+			if doc.Content != tc.body {
+				t.Fatalf("content %q, want the exact decoded body %q at cap %d", doc.Content, tc.body, wantRunes)
+			}
+			if doc.Chars != wantRunes {
+				t.Fatalf("chars %d, want the decoded rune count %d", doc.Chars, wantRunes)
+			}
+			if doc.Truncated {
+				t.Fatal("the exact decoded body fits the decoded rune cap: truncated must be false")
+			}
+			if got := documentFullChars(t, doc); got != wantRunes {
+				t.Fatalf("full_chars %d, want the decoded rune count %d", got, wantRunes)
+			}
+		})
+	}
+}
+
+// TestExtractPassthroughSmallCapAndFullChars pins the bounded preview, the
+// whitespace-only omission flag, reruns at full_chars and the final-terminator
+// exception. Measurements on baseline: mdBody is 18 runes and cap 10 yields
+// the 41-rune preview with the one-section marker; blankBody is 33 runes with
+// a 27-rune normalized preview that baseline reports truncated=false; lineBody
+// is 12 runes and cap 11 returns it whole with only its final LF over the cap.
+func TestExtractPassthroughSmallCapAndFullChars(t *testing.T) {
+	const (
+		contentType = "text/markdown; charset=utf-8"
+		rerunType   = "text/plain; charset=utf-8"
+	)
+	t.Run("small raw cap cascade", func(t *testing.T) {
+		const body = "# A\ntext\n# B\nmore\n" // 18 runes
+		const preview = "# A\ntext\n\n… 1 sections omitted (8 chars)\n"
+		doc, err := read.Extract("http://example.org/page", pageResult(body, contentType), 10)
+		if err != nil {
+			t.Fatalf("a raw markdown body over a small cap must extract: %v", err)
+		}
+		if doc.Content != preview {
+			t.Fatalf("content %q, want the bounded cascade preview %q", doc.Content, preview)
+		}
+		if doc.Chars != 41 {
+			t.Fatalf("chars %d, want the measured 41 including the marker", doc.Chars)
+		}
+		if !doc.Truncated {
+			t.Fatal("the small cap dropped a section; truncated must be true")
+		}
+		checkCapBound(t, doc, 10)
+		markerMatch(t, reItemsMarker, doc.Content, "section omission marker")
+		fullChars := documentFullChars(t, doc)
+		if fullChars != 18 {
+			t.Fatalf("full_chars %d, want the original 18 runes", fullChars)
+		}
+
+		rerun, err := read.Extract("http://example.org/page", pageResult(body, contentType), fullChars)
+		if err != nil {
+			t.Fatalf("the full_chars rerun must extract: %v", err)
+		}
+		if rerun.Content != body {
+			t.Fatalf("rerun content %q, want the exact body %q", rerun.Content, body)
+		}
+		if rerun.Chars != 18 || rerun.Truncated {
+			t.Fatalf("rerun chars %d truncated %v, want 18 and false", rerun.Chars, rerun.Truncated)
+		}
+		if got := documentFullChars(t, rerun); got != 18 {
+			t.Fatalf("rerun full_chars %d, want 18", got)
+		}
+	})
+	t.Run("normalized whitespace preview is truncated", func(t *testing.T) {
+		const body = "\n\n# A\n\n\nseam text\n\n\n\n# B\n\nmore\n\n\n" // 33 runes
+		const normalized = "# A\n\n\nseam text\n\n# B\n\nmore\n"       // 27 runes
+		doc, err := read.Extract("http://example.org/page", pageResult(body, contentType), 27)
+		if err != nil {
+			t.Fatalf("a raw markdown body with whitespace-only excess must extract: %v", err)
+		}
+		if doc.Content != normalized {
+			t.Fatalf("content %q, want the normalized preview %q", doc.Content, normalized)
+		}
+		if doc.Chars != 27 {
+			t.Fatalf("chars %d, want the normalized preview's measured 27", doc.Chars)
+		}
+		if !doc.Truncated {
+			t.Fatal("the preview dropped original whitespace even though the normalized preview fits: truncated must be true")
+		}
+		fullChars := documentFullChars(t, doc)
+		if fullChars != 33 {
+			t.Fatalf("full_chars %d, want the original 33 runes, not the normalized preview's 27", fullChars)
+		}
+
+		rerun, err := read.Extract("http://example.org/page", pageResult(body, contentType), fullChars)
+		if err != nil {
+			t.Fatalf("the full_chars rerun must extract: %v", err)
+		}
+		if rerun.Content != body {
+			t.Fatalf("rerun content %q, want the exact decoded body %q", rerun.Content, body)
+		}
+		if rerun.Chars != 33 || rerun.Truncated {
+			t.Fatalf("rerun chars %d truncated %v, want 33 and false", rerun.Chars, rerun.Truncated)
+		}
+		if got := documentFullChars(t, rerun); got != 33 {
+			t.Fatalf("rerun full_chars %d, want 33", got)
+		}
+	})
+	t.Run("existing final-terminator exception", func(t *testing.T) {
+		const body = "line1\nline2\n" // 12 runes
+		doc, err := read.Extract("http://example.org/page", pageResult(body, rerunType), 11)
+		if err != nil {
+			t.Fatalf("a headingless plain body at the terminator cap must extract: %v", err)
+		}
+		if doc.Content != body {
+			t.Fatalf("content %q, want the original body %q with only its final LF over the 11-rune cap", doc.Content, body)
+		}
+		if doc.Chars != 12 || doc.Truncated {
+			t.Fatalf("chars %d truncated %v, want 12 and false for the final-terminator exception", doc.Chars, doc.Truncated)
+		}
+		if got := documentFullChars(t, doc); got != 12 {
+			t.Fatalf("full_chars %d, want the original 12 runes", got)
+		}
+	})
+}
+
+// TestExtractUnicodeHTMLSmallCapAndFullChars pins a measured Unicode HTML
+// article with a preamble and two headings: at cap 60 the emitted preview is
+// 84 runes including the two-section marker; the roomy rendering is 178 runes
+// including separators and its final newline, and the full_chars rerun
+// reproduces it exactly.
+func TestExtractUnicodeHTMLSmallCapAndFullChars(t *testing.T) {
+	const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Unicode Mémo</title></head><body><article>
+<p>Préambule with café and 日本語 notes for the reader.</p>
+<h2>Premier</h2><p>Le premier passage contient des accents: é, ü, 日本語.</p>
+<h2>Deuxième</h2><p>Le second passage termine le document avec soin.</p>
+</article></body></html>`
+	const roomy = "Préambule with café and 日本語 notes for the reader.\n\n## Premier\n\nLe premier passage contient des accents: é, ü, 日本語.\n\n## Deuxième\n\nLe second passage termine le document avec soin.\n"
+	const roomChars = 178
+	const smallPreview = "Préambule with café and 日本語 notes for the reader.\n\n… 2 sections omitted (124 chars)\n"
+	const smallChars = 84
+	const contentType = "text/html; charset=utf-8"
+
+	small, err := read.Extract("http://example.org/page", pageResult(html, contentType), 60)
+	if err != nil {
+		t.Fatalf("the Unicode HTML fixture at cap 60 must extract: %v", err)
+	}
+	if small.Content != smallPreview {
+		t.Fatalf("small content %q, want the measured preview %q", small.Content, smallPreview)
+	}
+	if small.Chars != smallChars {
+		t.Fatalf("small chars %d, want the measured %d including markers", small.Chars, smallChars)
+	}
+	if !small.Truncated {
+		t.Fatal("the 60-rune cap dropped the two headings; truncated must be true")
+	}
+	fullChars := documentFullChars(t, small)
+	if fullChars != roomChars {
+		t.Fatalf("small full_chars %d, want the full rendered body's %d runes", fullChars, roomChars)
+	}
+
+	roomyDoc, err := read.Extract("http://example.org/page", pageResult(html, contentType), fullChars)
+	if err != nil {
+		t.Fatalf("the full_chars rerun must extract: %v", err)
+	}
+	if roomyDoc.Content != roomy {
+		t.Fatalf("rerun content %q, want the measured roomy rendering %q", roomyDoc.Content, roomy)
+	}
+	if roomyDoc.Chars != fullChars || roomyDoc.Truncated {
+		t.Fatalf("rerun chars %d truncated %v, want %d and false", roomyDoc.Chars, roomyDoc.Truncated, fullChars)
+	}
+	if got := documentFullChars(t, roomyDoc); got != fullChars {
+		t.Fatalf("rerun full_chars %d, want %d", got, fullChars)
+	}
 }
