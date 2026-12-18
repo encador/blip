@@ -2605,10 +2605,16 @@ func TestReadHelpContent(t *testing.T) {
 			},
 		},
 		{
-			name:    "bounding line",
-			args:    args,
-			want:    []string{"--max-chars"},
-			regexps: []string{`(?i)(\bhead\b[^.]{0,300}--max-chars|--max-chars[^.]{0,300}\bhead\b)`},
+			name: "per-URL content bound",
+			args: args,
+			want: []string{"--max-chars"},
+			wantAny: [][]string{
+				{"per-URL", "per URL", "each URL"},
+			},
+			regexps: []string{
+				`(?i)(character budget per URL|per[- ]URL[^.]{0,120}(rune|character|content))`,
+				`(?i)(\bnot\b|\bnever\b|rather than|instead of)[^.]{0,120}\bjson\b|\bjson\b[^.]{0,120}(\bnot\b|rather than|instead of)`,
+			},
 		},
 		{
 			name: "redirects",
@@ -2662,13 +2668,10 @@ func TestReadHelpContent(t *testing.T) {
 }
 
 // M26 task 1: both help surfaces drop the retired ranking flag and the read
-// section stays byte-identical inside the composed top-level help.
+// section describes its frozen views.
 func TestReadHelpRemovesRankingAndDescribesViews(t *testing.T) {
 	read := runHelp(t, "read", "--help")
 	top := runHelp(t, "--help")
-	if !strings.Contains(top, read) || strings.Count(top, read) != 1 {
-		t.Fatalf("top-level help must carry the read section verbatim exactly once")
-	}
 	for name, text := range map[string]string{"read": read, "top-level": top} {
 		flat := strings.Join(strings.Fields(text), " ")
 		for _, retired := range []string{"--for", "no_match", "ranking", "rank passages"} {
@@ -2692,9 +2695,7 @@ func TestReadHelpRemovesRankingAndDescribesViews(t *testing.T) {
 // its DESIGN §7 causes — a refused redirect (redirect_blocked), an
 // unsupported media type led by PDFs (unsupported_type: the 2026-11-27
 // DECISIONS row makes every PDF exit 5), a body over the internal cap
-// (too_large), and a non-2xx final status (http_error). The case's other half,
-// `blip --help`'s 5-row naming "unsupported media type", is
-// covered by the composed-help pin in cli_test.go. The 0303 review
+// (too_large), and a non-2xx final status (http_error). The 0303 review
 // found http_error missing: fetch returns read.CodeHTTPError for a non-2xx final
 // status and read.go:266 maps that code to exit 5, so an exit-5 line that does
 // not name it omits a cause its command emits, and this case fails until the

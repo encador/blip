@@ -1,46 +1,51 @@
 package cli
 
-import "strings"
+import (
+	"io"
+	"os"
+	"strings"
+)
 
-// Top-level help composes these strings. Each command prints its own section
-// verbatim, including its final newline (DESIGN §3).
-const helpHeader = `Usage:
-  blip [global flags] <command> [args]
+// colorEnabled reports whether menu labels may use cyan ANSI SGR: only a
+// terminal stdout on Linux with NO_COLOR unset or empty.
+func colorEnabled(stdout io.Writer) bool {
+	if os.Getenv("NO_COLOR") != "" {
+		return false
+	}
+	f, ok := stdout.(*os.File)
+	return ok && isTerminalFile(f)
+}
 
-Commands:
-  search          search DuckDuckGo Lite
-  read            read a document or artifact
+const menuLabelColumn = 14
 
-blip gives agents web access: search with no setup and read named resources
-as Markdown or verbatim text. Each invocation is one short-lived process.
+// menuLine formats one indented command index line. Padding is computed from
+// the plain label so color only wraps the label bytes.
+func menuLine(label, description string, color bool) string {
+	spaces := strings.Repeat(" ", menuLabelColumn-len(label))
+	if color {
+		return "  \x1b[36m" + label + "\x1b[0m" + spaces + description + "\n"
+	}
+	return "  " + label + spaces + description + "\n"
+}
 
-Global flags:
-  --help          show this help; on every command
-  --version       print build information (top-level only)
-
-Proxy environment (search and read):
-  BLIP_PROXIES    SOCKS5 pool file
-  BLIP_PROXY      one SOCKS5 URL
-
-Bounding output:
-  Search returns up to ten results. Bound read content with --max-chars.
-  Piping blip through head or wc can mask blip's exit status.
-
-Streams:
-  stdout carries a single-line JSON payload, or text for help and version.
-  stderr carries errors as single-line JSON: {"error":{"code":"…","message":"…"}}.
-
-Exit codes:
-  0  success
-  2  bad arguments: bad flag or value, blocked target, combined read views
-  3  no results or no extractable content
-  4  target unavailable: transport failure
-  5  upstream or policy error: unexpected response, unsupported media type, too large, blocked redirect
-  7  multi-URL read in which no URL produced content
-
-Per-command details:
-  blip <command> --help prints that command's section.
-`
+// helpDocument renders the compact root index shared by bare blip, --help and
+// unknown-command --help.
+func helpDocument(color bool) string {
+	var b strings.Builder
+	b.WriteString("Usage:\n")
+	b.WriteString("  blip [global flags] <command> [args]\n\n")
+	b.WriteString("Commands:\n")
+	b.WriteString(menuLine("search", "search DuckDuckGo Lite", color))
+	b.WriteString(menuLine("read", "read a document or artifact", color))
+	b.WriteString(menuLine("skill", "show the agent guide and manage skill installation", color))
+	b.WriteString("\nGlobal flags:\n")
+	b.WriteString("  --help          show this help; on every command\n")
+	b.WriteString("  --version       print build information (top-level only)\n")
+	b.WriteString("\nPer-command details:\n")
+	b.WriteString("  blip <command> --help prints that command's section.\n")
+	b.WriteString("  blip skill show prints the agent guide.\n")
+	return b.String()
+}
 
 const searchQueryRule = "Do not use site: or literal double quotes in search queries."
 
@@ -69,8 +74,9 @@ direct make one attempt, and no mode falls back to direct. Target names
 are resolved locally even with socks5h://; only checked IP literals are
 sent to the proxy.
 
-Output is one JSON object with the submitted query and up to ten organic
-results (title, url, snippet, truncated). Proxied output adds proxy_url
+Output is one JSON object on stdout with the submitted query and up to ten
+organic results (title, url, snippet, truncated). Errors are one JSON object
+on stderr. Proxied output adds proxy_url
 naming the endpoint whose attempt completed the response; every payload
 carries proxy_rotations counting pool advances during the request
 (0 = none). No redirect following, no result paging, no fetching of
@@ -87,8 +93,8 @@ const helpRead = `Usage:
 Read URLs are positional and repeatable; "-" reads the URL list from stdin,
 one URL per line.
 
-Output is one JSON array, one object per URL, in input order — whatever the
-count.
+Output is one JSON array on stdout, one object per URL, in input order —
+whatever the count.
 
 Read flags:
   --max-chars int         character budget per URL (default 20000; 0 means the default)
@@ -158,9 +164,8 @@ later redirect hops; a Location with its own userinfo authenticates that
 hop only and survives retries. Credentials on plain HTTP are unencrypted.
 
 Bounding output:
-  Bound every call with --max-chars; never pipe blip through head or wc: one
-  array is the whole output, and a pipeline reports the last stage's exit
-  code, not blip's.
+  Bound every read with --max-chars: it is a per-URL content budget in runes,
+  not a JSON size limit, so the JSON array can be larger than the cap.
 
 Exit codes:
   0 success · 2 bad arguments · 3 no extractable content · 4 unreachable · 5 policy error: a refused or unreadable redirect (redirect_blocked), an unsupported media type led by PDFs (unsupported_type), a non-2xx final status (http_error) or a response over the internal size or start-tag caps (too_large) · 7 no URL produced content
@@ -180,7 +185,3 @@ with a host and port, without paths, queries or fragments. A pool is a
 regular text file up to 1 MiB with one endpoint per line, ignoring blank
 lines and surrounding whitespace.
 `
-
-func helpDocument() string {
-	return strings.Join([]string{helpHeader, helpSearch, helpRead}, "\n")
-}

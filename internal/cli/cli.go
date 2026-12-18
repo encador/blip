@@ -58,7 +58,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 	if *help || len(args) == 0 {
-		fmt.Fprint(stdout, helpDocument())
+		fmt.Fprint(stdout, helpDocument(colorEnabled(stdout)))
 		return exitOK
 	}
 	if *version {
@@ -75,6 +75,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runSearch(ctx, positional[1:], stdout, stderr)
 	case "read":
 		return runRead(ctx, positional[1:], stdout, stderr)
+	case "skill":
+		return runSkill(positional[1:], stdout, stderr)
 	default:
 		return runUnknownCommand(positional, stdout, stderr)
 	}
@@ -88,7 +90,7 @@ func runUnknownCommand(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 	if *help {
-		fmt.Fprint(stdout, helpDocument())
+		fmt.Fprint(stdout, helpDocument(colorEnabled(stdout)))
 		return exitOK
 	}
 	name := args[0]
