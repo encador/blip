@@ -37,7 +37,7 @@ recorded at `095a0bc`.
 | M26 | Focused `read` output and cross-site redirects | Remove `--for`; emit only the selected view and never clip a link; follow cross-site redirects within the existing five-hop limit with per-request URL credentials, preserving the address guard and HTTPS ([job 0465](work/0465-read-views-and-redirects.architect/job.md)) | done |
 | M27 | Search quote validation and bare help | Reject literal ASCII double quotes before proxy resolution, explain both search restrictions, and show complete help on bare `blip` ([job 0491](work/0491-reject-search-double-quotes.architect/job.md)) | done |
 | M28 | Agent skill and help | Compact terminal-aware help indexes, useful command references, binary-owned guide, and explicit wrapper installation/removal with path reporting ([job 0500](work/0500-skill-and-help.architect/job.md)) | done |
-| M29 | Read and skill output follow-ups | Interrupt pipe-fed commands, keep read/search streams clean, redact Referer fragments, distinguish read failures, preserve decoded text and report `full_chars`, and print skill management outcomes as plain text ([job 0511](work/0511-read-stress-followups.architect/job.md)) | open |
+| M29 | Read and skill output follow-ups | Interrupt pipe-fed commands, keep read/search streams clean, redact Referer fragments, distinguish read failures, preserve decoded text and report `full_chars`, and print skill management outcomes as plain text ([job 0511](work/0511-read-stress-followups.architect/job.md)) | done |
 
 ## Open Issues
 
