@@ -65,9 +65,12 @@ piping to a reducer, and inspecting errors even on partial success. It
 points to command help for exact flags and proxy rules. Help, version,
 and the guide are text, exit 0, and need no home, harness, proxy, or network.
 
-Stdout carries only the payload: one JSON value on one line, except help,
-version, and the guide, which are text. Stderr carries errors as
-`{"error":{"code":"…","message":"…"}}`. CLI errors are `usage` when
+Stdout carries only the payload: one JSON value on one line for a search
+or read result. Help, version, the guide, and skill install/remove results
+are plain text. Stderr carries errors as
+`{"error":{"code":"…","message":"…"}}`, except for operational failures
+from skill install/remove. The binary does not write extraneous transport
+logger output to stderr. CLI errors are `usage` when
 arguments are present but no command is parsed and neither help nor version
 is selected, `unknown_command` for an unrecognized command (with a help
 hint), and `invalid_flag` for an invalid flag or argument. Unknown flags are
@@ -92,16 +95,18 @@ files, and symlinked `blip` skill directories untouched and report conflicts.
 Remove leaves directories and other files alone. Destinations are processed
 independently, without rollback, locks, or crash recovery.
 
-On success, install and remove emit a single JSON object with a `paths`
-array in shared-then-Claude order. Each entry has the resolved wrapper
-`path` and a `status`. Install uses `installed` or `unchanged`; when Claude
-is not detected it does not inspect the destination and reports `skipped`
-with `reason: "claude not found on PATH"`. Remove uses `removed` or `absent`
-and never skips on `PATH`. Only a skip has `reason`. A conflict or home or
-filesystem failure returns exit 2 and empty stdout, with `skill_conflict`
-or `skill_io` on stderr (`skill_io` wins if both occur). When paths are
-resolved, the error message names failures and reports the outcomes at the
-other paths, including changes already made or a skip and its reason.
+On success, install and remove print two plain-text lines on stdout, in
+shared-then-Claude order, with each resolved wrapper path and its outcome.
+Install reports `installed` or `unchanged`; when Claude is not detected it
+does not inspect the destination and reports `skipped` with the reason
+`claude not found on PATH`. Remove reports `removed` or `absent` and never
+skips on `PATH`. A conflict or home or filesystem error returns exit 2 and
+empty stdout, with a text diagnostic on stderr naming the failed operation
+and reason. When paths have resolved, report each path and outcome in the
+same order, with reasons for failures or skips and any changes already made.
+Escape control characters in displayed paths and diagnostic values. Streams
+and formatting are the same whether captured or interactive; syntax and
+dispatch errors still use JSON.
 
 ## 4. Configuration
 
@@ -168,7 +173,9 @@ blip search -
 A lone `-` argument reads the query from stdin and trims surrounding
 whitespace. Otherwise positional words are joined with spaces, including
 any `-` among them. A blank query, a query over 500 runes, or stdin over
-64 KiB is exit 2. After those checks, reject a whitespace-delimited query
+64 KiB is exit 2. Interrupting the command while it waits on stdin also
+returns exit 2 `invalid_flag` with a stdin-interrupted error, without sending
+a request or waiting for EOF. After input checks, reject a whitespace-delimited query
 field beginning with `site:` (case-insensitively, including after one
 leading `-` and including a bare `site:`; no substring test inside other
 words or URLs). Then reject a literal ASCII double quote (U+0022) anywhere
@@ -323,7 +330,7 @@ URL, in input order, even for one URL:
 [
   {"url": "…", "final_url": "…", "title": "…", "published": null, "modified": null,
    "lang": "en", "content_type": "text/html", "extraction": "http",
-   "chars": 11, "truncated": false, "needs_js": false,
+   "chars": 11, "full_chars": 11, "truncated": false, "needs_js": false,
    "content": "## Service\n", "proxy_rotations": 0}
 ]
 ```
@@ -332,9 +339,14 @@ URL, in input order, even for one URL:
   by stripping, 75–95 % is link targets (which `--links` already exposes);
   the syntax itself is 2–3 %, and dropping it costs heading ids, code-fence
   languages and list structure.
-- **No token accounting.** `chars` counts runes in `content` alone
-  (2026-11-28, DECISIONS). It does not measure how much of the shared
-  `--max-chars` budget was used.
+- **No token accounting.** `chars` counts runes in emitted `content`,
+  markers included. `full_chars` counts runes in the complete selected
+  body for that URL before budgeting, joined as it would be emitted
+  without omissions. It includes the body's own separators and newline(s),
+  but not markers, metadata, or serialized JSON. It is present on successful
+  default and section results only, even if no body text fits. On an
+  unchanged default read, `--max-chars <full_chars>` is enough to return
+  the body in full; `--section` additionally budgets its metadata.
 - **Blip redacts URL userinfo from its output and `Referer`**: `url` is
   the caller's named URL with exactly the userinfo removed; `final_url` and
   diagnostics are also userinfo-free. See the per-request authentication
@@ -364,8 +376,12 @@ markdown). Every other `text/*` and `application/json` pass through
 verbatim: decoded by the declared charset parameter only (a decodable
 label honoured, else UTF-8 strict — no HTML meta prescan, no
 windows-1252 fallback; a leading BOM is stripped; 2026-11-28, DECISIONS),
-no start-tag guard, no HTML parse, no readability, no escaping, the
-shared cap's cascade on `--max-chars`, `title` and `lang` empty;
+no start-tag guard, no HTML parse, no readability, no escaping, and
+`title` and `lang` empty. When the default body fits, valid decoded UTF-8
+is returned as-is, including all original whitespace and with no synthetic
+terminator. JSON encoding still replaces invalid UTF-8 bytes. When it does
+not fit, reuse the body cascade and its existing end-newline exception;
+report `truncated: true` if the preview dropped even just whitespace.
 `text/markdown` (and `text/x-markdown`) additionally feeds its own ATX
 headings into the section model, so `--outline` and `--section`
 work on raw markdown, fences atomic as ever — and a `text/plain` (and
@@ -417,19 +433,22 @@ empty; unselected keys are absent. Each URL gets its own budget in runes,
 selected data, even if no array entry fits. An empty array with no omitted
 entries has `truncated: false`.
 
-- Default: `content` and `chars`. The full budget goes to the existing
+- Default: `content`, `chars` and `full_chars`. When decoded pass-through
+  text does not fit, and for HTML rendering, the full budget goes to the existing
   body cascade: drop whole trailing sections first, then fit the first
   section or preamble at paragraph, line, or rune boundaries. Drop a
   recognized fence whole if it cannot fit; never cut a heading line.
 - `--outline`: `outline` only. Fit the longest prefix of whole entries
   within the full budget. Each entry costs the runes in `id` and `title`
   plus the decimal digits in `level` and `chars`.
-- `--section`: `sections`, `content` and `chars`. Match exact ID first,
+- `--section`: `sections`, `content`, `chars` and `full_chars`. Match exact ID first,
   else exact plain-text title (first match on duplicate titles). One
   missing value fails the URL (`no_section`, naming all misses). Matched
   entries are deduplicated, in document order, with the same cost as
   outline entries; fit the metadata first, then use the rest of the
-  budget for their Markdown with the existing body cascade.
+  budget for their Markdown with the existing body cascade. `full_chars`
+  counts the assembled body of all matched, deduplicated sections before
+  either allocation, without the preamble or section metadata.
 - `--links`: `links` in document order as `{text, url}`, no dedup;
   fragment-only hrefs, non-http(s) schemes and empty-text anchors are
   skipped; hrefs resolved absolute against the userinfo-stripped
@@ -447,8 +466,9 @@ entries has `truncated: false`.
 regardless of sites or retries; `http`→`https` is allowed, `https`→`http`
 never. Malformed or unusable `Location` values, non-HTTP(S) targets and a
 sixth redirect are `redirect_blocked`; a 3xx without Location remains an
-`http_error`. `Referer` is sent only on same-origin hops and is built from
-the userinfo-stripped previous URL. `final_url` reports the resulting URL.
+`http_error`. `Referer` is sent only on same-origin hops, using the
+previous URL without its userinfo or fragment but with its path and query.
+`final_url` reports the resulting URL, retaining any fragment as `url` does.
 The §11.3 address guard applies on every hop unless `--allow-private` was
 explicitly selected for the invocation.
 
@@ -462,7 +482,7 @@ fields, diagnostics, or `Referer`.
 **No robots.txt.** `read`'s only requests are the target URL and its
 redirect hops. The first request and every allowed hop use the shared
 Chrome-shaped navigation profile (§11). Only `read` adds a `Referer`, and
-only on same-origin hops under the existing credential-stripping rule.
+only on same-origin hops with the redaction above.
 
 **Single and multiple URL failures.** After argument validation, a failure
 for a single URL leaves stdout empty and writes the error object to stderr,
@@ -472,6 +492,8 @@ is processed even if some fail, and failed entries take the form
 URL produced content, or `7` if none did. `-` reads one URL per line and
 cannot be combined with positional URLs. Stdin is capped at 1 MiB
 (over → `invalid_flag`, 2026-11-28, DECISIONS); empty stdin is exit `2`.
+As with `search -`, interrupting the command while it waits on stdin
+returns exit 2 `invalid_flag` without a request or waiting for EOF.
 
 **Failure taxonomy** (in `error.code`, so an agent can retry elsewhere
 instead of guessing):
@@ -479,7 +501,8 @@ instead of guessing):
 | code | meaning | exit |
 |---|---|---|
 | `http_error` | non-2xx final status | 5 |
-| `unreachable` | the request failed at the transport layer (dial, TLS, refused, stalled); the message names the failure class (2026-11-28, DECISIONS — joined the closed table) | 4 |
+| `unreachable` | transport failure; when identifiable, a safe fixed message names DNS failure, a refused connection, TLS failure, cancellation, timeout, or interrupted transfer. Unknown or ambiguous failures retain a generic message. | 4 |
+| `invalid_response` | identified gzip decoding failure, not a wire interruption; no pool rotation. An EOF that transparent decoding cannot distinguish from a transport interruption stays `unreachable`. | 5 |
 | `paywall` | reserved — never emitted in v1 (DECISIONS 2026-11-24); a paywalled page surfaces as whatever a plain fetch yields | — |
 | `too_large` | body over the internal 5 MiB cap | 5 |
 | `redirect_blocked` | malformed or otherwise unusable redirect target, non-HTTP(S) hop, HTTPS downgrade, or hop limit exceeded | 5 |

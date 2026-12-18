@@ -37,6 +37,7 @@ recorded at `095a0bc`.
 | M26 | Focused `read` output and cross-site redirects | Remove `--for`; emit only the selected view and never clip a link; follow cross-site redirects within the existing five-hop limit with per-request URL credentials, preserving the address guard and HTTPS ([job 0465](work/0465-read-views-and-redirects.architect/job.md)) | done |
 | M27 | Search quote validation and bare help | Reject literal ASCII double quotes before proxy resolution, explain both search restrictions, and show complete help on bare `blip` ([job 0491](work/0491-reject-search-double-quotes.architect/job.md)) | done |
 | M28 | Agent skill and help | Compact terminal-aware help indexes, useful command references, binary-owned guide, and explicit wrapper installation/removal with path reporting ([job 0500](work/0500-skill-and-help.architect/job.md)) | done |
+| M29 | Read and skill output follow-ups | Interrupt pipe-fed commands, keep read/search streams clean, redact Referer fragments, distinguish read failures, preserve decoded text and report `full_chars`, and print skill management outcomes as plain text ([job 0511](work/0511-read-stress-followups.architect/job.md)) | open |
 
 ## Open Issues
 
@@ -588,3 +589,12 @@ both outcomes, and leave foreign skills untouched. Interactive command
 indexes color labels cyan; captured help, the guide, and JSON stay plain.
 Closed after `task check` and 51 bounded offline candidate launches on
 integration. See the [closing log](work/0500-skill-and-help.architect/log.md).
+
+## M29 — Read and skill output follow-ups
+
+[Job 0511](work/0511-read-stress-followups.architect/job.md) addresses S1–S6
+in the 2026-12-17 stress report, adds one per-URL `full_chars` for reads
+that return bodies, and makes explicit skill management output plain text.
+S7, the existing BOM issue, a second rerun-budget field, and any JSON
+compatibility mode for skill management are outside scope. Acceptance is
+`task check` and the scoped disposable offline candidate checks in the job.
