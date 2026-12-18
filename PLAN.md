@@ -36,7 +36,7 @@ recorded at `095a0bc`.
 | M25 | Pool failover repair and IDNA advisory | Enforce M24's transfer, read replay and endpoint deduplication rules; upgrade x/net to fix GO-2026-7051 ([job 0449](work/0449-pool-failover-contract.architect/job.md)) | done |
 | M26 | Focused `read` output and cross-site redirects | Remove `--for`; emit only the selected view and never clip a link; follow cross-site redirects within the existing five-hop limit with per-request URL credentials, preserving the address guard and HTTPS ([job 0465](work/0465-read-views-and-redirects.architect/job.md)) | done |
 | M27 | Search quote validation and bare help | Reject literal ASCII double quotes before proxy resolution, explain both search restrictions, and show complete help on bare `blip` ([job 0491](work/0491-reject-search-double-quotes.architect/job.md)) | done |
-| M28 | Agent skill and help | Compact terminal-aware help indexes, useful command references, binary-owned guide, and explicit wrapper installation/removal with path reporting ([job 0500](work/0500-skill-and-help.architect/job.md)) | open |
+| M28 | Agent skill and help | Compact terminal-aware help indexes, useful command references, binary-owned guide, and explicit wrapper installation/removal with path reporting ([job 0500](work/0500-skill-and-help.architect/job.md)) | done |
 
 ## Open Issues
 
@@ -577,3 +577,14 @@ restrictions; help shows which shell quoting reaches Blip. Bare `blip` prints
 the same complete help as `blip --help`. Closed after `task check` and
 27 bounded offline CLI checks on the integrated build; see the
 [closing log](work/0491-reject-search-double-quotes.architect/log.md).
+
+## M28 — Agent skill and help
+
+[Job 0500](work/0500-skill-and-help.architect/job.md) replaces the composed
+root help with a compact index, retains detailed command help, and puts the
+agent workflow in `blip skill show`. `skill install` and `skill remove`
+manage thin wrappers at the default shared and Claude Code paths, report
+both outcomes, and leave foreign skills untouched. Interactive command
+indexes color labels cyan; captured help, the guide, and JSON stay plain.
+Closed after `task check` and 51 bounded offline candidate launches on
+integration. See the [closing log](work/0500-skill-and-help.architect/log.md).
