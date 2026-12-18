@@ -22,7 +22,7 @@ import (
 const (
 	exitReadNoContent   = 3 // needs_js, empty or no_section: nothing extractable
 	exitReadUnreachable = 4 // the target could not be reached
-	exitReadUpstream    = 5 // http_error, too_large, redirect_blocked or unsupported_type
+	exitReadUpstream    = 5 // http_error, too_large, redirect_blocked, invalid_response or unsupported_type
 	exitReadAllFailed   = 7 // every URL failed: no entry produced content
 
 	// maxReadStdinBytes bounds a `read -` URL list (DESIGN §7): one byte
@@ -260,7 +260,7 @@ func readExitCode(code string) int {
 		return exitReadNoContent
 	case read.CodeUnreachable:
 		return exitReadUnreachable
-	case read.CodeHTTPError, read.CodeTooLarge, read.CodeRedirectBlocked, read.CodeUnsupportedType:
+	case read.CodeHTTPError, read.CodeTooLarge, read.CodeRedirectBlocked, read.CodeInvalidResponse, read.CodeUnsupportedType:
 		return exitReadUpstream
 	default:
 		return exitReadUnreachable

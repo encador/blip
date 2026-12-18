@@ -5,7 +5,10 @@
 package read
 
 import (
+	"compress/flate"
+	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -15,6 +18,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -30,6 +34,7 @@ const (
 	CodeBlockedTarget   = "blocked_target"
 	CodeTooLarge        = "too_large"
 	CodeHTTPError       = "http_error"
+	CodeInvalidResponse = "invalid_response"
 	CodeUnreachable     = "unreachable"
 )
 
@@ -228,7 +233,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 				rotations += f.advance()
 				continue
 			}
-			return f.routeMeta(rotations), &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: the request failed", targetName(u))}
+			return f.routeMeta(rotations), requestFailure(u, err)
 		}
 
 		location := resp.Header.Get("Location")
@@ -252,7 +257,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 			}
 			referer = ""
 			if sameOrigin(u, next) {
-				referer = strippedURLName(u)
+				referer = refererName(u)
 			}
 			u = next
 			continue
@@ -282,7 +287,8 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 				rotations += f.advance()
 				continue
 			}
-			return f.routeMeta(rotations), &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: the response body could not be read", targetName(u))}
+			framedGzip := hasAlternate && strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip")
+			return f.routeMeta(rotations), bodyFailure(u, resp, err, interrupted, framedGzip)
 		}
 		if len(body) > bodyCap {
 			return f.routeMeta(rotations), &Error{Code: CodeTooLarge, Message: fmt.Sprintf("%s: body exceeds %d bytes", targetName(u), bodyCap)}
@@ -296,6 +302,107 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 			Rotations:   rotations,
 		}, nil
 	}
+}
+
+// requestFailure renders a safe transport diagnostic for a failure before a
+// response exists. Raw transport errors are never copied; unknown or
+// ambiguous causes keep the generic fallback.
+func requestFailure(u *url.URL, err error) *Error {
+	name := targetName(u)
+	switch {
+	case errors.Is(err, context.Canceled):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: request canceled", name)}
+	case errors.Is(err, context.DeadlineExceeded):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: request deadline exceeded", name)}
+	case isTimeout(err):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: request timed out", name)}
+	case isDNSFailure(err):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: DNS resolution failed", name)}
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: connection refused", name)}
+	case isTLSFailure(err):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: TLS failure", name)}
+	default:
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: the request failed", name)}
+	}
+}
+
+// bodyFailure maps a response-body read error after the rotation decision.
+// Explicit cancellation, deadline and timeout are more specific than the
+// interruption flag; known gzip decoder failures are invalid_response. In
+// the transparent route an EOF-shaped error cannot distinguish gzip
+// corruption from a wire interruption, so it keeps the generic fallback.
+func bodyFailure(u *url.URL, resp *http.Response, err error, interrupted, framedGzip bool) *Error {
+	name := targetName(u)
+	switch {
+	case errors.Is(err, context.Canceled):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: request canceled", name)}
+	case errors.Is(err, context.DeadlineExceeded):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: request deadline exceeded", name)}
+	case isTimeout(err):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: request timed out", name)}
+	case isGzipDecodeFailure(err, framedGzip, interrupted):
+		return &Error{Code: CodeInvalidResponse, Message: fmt.Sprintf("reading %s: the response contains invalid gzip data", name)}
+	case resp.Uncompressed && isEOFShaped(err):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: the response body could not be read", name)}
+	case interrupted:
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: response transfer interrupted", name)}
+	default:
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: the response body could not be read", name)}
+	}
+}
+
+// isTimeout matches a net.Error timeout bounded to a transport failure.
+func isTimeout(err error) bool {
+	var nerr net.Error
+	return errors.As(err, &nerr) && nerr.Timeout()
+}
+
+// isDNSFailure matches the local resolver failure shape and the SOCKS
+// target-resolution sentinel.
+func isDNSFailure(err error) bool {
+	if errors.Is(err, egress.ErrTargetDNS) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr)
+}
+
+// isTLSFailure matches identifiable standard TLS handshake failures.
+func isTLSFailure(err error) bool {
+	if errors.Is(err, http.ErrSchemeMismatch) {
+		return true
+	}
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return true
+	}
+	var recordErr tls.RecordHeaderError
+	if errors.As(err, &recordErr) {
+		return true
+	}
+	var alertErr tls.AlertError
+	return errors.As(err, &alertErr)
+}
+
+// isGzipDecodeFailure matches typed gzip and deflate decoder failures, plus
+// an incomplete stream on the explicit framed gzip path when the body helper
+// reports no transfer interruption.
+func isGzipDecodeFailure(err error, framedGzip, interrupted bool) bool {
+	if errors.Is(err, gzip.ErrHeader) || errors.Is(err, gzip.ErrChecksum) {
+		return true
+	}
+	var corrupt flate.CorruptInputError
+	if errors.As(err, &corrupt) {
+		return true
+	}
+	return framedGzip && !interrupted && errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// isEOFShaped reports an ambiguous end-of-stream error from a transparent
+// gzip decode.
+func isEOFShaped(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // doHop runs one request on the current endpoint. With an alternate
@@ -403,15 +510,24 @@ func targetName(u *url.URL) string {
 // finalURLName renders the URL after the chain for FetchResult.FinalURL:
 // the URL with its userinfo stripped and everything else intact — path,
 // query and fragment. A fragment is informational and never transmitted,
-// but final_url reports the URL as it was named. The same-origin Referer
-// uses the same credential-free rendering.
+// but final_url reports the URL as it was named.
 func finalURLName(u *url.URL) string {
 	return strippedURLName(u)
 }
 
+// refererName renders the previous URL for a same-origin Referer: no
+// userinfo and no fragment, keeping the path and query spelling.
+func refererName(u *url.URL) string {
+	c := *u
+	c.User = nil
+	c.Fragment = ""
+	c.RawFragment = ""
+	return c.String()
+}
+
 // strippedURLName renders u with its userinfo removed and everything else
-// intact: the one credential-free rendering shared by final_url and the
-// same-origin Referer, so a bearer token in userinfo never reaches either.
+// intact: the credential-free rendering for final_url and the payload url, so
+// a bearer token in userinfo never reaches either.
 func strippedURLName(u *url.URL) string {
 	c := *u
 	c.User = nil

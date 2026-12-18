@@ -139,6 +139,29 @@ func fetchErr(t *testing.T, err error) *read.Error {
 	return rerr
 }
 
+// wantFailureMessage asserts message names rendered (the redacted target)
+// and carries one of the class markers beyond that target, so words in the
+// fixture path cannot satisfy it. forbidden lists raw detail that must not
+// leak.
+func wantFailureMessage(t *testing.T, label, message, rendered string, forbidden []string, markers ...string) {
+	t.Helper()
+	if !strings.Contains(message, rendered) {
+		t.Fatalf("%s: message %q lacks redacted target %q", label, message, rendered)
+	}
+	for _, raw := range forbidden {
+		if raw != "" && strings.Contains(message, raw) {
+			t.Fatalf("%s: message %q leaks raw detail %q", label, message, raw)
+		}
+	}
+	rest := strings.ToLower(strings.Replace(message, rendered, "", 1))
+	for _, marker := range markers {
+		if strings.Contains(rest, strings.ToLower(marker)) {
+			return
+		}
+	}
+	t.Fatalf("%s: diagnostic %q beyond target names none of %q", label, rest, markers)
+}
+
 func mustFetcher(t *testing.T, namedURL string) *read.Fetcher {
 	t.Helper()
 	f, err := read.NewFetcher(true, namedURL)
@@ -934,6 +957,7 @@ func TestFetchUnreachableMessageHasNoUserInfo(t *testing.T) {
 	if !strings.Contains(rerr.Message, "127.0.0.1") {
 		t.Fatalf("Message must still name the target host, got %q", rerr.Message)
 	}
+	wantFailureMessage(t, "refused redirect target", rerr.Message, "http://127.0.0.1:1/x", []string{"token@"}, "refused")
 }
 
 func TestFetchMalformedLocationAfterHop(t *testing.T) {
@@ -1102,6 +1126,7 @@ func TestFetchUnreachableNamedURLRendered(t *testing.T) {
 	if strings.Contains(rerr.Message, "pw") {
 		t.Fatalf("Message must not carry credentials, got %q", rerr.Message)
 	}
+	wantFailureMessage(t, "refused named URL", rerr.Message, "http://127.0.0.1:1/x", nil, "refused")
 }
 
 func TestFetchFinalURLStripsUserinfo(t *testing.T) {
@@ -1140,6 +1165,97 @@ func TestFetchUnreachableKeepsQueryDropsFragment(t *testing.T) {
 	}
 	if strings.Contains(rerr.Message, "#frag") {
 		t.Fatalf("Message must drop the fragment, got %q", rerr.Message)
+	}
+	wantFailureMessage(t, "refused with query", rerr.Message, "http://127.0.0.1:1/x?token=abc", []string{"#frag"}, "refused")
+}
+
+// Cases pinned by review 0049 (0048 triage): pins of already-decided
+// behaviour the reviews questioned.
+
+func TestFetchFailureMessageClasses(t *testing.T) {
+	credTarget := func(base string) (raw, rendered string) {
+		rendered = base + "/x?token=abc"
+		raw = strings.Replace(base, "://", "://user:secret@", 1) + "/x?token=abc#frag%20secret"
+		return raw, rendered
+	}
+	for _, tc := range []struct {
+		name    string
+		kind    string
+		markers []string
+		forbid  []string
+	}{
+		{name: "untrusted TLS certificate", kind: "tls", markers: []string{"tls"}, forbid: []string{"x509:"}},
+		{name: "plaintext HTTP answer to TLS ClientHello", kind: "scheme", markers: []string{"tls"}, forbid: []string{"server gave HTTP response", "HTTPS client"}},
+		{name: "plain short content-length", kind: "short", markers: []string{"interrupt", "incomplete", "transfer"}, forbid: []string{"EOF"}},
+		{name: "cancellation after request start", kind: "cancel", markers: []string{"cancel"}, forbid: []string{"context canceled"}},
+		{name: "deadline after request start", kind: "deadline", markers: []string{"timeout", "timed out", "deadline"}, forbid: []string{"context deadline exceeded"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var raw, rendered string
+			var ferr error
+			switch tc.kind {
+			case "tls":
+				origin := httptest.NewTLSServer(&probe{body: []byte("ok")})
+				defer origin.Close()
+				raw, rendered = credTarget(origin.URL)
+				_, ferr = mustFetcher(t, raw).Fetch(context.Background(), raw)
+			case "scheme":
+				raw, rendered = credTarget(schemeMismatchServer(t))
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_, ferr = mustFetcher(t, raw).Fetch(ctx, raw)
+			case "short":
+				origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					w.Header().Set("Content-Length", "100")
+					_, _ = io.WriteString(w, "short")
+				}))
+				defer origin.Close()
+				raw, rendered = credTarget(origin.URL)
+				_, ferr = mustFetcher(t, raw).Fetch(context.Background(), raw)
+			default:
+				started := make(chan struct{}, 1)
+				origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					<-r.Context().Done()
+				}))
+				defer origin.Close()
+				raw, rendered = credTarget(origin.URL)
+				f := mustFetcher(t, raw)
+				var ctx context.Context
+				var cancel context.CancelFunc
+				if tc.kind == "deadline" {
+					ctx, cancel = context.WithTimeout(context.Background(), 500*time.Millisecond)
+				} else {
+					ctx, cancel = context.WithCancel(context.Background())
+				}
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { _, err := f.Fetch(ctx, raw); done <- err }()
+				select {
+				case <-started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("handler did not start")
+				}
+				if tc.kind == "cancel" {
+					cancel()
+				}
+				select {
+				case ferr = <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("fetch did not return")
+				}
+			}
+			rerr := fetchErr(t, ferr)
+			if rerr.Code != read.CodeUnreachable {
+				t.Fatalf("code %q, want unreachable", rerr.Code)
+			}
+			forbidden := append([]string{"secret", "#frag", "frag%20"}, tc.forbid...)
+			wantFailureMessage(t, tc.name, rerr.Message, rendered, forbidden, tc.markers...)
+		})
 	}
 }
 
@@ -1660,6 +1776,44 @@ func rawHeaderLineServer(t *testing.T, line string) string {
 	return "http://" + ln.Addr().String() + "/a"
 }
 
+// schemeMismatchServer is a disposable raw loopback listener that receives
+// the TLS ClientHello record and answers with an ordinary HTTP response, so
+// net/http's client maps the TLS record header to its scheme-mismatch
+// sentinel. Accept and connection deadlines bound the fixture, and the
+// listener closes at test cleanup.
+func schemeMismatchServer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	if tcpLn, ok := ln.(*net.TCPListener); ok {
+		_ = tcpLn.SetDeadline(time.Now().Add(5 * time.Second))
+	}
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		var record [5]byte
+		if _, err := io.ReadFull(conn, record[:]); err != nil {
+			return
+		}
+		size := int(binary.BigEndian.Uint16(record[3:5]))
+		if record[0] != 22 || size == 0 || size > 16384 {
+			return
+		}
+		if _, err := io.CopyN(io.Discard, conn, int64(size)); err != nil {
+			return
+		}
+		_, _ = io.WriteString(conn, "HTTP/1.0 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+	}()
+	return "https://" + ln.Addr().String()
+}
+
 func TestFetchControlByteLocationRefused(t *testing.T) {
 	// Every row must carry its own wantCode (redirect_blocked unless the
 	// row says otherwise), name the referring URL, and echo neither the raw
@@ -2053,20 +2207,56 @@ func TestFetchRouteTerminalRefusals(t *testing.T) {
 		}
 	})
 
-	t.Run("local target resolution failure", func(t *testing.T) {
-		first := newTestSOCKS(t, "tunnel")
-		second := newTestSOCKS(t, "tunnel")
-		f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, "http://no-such-host.invalid/x")
-		if err != nil {
-			t.Fatal(err)
+	for _, tc := range []struct {
+		name   string
+		pooled bool
+	}{
+		{name: "direct"},
+		{name: "pooled terminal", pooled: true},
+	} {
+		t.Run("local target resolution failure/"+tc.name, func(t *testing.T) {
+			dnsAddr := newTestDNSServer(t, map[string]net.IP{})
+			const (
+				raw      = "http://user:secret@missing-0520.invalid:8080/x?token=abc#frag%20secret"
+				rendered = "http://missing-0520.invalid:8080/x?token=abc"
+			)
+			var first, second *testSOCKS
+			firstEndpoint, secondEndpoint := "", ""
+			if tc.pooled {
+				first = newTestSOCKS(t, "tunnel")
+				second = newTestSOCKS(t, "tunnel")
+				firstEndpoint, secondEndpoint = first.endpoint, second.endpoint
+			}
+			got := runReadIDNChild(t, raw, dnsAddr, firstEndpoint, secondEndpoint)
+			if got.ErrorCode != read.CodeUnreachable {
+				t.Fatalf("code %q, want unreachable (message %q)", got.ErrorCode, got.ErrorMessage)
+			}
+			wantFailureMessage(t, "local target resolution failure", got.ErrorMessage, rendered, []string{"secret", "#frag", "no such host"}, "dns", "resolve")
+			if got.Rotations != 0 || got.ProxyURL != firstEndpoint {
+				t.Fatalf("failure route %q with %d rotations, want %q with 0", got.ProxyURL, got.Rotations, firstEndpoint)
+			}
+			if tc.pooled && (first.accepts.Load() != 0 || second.accepts.Load() != 0) {
+				t.Fatalf("a locally unresolvable target reached SOCKS: accepts %d/%d", first.accepts.Load(), second.accepts.Load())
+			}
+		})
+	}
+
+	t.Run("single proxy hostname resolution failure", func(t *testing.T) {
+		dnsAddr := newTestDNSServer(t, map[string]net.IP{})
+		const (
+			proxy  = "socks5://missing-proxy.invalid:1080"
+			target = "http://127.0.0.1:54321/probe"
+		)
+		got := runReadIDNChild(t, target, dnsAddr, proxy, "")
+		if got.ErrorCode != read.CodeUnreachable {
+			t.Fatalf("code %q, want unreachable (message %q)", got.ErrorCode, got.ErrorMessage)
 		}
-		_, ferr := f.Fetch(context.Background(), "http://no-such-host.invalid/x")
-		var rerr *read.Error
-		if !errors.As(ferr, &rerr) || rerr.Code != read.CodeUnreachable {
-			t.Fatalf("want unreachable, got %v", ferr)
+		if got.ProxyURL != proxy || got.Rotations != 0 {
+			t.Fatalf("failure route %q with %d rotations, want the single proxy %q with 0", got.ProxyURL, got.Rotations, proxy)
 		}
-		if first.accepts.Load() != 0 || second.accepts.Load() != 0 {
-			t.Fatal("a locally unresolvable target reached SOCKS")
+		wantFailureMessage(t, "proxy hostname resolution failure", got.ErrorMessage, target, []string{"no such host", "missing-proxy.invalid"}, "dns", "resolv", "lookup")
+		if strings.Contains(strings.ToLower(got.ErrorMessage), "target dns") {
+			t.Fatalf("the DNS failure is the proxy hostname, not the numeric target: %q", got.ErrorMessage)
 		}
 	})
 
@@ -2751,111 +2941,154 @@ func readGzipResponse(w http.ResponseWriter, body []byte, declared int) {
 func TestFetchGzipBodyOutcomes(t *testing.T) {
 	validPayload := `<!doctype html><html><body><p>Valid gzip payload.</p></body></html>`
 	alternatePayload := `<!doctype html><html><body><p>Alternate gzip payload.</p></body></html>`
-	complete := testReadGzipBytes(t, validPayload)
-	truncated := append([]byte(nil), complete[:len(complete)-4]...)
+	valid := testReadGzipBytes(t, validPayload)
 	alternate := testReadGzipBytes(t, alternatePayload)
+	truncated := append([]byte(nil), valid[:len(valid)-4]...)
+	corrupt := append([]byte(nil), valid...)
+	corrupt[len(corrupt)-8] ^= 0xff
+	malformed := []byte("this is a fully delivered malformed gzip header long enough for gzip.ErrHeader")
 	type reply struct {
 		body     []byte
 		declared int
 	}
-	for _, tc := range []struct {
-		name               string
-		replies            []reply
-		wantErrCode        string
-		wantBody           string
-		wantProxy          int
-		wantRotations      int
-		wantCalls          int
-		wantFirstConnects  int
-		wantSecondConnects int
+	type gcase struct {
+		name     string
+		replies  []reply
+		wantBody string
+		wantCode string
+		poolOnly bool
+	}
+	cases := []gcase{
+		{name: "valid control", replies: []reply{{valid, len(valid)}}, wantBody: validPayload},
+		{name: "malformed gzip header", replies: []reply{{malformed, len(malformed)}}, wantCode: "invalid_response"},
+		{name: "corrupted gzip checksum", replies: []reply{{corrupt, len(corrupt)}}, wantCode: "invalid_response"},
+		{name: "complete gzip missing trailer", replies: []reply{{truncated, len(truncated)}, {alternate, len(alternate)}}},
+		{name: "gzip four-byte wire shortfall", replies: []reply{{truncated, len(truncated) + 4}, {alternate, len(alternate)}}, wantBody: alternatePayload, poolOnly: true},
+	}
+	routes := []struct {
+		name    string
+		proxies int
 	}{
-		{
-			name: "valid gzip control", replies: []reply{{complete, len(complete)}},
-			wantBody: validPayload, wantProxy: 0, wantRotations: 0, wantCalls: 1, wantFirstConnects: 1, wantSecondConnects: 0,
-		},
-		{
-			name: "complete gzip missing four trailer bytes", replies: []reply{{truncated, len(truncated)}, {alternate, len(alternate)}},
-			wantErrCode: read.CodeUnreachable, wantCalls: 1, wantFirstConnects: 1, wantSecondConnects: 0,
-		},
-		{
-			name: "gzip four-byte wire shortfall", replies: []reply{{truncated, len(truncated) + 4}, {alternate, len(alternate)}},
-			wantBody: alternatePayload, wantProxy: 1, wantRotations: 1, wantCalls: 2, wantFirstConnects: 1, wantSecondConnects: 1,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var mu sync.Mutex
-			calls := 0
-			acceptEnc := make([]string, 0, tc.wantCalls)
-			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		{name: "direct"},
+		{name: "single SOCKS", proxies: 1},
+		{name: "two-entry SOCKS", proxies: 2},
+	}
+	for _, route := range routes {
+		for _, tc := range cases {
+			if tc.poolOnly && route.proxies != 2 {
+				continue
+			}
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				var mu sync.Mutex
+				calls := 0
+				acceptEnc := make([]string, 0, 2)
+				origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					n := calls
+					calls++
+					acceptEnc = append(acceptEnc, r.Header.Get("Accept-Encoding"))
+					mu.Unlock()
+					reply := tc.replies[len(tc.replies)-1]
+					if n < len(tc.replies) {
+						reply = tc.replies[n]
+					}
+					readGzipResponse(w, reply.body, reply.declared)
+				}))
+				defer origin.Close()
+				_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+				target := origin.URL + "/x"
+				var first, second *testSOCKS
+				var proxied []string
+				if route.proxies > 0 {
+					first = newTestSOCKS(t, "tunnel", port)
+					proxied = append(proxied, first.endpoint)
+				}
+				if route.proxies > 1 {
+					second = newTestSOCKS(t, "tunnel", port)
+					proxied = append(proxied, second.endpoint)
+				}
+				endpoints := []string{""}
+				var f *read.Fetcher
+				var err error
+				if len(proxied) == 0 {
+					f, err = read.NewFetcher(true, target)
+				} else {
+					endpoints = proxied
+					f, err = read.NewFetcherWithProxy(true, proxied, target)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				fr, ferr := f.Fetch(context.Background(), target)
 				mu.Lock()
-				n := calls
-				calls++
-				acceptEnc = append(acceptEnc, r.Header.Get("Accept-Encoding"))
+				gotCalls := calls
+				gotAcceptEnc := append([]string(nil), acceptEnc...)
 				mu.Unlock()
-				reply := tc.replies[len(tc.replies)-1]
-				if n < len(tc.replies) {
-					reply = tc.replies[n]
+				wantProxy, wantRotations, wantCalls, wantSecond := 0, 0, 1, 0
+				wantFirst := 0
+				if route.proxies > 0 {
+					wantFirst = 1
 				}
-				readGzipResponse(w, reply.body, reply.declared)
-			}))
-			defer origin.Close()
-			_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
-			first := newTestSOCKS(t, "tunnel", port)
-			second := newTestSOCKS(t, "tunnel", port)
-			target := origin.URL + "/gzip"
-			f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, target)
-			if err != nil {
-				t.Fatal(err)
-			}
-			fr, ferr := f.Fetch(context.Background(), target)
-			mu.Lock()
-			gotCalls := calls
-			gotAcceptEnc := append([]string(nil), acceptEnc...)
-			mu.Unlock()
-			firstConnects := len(first.connects())
-			secondConnects := len(second.connects())
-			endpoints := []string{first.endpoint, second.endpoint}
-			if tc.wantErrCode != "" {
-				if ferr == nil {
-					t.Fatalf("expected %s, got success via %q with %d rotations after %d origin calls and %d/%d endpoint connections (body %q)", tc.wantErrCode, fr.ProxyURL, fr.Rotations, gotCalls, firstConnects, secondConnects, fr.Body)
+				wantCode := tc.wantCode
+				if tc.wantBody != "" {
+					wantCode = ""
 				}
-				rerr := fetchErr(t, ferr)
-				if rerr.Code != tc.wantErrCode {
-					t.Fatalf("code %q, want %q", rerr.Code, tc.wantErrCode)
+				if tc.name == "complete gzip missing trailer" {
+					wantCode = read.CodeUnreachable
+					if route.proxies == 2 {
+						wantCode = "invalid_response"
+					}
 				}
-				wantMessage := "reading " + target + ": the response body could not be read"
-				if rerr.Message != wantMessage {
-					t.Fatalf("message %q, want %q", rerr.Message, wantMessage)
+				if tc.name == "gzip four-byte wire shortfall" {
+					wantProxy, wantRotations, wantCalls, wantSecond = 1, 1, 2, 1
 				}
-				if fr == nil || fr.ProxyURL != endpoints[0] || fr.Rotations != 0 {
-					t.Fatalf("failure metadata %#v, want the first endpoint with 0 rotations", fr)
+				if wantCode == "" {
+					if ferr != nil || fr == nil || string(fr.Body) != tc.wantBody {
+						t.Fatalf("result %#v with error %v, want body %q", fr, ferr, tc.wantBody)
+					}
+				} else {
+					if ferr == nil {
+						t.Fatalf("expected %s, got success body %q via %q", wantCode, fr.Body, fr.ProxyURL)
+					}
+					rerr := fetchErr(t, ferr)
+					if rerr.Code != wantCode {
+						t.Fatalf("code %q, want %q (message %q)", rerr.Code, wantCode, rerr.Message)
+					}
+					if tc.name == "complete gzip missing trailer" && route.proxies != 2 {
+						want := "reading " + target + ": the response body could not be read"
+						if rerr.Message != want {
+							t.Fatalf("transparent missing trailer message %q, want exact generic %q", rerr.Message, want)
+						}
+					} else {
+						wantFailureMessage(t, tc.name, rerr.Message, target, []string{"EOF"}, "gzip", "decod", "malform", "corrupt", "invalid")
+					}
 				}
-			} else {
-				if ferr != nil {
-					t.Fatalf("unexpected error: %v", ferr)
+				if fr == nil || fr.ProxyURL != endpoints[wantProxy] || fr.Rotations != wantRotations {
+					t.Fatalf("route metadata %#v, want %q with %d rotations", fr, endpoints[wantProxy], wantRotations)
 				}
-				if string(fr.Body) != tc.wantBody {
-					t.Fatalf("body %q, want %q", fr.Body, tc.wantBody)
+				if gotCalls != wantCalls {
+					t.Fatalf("origin calls %d, want %d", gotCalls, wantCalls)
 				}
-				if fr.ProxyURL != endpoints[tc.wantProxy] || fr.Rotations != tc.wantRotations {
-					t.Fatalf("winning endpoint %q with %d rotations, want %q with %d", fr.ProxyURL, fr.Rotations, endpoints[tc.wantProxy], tc.wantRotations)
+				firstConnects, secondConnects := 0, 0
+				if first != nil {
+					firstConnects = len(first.connects())
 				}
-			}
-			if gotCalls != tc.wantCalls {
-				t.Fatalf("origin calls %d, want %d", gotCalls, tc.wantCalls)
-			}
-			if firstConnects != tc.wantFirstConnects {
-				t.Fatalf("first endpoint connections %d, want %d", firstConnects, tc.wantFirstConnects)
-			}
-			if secondConnects != tc.wantSecondConnects {
-				t.Fatalf("alternate endpoint connections %d, want %d", secondConnects, tc.wantSecondConnects)
-			}
-			for _, got := range gotAcceptEnc {
-				if got != "gzip" {
-					t.Fatalf("Accept-Encoding %q, want Go's gzip", got)
+				if second != nil {
+					secondConnects = len(second.connects())
 				}
-			}
-		})
+				if firstConnects != wantFirst || secondConnects != wantSecond {
+					t.Fatalf("endpoint connections %d/%d, want %d/%d", firstConnects, secondConnects, wantFirst, wantSecond)
+				}
+				if route.proxies == 2 && wantCode == "invalid_response" && second.accepts.Load() != 0 {
+					t.Fatalf("confirmed corruption contacted alternate %d times", second.accepts.Load())
+				}
+				for _, got := range gotAcceptEnc {
+					if got != "gzip" {
+						t.Fatalf("Accept-Encoding %q, want Go's gzip", got)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -3425,7 +3658,10 @@ func TestFetchIDNChild(t *testing.T) {
 	target := os.Getenv("BLIP_TEST_READ_IDN_TARGET")
 	first := os.Getenv("BLIP_TEST_READ_IDN_FIRST")
 	second := os.Getenv("BLIP_TEST_READ_IDN_SECOND")
-	route := []string{first}
+	route := make([]string, 0, 2)
+	if first != "" {
+		route = append(route, first)
+	}
 	if second != "" {
 		route = append(route, second)
 	}
@@ -3438,7 +3674,13 @@ func TestFetchIDNChild(t *testing.T) {
 			},
 		}
 	}
-	f, err := read.NewFetcherWithProxy(true, route, target)
+	var f *read.Fetcher
+	var err error
+	if len(route) == 0 {
+		f, err = read.NewFetcher(true, target)
+	} else {
+		f, err = read.NewFetcherWithProxy(true, route, target)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
@@ -3469,6 +3711,35 @@ func TestFetchIDNChild(t *testing.T) {
 		os.Exit(2)
 	}
 	os.Exit(0)
+}
+
+func runReadIDNChild(t *testing.T, target, dnsAddr, first, second string, extraEnv ...string) fetchHTTP2ChildOutcome {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFetchIDNChild$")
+	cmd.Env = append(os.Environ(),
+		"BLIP_TEST_READ_IDN_CHILD=1",
+		"BLIP_TEST_READ_IDN_TARGET="+target,
+		"BLIP_TEST_READ_IDN_FIRST="+first,
+		"BLIP_TEST_READ_IDN_SECOND="+second,
+		"BLIP_TEST_READ_IDN_DNS="+dnsAddr,
+	)
+	cmd.Env = append(cmd.Env, extraEnv...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("read child failed: %v; stderr %q; stdout %q", err, stderr.String(), string(out))
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("read child stderr %q, want empty", stderr.String())
+	}
+	var got fetchHTTP2ChildOutcome
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode child output %q: %v", string(out), err)
+	}
+	return got
 }
 
 // assertNumericLoopbackTarget pins one checked numeric SOCKS CONNECT target:
@@ -3646,31 +3917,10 @@ func TestFetchPoolPreservesIDNAAuthority(t *testing.T) {
 				secondEndpoint = second.endpoint
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFetchIDNChild$")
-			cmd.Env = append(os.Environ(),
-				"BLIP_TEST_READ_IDN_CHILD=1",
-				"BLIP_TEST_READ_IDN_TARGET="+target,
-				"BLIP_TEST_READ_IDN_FIRST="+first.endpoint,
-				"BLIP_TEST_READ_IDN_SECOND="+secondEndpoint,
-				"BLIP_TEST_READ_IDN_DNS="+dnsAddr,
+			got := runReadIDNChild(t, target, dnsAddr, first.endpoint, secondEndpoint,
 				"SSL_CERT_FILE="+rootFile,
 				"SSL_CERT_DIR="+emptyRootsDir,
 			)
-			var stderr bytes.Buffer
-			cmd.Stderr = &stderr
-			out, runErr := cmd.Output()
-			if runErr != nil {
-				t.Fatalf("IDNA read child failed: %v; stderr %q; stdout %q", runErr, stderr.String(), string(out))
-			}
-			if stderr.Len() != 0 {
-				t.Fatalf("IDNA read child stderr %q, want empty", stderr.String())
-			}
-			var got fetchHTTP2ChildOutcome
-			if err := json.Unmarshal(out, &got); err != nil {
-				t.Fatalf("decode child output %q: %v", string(out), err)
-			}
 
 			mu.Lock()
 			observed := append([]seenRequest(nil), seen...)

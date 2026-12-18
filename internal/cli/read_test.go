@@ -2288,6 +2288,175 @@ func TestReadStripsUserinfoFromPayload(t *testing.T) {
 	})
 }
 
+// Credentialed loopback query and escaped source fragment with a redirect
+// carrying its own escaped fragment: url/final_url retain the respective
+// fragments without userinfo, first-hop Basic auth is not inherited, and
+// Referer keeps the source path and query only on same-origin hops.
+func TestReadRedirectPayloadURLsAndReferer(t *testing.T) {
+	type seen struct{ host, uri, auth, referer string }
+	var mu sync.Mutex
+	var reqs []seen
+	handler := func(host, next string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			reqs = append(reqs, seen{host, r.URL.RequestURI(), r.Header.Get("Authorization"), r.Referer()})
+			mu.Unlock()
+			if next != "" && r.URL.Path == "/start" {
+				http.Redirect(w, r, next, http.StatusFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprint(w, readBodyPage)
+		}
+	}
+	const location = "/hop?z=2#next%2Ffrag"
+	for _, tc := range []struct {
+		name  string
+		cross bool
+	}{
+		{name: "same origin"},
+		{name: "cross origin", cross: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			reqs = nil
+			mu.Unlock()
+			var target *httptest.Server
+			next := location
+			if tc.cross {
+				target = httptest.NewServer(handler("target", ""))
+				defer target.Close()
+				next = target.URL + location
+			}
+			source := httptest.NewServer(handler("source", next))
+			defer source.Close()
+
+			raw := strings.Replace(source.URL, "http://", "http://user:secret@", 1) + "/start?q=1&next=%2F#frag%20one"
+			named := strings.Replace(raw, "user:secret@", "", 1)
+			wantFinal, wantReferer, finalHost := source.URL+location, source.URL+"/start?q=1&next=%2F", "source"
+			if tc.cross {
+				wantFinal, wantReferer, finalHost = target.URL+location, "", "target"
+			}
+			var out, errb bytes.Buffer
+			code := runCLI(t, &out, &errb, "read", "--allow-private", "--no-proxy", raw)
+			if code != 0 || errb.Len() != 0 {
+				t.Fatalf("read: exit code %d, want 0; stderr %q", code, errb.String())
+			}
+			if strings.Contains(out.String(), "secret") {
+				t.Fatalf("stdout must not carry the credential: %q", out.String())
+			}
+			arr := decodeReadArray(t, out.String())
+			if len(arr) != 1 || arr[0]["url"] != named || arr[0]["final_url"] != wantFinal {
+				t.Fatalf("array = %v, want one entry with url %q and final_url %q", arr, named, wantFinal)
+			}
+			mu.Lock()
+			got := append([]seen(nil), reqs...)
+			mu.Unlock()
+			wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("user:secret"))
+			wantFirst := seen{"source", "/start?q=1&next=%2F", wantAuth, ""}
+			wantHop := seen{finalHost, "/hop?z=2", "", wantReferer}
+			if len(got) != 2 || got[0] != wantFirst || got[1] != wantHop {
+				t.Fatalf("requests = %+v, want %+v then %+v", got, wantFirst, wantHop)
+			}
+		})
+	}
+}
+
+// malformedGzipBody is a fully delivered gzip-encoded response whose header
+// fails gzip.ErrHeader on every route.
+const malformedGzipBody = "this is a fully delivered malformed gzip header long enough for gzip.ErrHeader"
+
+func writeMalformedGzip(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Encoding", "gzip")
+	w.Header().Set("Content-Length", strconv.Itoa(len(malformedGzipBody)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, malformedGzipBody)
+}
+
+func TestReadSingleGzipCorruptionExitFive(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeMalformedGzip(w)
+	}))
+	defer origin.Close()
+	target := origin.URL + "/x"
+	var out, errb bytes.Buffer
+	code := runCLI(t, &out, &errb, "read", "--allow-private", "--no-proxy", target)
+	if code != 5 {
+		t.Fatalf("read corrupted gzip: exit code %d, want 5; stdout %q stderr %q", code, out.String(), errb.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a single-URL failure writes nothing to stdout, got %q", out.String())
+	}
+	stderr := errb.String()
+	if strings.Count(stderr, "\n") != 1 || !strings.HasSuffix(stderr, "\n") {
+		t.Fatalf("stderr %q, want exactly one JSON line", stderr)
+	}
+	msg := wantReadSingleError(t, "single gzip corruption", stderr, "invalid_response")
+	if !strings.Contains(msg, target) {
+		t.Fatalf("error message %q does not name the target %q", msg, target)
+	}
+}
+
+func TestReadMixedProxiedGzipFailurePreservesRouting(t *testing.T) {
+	clearReadProxyEnv(t)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bad":
+			writeMalformedGzip(w)
+		case "/good":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprint(w, readBodyPage)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer origin.Close()
+	port := readPort(t, origin)
+	first := newReadSOCKS(t, "", port)
+	second := newReadSOCKS(t, "", port)
+	pool := readProxyPool(t, first.endpoint, second.endpoint)
+	badURL, goodURL := origin.URL+"/bad", origin.URL+"/good"
+	out, _ := runReadProxy(t, 0, "--allow-private", "--proxies", pool, badURL, goodURL)
+	arr := decodeReadArray(t, out)
+	if len(arr) != 2 {
+		t.Fatalf("two URLs yield two entries, got %d: %s", len(arr), out)
+	}
+	failed, good := arr[0], arr[1]
+	wantReadKeys(t, "mixed proxied gzip failed entry", failed, "url", "error", "proxy_url", "proxy_rotations")
+	if failed["url"] != badURL || failed["proxy_rotations"] != float64(0) {
+		t.Fatalf("failed entry = %v, want url %q with 0 rotations and no body keys", failed, badURL)
+	}
+	failure, ok := failed["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("failed entry error = %T (%v), want object", failed["error"], failed["error"])
+	}
+	wantReadKeys(t, "mixed proxied gzip failure error", failure, "code", "message")
+	if failure["code"] != "invalid_response" {
+		t.Fatalf("failed entry error code %v, want invalid_response", failure["code"])
+	}
+	wantReadKeys(t, "mixed proxied gzip success entry", good, append(readSuccessKeys("content", "chars"), "proxy_url")...)
+	if good["url"] != goodURL || good["final_url"] != goodURL || good["proxy_rotations"] != float64(0) {
+		t.Fatalf("success entry = %v, want url/final_url %q and 0 rotations", good, goodURL)
+	}
+	if content, _ := good["content"].(string); !strings.Contains(content, "## Service") {
+		t.Fatalf("success entry content %q lacks the extracted page", content)
+	}
+	reported, _ := failed["proxy_url"].(string)
+	if goodProxy, _ := good["proxy_url"].(string); reported == "" || reported != goodProxy {
+		t.Fatalf("routing proxy_url = %q / %q, want the same selected endpoint", reported, goodProxy)
+	}
+	chosen, alternate := first, second
+	if reported == second.endpoint {
+		chosen, alternate = second, first
+	} else if reported != first.endpoint {
+		t.Fatalf("reported proxy_url %q is not a pool endpoint", reported)
+	}
+	if chosen.accepts.Load() != 2 || alternate.accepts.Load() != 0 {
+		t.Fatalf("accepts selected/alternate = %d/%d, want 2/0 (no retry on confirmed corruption)", chosen.accepts.Load(), alternate.accepts.Load())
+	}
+}
+
 func TestReadStripsUserinfoKeepsPathVerbatim(t *testing.T) {
 	// A credentialed named URL whose path is non-ASCII: the payload's url
 	// is the named URL with exactly "user:pw@" removed and everything else
@@ -2785,6 +2954,7 @@ func TestReadHelpExitFiveNamesItsDesignCauses(t *testing.T) {
 		{name: "an unsupported media type (unsupported_type)", markers: []string{"unsupported_type", "unsupported media type", "unsupported type"}},
 		{name: "a body over the internal cap (too_large)", markers: []string{"too_large", "too large", "cap"}},
 		{name: "a non-2xx final status (http_error)", markers: []string{"http_error", "non-2xx", "status"}},
+		{name: "an invalid response (invalid_response)", markers: []string{"invalid_response"}},
 	}
 	for _, cause := range causes {
 		if !containsAnyFold(entry, cause.markers) {

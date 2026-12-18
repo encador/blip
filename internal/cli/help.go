@@ -156,9 +156,10 @@ invalid or unusable, its target is non-HTTP(S), it downgrades HTTPS to
 HTTP, or it would be the sixth hop; the refused target is named when it
 can be rendered. A redirect status without a Location is http_error. HTTPS
 upgrades are allowed, with normal TLS verification and no bypass. The
-Referer header is sent on same-origin hops only, without userinfo.
+Referer header is sent on same-origin hops only, naming the previous URL
+without userinfo or fragment (path and query kept).
 final_url is the URL reached after redirects, with userinfo stripped; URL
-fields and diagnostics also omit userinfo. URL credentials are sent as
+fields retain fragments and diagnostics omit userinfo and fragment. URL credentials are sent as
 Basic Authorization on their own request only and are never forwarded to
 later redirect hops; a Location with its own userinfo authenticates that
 hop only and survives retries. Credentials on plain HTTP are unencrypted.
@@ -168,7 +169,7 @@ Bounding output:
   not a JSON size limit, so the JSON array can be larger than the cap.
 
 Exit codes:
-  0 success · 2 bad arguments · 3 no extractable content · 4 unreachable · 5 policy error: a refused or unreadable redirect (redirect_blocked), an unsupported media type led by PDFs (unsupported_type), a non-2xx final status (http_error) or a response over the internal size or start-tag caps (too_large) · 7 no URL produced content
+  0 success · 2 bad arguments · 3 no extractable content · 4 unreachable · 5 policy error: a refused or unreadable redirect (redirect_blocked), an unsupported media type led by PDFs (unsupported_type), invalid gzip decoding (invalid_response), a non-2xx final status (http_error) or a response over the internal size or start-tag caps (too_large) · 7 no URL produced content
 `
 
 const proxyFlagsHelp = `  --no-proxy              use the host route regardless of proxy settings

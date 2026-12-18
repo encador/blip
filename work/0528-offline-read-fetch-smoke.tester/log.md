@@ -1,0 +1,25 @@
+---
+status: done
+---
+## State
+Base: 8fd07856109f9422397ba9e034f2c268a233d589
+Done: Verified `./bin/blip` SHA-256 `95bc7d400a20ab1deab45a8270e4e1a0d34f388d5cc8b5f6b8f342e32d01ee6e`; ran 12 CLI launches under `timeout --foreground 5s` in a fresh `unshare -Urn` loopback-only netns (outer `timeout --foreground 90s`), all within budget and with fresh fixture/listener state per launch. Exercised scenarios 1-4 (redirect Referer/auth/URL fragments, unreachable classes/redaction, gzip invalid_response direct/pool/mixed, pool non-rotation and rotation). No discrepancies observed.
+Blocked: -
+## Work
+- Scratch: `/tmp/pi-tester-0528-8vv7de4t` (`driver.py`, self-signed `cert.pem`/`key.pem`, per-launch evidence in `evidence/`, consolidated `evidence/summary.json`). Ambient proxy env vars cleared in every invocation. Direct checks used `--allow-private --no-proxy`; pool checks used `--allow-private --proxies <explicit 2-line fixture pool>`.
+- Outer smoke command: `env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY -u http_proxy -u https_proxy -u all_proxy -u no_proxy -u BLIP_PROXY -u BLIP_PROXIES timeout --foreground 90s unshare -Urn bash -c "ip link set lo up && exec python3 /tmp/pi-tester-0528-8vv7de4t/driver.py"` -> exit 0.
+- S1 same origin: fresh HTTP fixture 302 `/start?q=%2F` -> Location `/next?q=1#dst%2Fnote`, then 200 `text/plain` `same-origin-ok`. `blip read --allow-private --no-proxy 'http://user:secret@127.0.0.1:<p>/start?q=%2F#src%20note'` -> exit 0, stdout 1 JSON array line, stderr empty. Wire: hop1 `Authorization: Basic dXNlcjpzZWNyZXQ=` once, no Referer; hop2 no Authorization, `Referer: http://127.0.0.1:<p>/start?q=%2F`; stdout `url: http://127.0.0.1:<p>/start?q=%2F#src%20note`, `final_url: http://127.0.0.1:<p>/next?q=1#dst%2Fnote` (no userinfo, escaped fragments kept).
+- S1 cross origin: fresh fixtures on two loopback ports, A 302 to `http://127.0.0.1:<q>/next?q=1#dst%2Fnote`, B 200 `text/plain` `cross-origin-ok`. Same CLI form -> exit 0, stdout 1 JSON line, stderr empty. Wire: A hop got Basic once/no Referer; B hop got no Authorization and no Referer; `url` kept `#src%20note`, `final_url` kept `#dst%2Fnote`, both without userinfo.
+- S2 closed loopback port (credentialed URL with query `?x=%2F#frag%20x`): exit 4, stdout empty, 1 JSON stderr line `{"error":{"code":"unreachable","message":"fetching http://127.0.0.1:<p>/gone?x=%2F: connection refused"}}` (userinfo/fragment omitted, no raw Go diagnostics).
+- S2 untrusted loopback HTTPS (scratch self-signed cert, trust unchanged; server recorded `TLS_ALERT_BAD_CERTIFICATE`, 0 handshakes): exit 4, stdout empty, 1 JSON stderr line with `code: unreachable`, message `... TLS failure`, redacted URL.
+- S2 200 `Content-Length: 200` with 10-byte plain body then close: exit 4, stdout empty, 1 JSON stderr line with `code: unreachable`, message `reading http://127.0.0.1:<p>/short?q=%2F: response transfer interrupted`, redacted URL.
+- S2 plaintext HTTP response to HTTPS ClientHello (fixture received TLS ClientHello hex `160301...`, replied `HTTP/1.1 200 OK`): exit 4, stdout empty, 1 JSON stderr line with `code: unreachable`, message `... TLS failure`, redacted URL.
+- S3 direct invalid gzip: fully delivered bad header (`Content-Encoding: gzip`, exact CL) and fully delivered corrupted-CRC valid gzip separately -> each exit 5, stdout empty, 1 JSON stderr line `code: invalid_response`, message `reading <redacted-url>: the response contains invalid gzip data`. Help check: `blip read --help` exit 0, exit-code line includes `invalid gzip decoding (invalid_response)`.
+- S3 two-entry SOCKS5 pool, fully delivered bad gzip header: exit 5, stdout empty, 1 JSON stderr line `code: invalid_response`, safe decoding message. Proxy counters: selected endpoint 1 connection/1 CONNECT, alternate 0 connections/0 bytes -> no rotation.
+- S3 mixed two-URL pool run (bad gzip then healthy plain): exit 0, stderr empty, stdout 1 JSON array line. Failed entry has keys `url,error,proxy_url,proxy_rotations` (`error.code: invalid_response`, chosen proxy URL, rotations 0) with no content keys; healthy entry has content `mixed-healthy-plain-ok\n` and matching `proxy_url`/`proxy_rotations: 0`. Both requests used the selected endpoint (2 connections), alternate untouched.
+- S4 two-entry pool, complete HTTP framing with truncated gzip trailer (exact `Content-Length`, 4 trailer bytes removed): exit 5, stdout empty, 1 JSON stderr line `code: invalid_response`; selected endpoint 1 connection, alternate 0 -> no rotation.
+- S4 fresh two-entry pool rotation: origin request #1 got the same 39-byte truncated-trailer body with declared `Content-Length: 103` then close; request #2 got valid gzip (43 bytes, `rotated-gzip-content-ok`). CLI -> exit 0, stderr empty, stdout 1 JSON line with content `rotated-gzip-content-ok\n`, `proxy_url` equal to the alternate endpoint, `proxy_rotations: 1`; counters exactly 1 connection/CONNECT to each proxy, 2 origin requests.
+## Findings
+- none
+## Not tested
+- Local DNS resolution and context deadlines/cancellation (explicitly outside this independent smoke per job).

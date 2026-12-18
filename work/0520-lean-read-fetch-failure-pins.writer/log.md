@@ -1,0 +1,32 @@
+---
+status: done
+---
+## State
+Base: 05bc39158f7cba139df9c1a587102117e1cf5479
+Done: Added the M29 Task 2 offline contract to internal/read/fetch_test.go and internal/cli/read_test.go, measured intended reds and green controls on current source, and left only those two approved files plus this log changed. No commits. Diff is fetch +315/-129 and cli +170/-1 (net +355 lines; above the ~250 aim because the required matrix spans 13 gzip route/case subtests, four failure-class fixtures, direct+pooled DNS child runs, and both CLI redirect and gzip boundaries; no matrix is duplicated across Fetch and CLI). gofmt clean.
+Blocked: -
+## Work
+- read: work/0520-lean-read-fetch-failure-pins.writer/job.md - frozen task instructions.
+- read: work/0520-lean-read-fetch-failure-pins.writer/log.md - existing scaffold and stamped Base.
+- read: work/0511-read-stress-followups.architect/job.md - Task 2 contract and common smoke limits.
+- read: work/0519-read-fetch-failure-pins.writer/log.md - prior baseline measurements reused where setup matched.
+- read: work/0519-read-fetch-failure-pins.writer/job.md - beyond Read: confirmed discarded job's marker/fallback intent before writing the fresh lean tests.
+- read: /tmp/0518/0519/{read_probe_test.go,cli_probe_test.go,read_reds.txt,cli_reds.txt,read_full.txt,cli_full.txt} - beyond Read: reused measured baseline fixture outcomes rather than re-probing.
+- read: internal/read/fetch.go - fetch engine, error rendering and route selection baseline.
+- read: internal/read/fetch_test.go - existing Fetch helpers, routes, DNS/SOCKS/TLS fixtures and gzip table; edited.
+- read: internal/cli/read.go - CLI read error envelope, exits and multi-URL routing fields.
+- read: internal/cli/read_test.go - existing CLI helpers, proxy fixtures, payload/help tests; edited.
+- read: internal/cli/help.go - existing read exit-5 help line.
+- read: internal/cli/cli_test.go - existing runCLI/runHelp/helpExitEntry helpers.
+- read: internal/egress/site.go - ErrTargetDNS/RotateFailure/BodyInterrupted/ReadResponseBody signals.
+- changed: internal/read/fetch_test.go - added wantFailureMessage (class marker beyond redacted target plus raw-detail checks); extended three refused-connection redaction tests with refused class; added TLS/plain-short/cancel/deadline synchronized diagnostic table; replaced ambient DNS refusal with controlled NXDOMAIN direct/pooled cases via modified TestFetchIDNChild (empty route = direct) and shared runReadIDNChild; extended TestFetchGzipBodyOutcomes to direct/single/two-entry SOCKS with valid, bad header, bad checksum, complete missing trailer (invalid_response framed, exact generic unreachable transparent) and wire-shortfall rotation/untouched alternate assertions; added literal "invalid_response".
+- changed: internal/cli/read_test.go - added same/cross-origin credentialed query/escaped-fragment redirect table pinning url/final_url, first-hop Basic auth, dropped inherited auth and exact Referer path/query vs none; added direct malformed-gzip exit-5/empty-stdout/one-JSON-line test; added mixed proxied gzip failure/success routing/no-body-keys test; added invalid_response to the existing read help exit-5 causes table.
+- changed: work/0520-lean-read-fetch-failure-pins.writer/log.md - recorded state, changes and measurements.
+- ran: `go run /tmp/0518/0520/urlprobe.go` -> confirmed url parsing/rendering preserves `#frag%20one` and Location `#next%2Ffrag` escapes.
+- ran: `go test ./internal/read -run 'TestFetch(FailureMessageClasses|GzipBodyOutcomes|RouteTerminalRefusals|IDNChild|PoolPreservesIDNAAuthority|Unreachable)' -count=1 -v` -> intended reds: refused credential/query/fragment messages lack `refused`; TLS/short/cancel/deadline generic messages lack their class markers (`the request failed` / `the response body could not be read`); controlled DNS direct+pooled lack `dns`/`resolve`; malformed header/checksum on direct, single and two-entry SOCKS plus complete missing trailer on two-entry SOCKS all report `unreachable` instead of `invalid_response`. Green controls: direct/single transparent missing trailer exact generic `unreachable`, valid gzip on all routes, pool wire-shortfall rotation, existing IDN/PoolPreservesIDNAAuthority and basic unreachable tests pass.
+- ran: `go test ./internal/cli -run 'TestRead(RedirectPayloadURLsAndReferer|SingleGzipCorruptionExitFive|MixedProxiedGzipFailurePreservesRouting|HelpExitFiveNamesItsDesignCauses)$' -count=1 -v` -> intended reds: same-origin Referer leaks `#frag%20one`; cross-origin passes as control; direct gzip corruption exits 4 with `unreachable` instead of 5/`invalid_response`; mixed proxied failure entry is `unreachable`; help exit-5 entry lacks `invalid_response` (measured entry: `5 policy error: a refused or unreadable redirect (redirect_blocked), an unsupported media type led by pdfs (unsupported_type), a non-2xx final status (http_error) or a response over the internal size or start-tag caps (too_large)`).
+- ran: green control commands `go test ./internal/read -run 'TestFetchControlByteLocationRefused/other-header-del$' -count=1 -v`, `go test ./internal/read -run 'TestFetchGzipBodyOutcomes/(direct|single_SOCKS)/complete_gzip_missing_trailer$|TestFetchGzipBodyOutcomes/(direct|single_SOCKS|two-entry_SOCKS)/valid_control$|TestFetchGzipBodyOutcomes/two-entry_SOCKS/gzip_four-byte_wire_shortfall$' -count=1 -v`, `go test ./internal/read -run 'TestFetchPoolPreservesIDNAAuthority$' -count=1 -v`, `go test ./internal/cli -run 'TestReadRedirectPayloadURLsAndReferer/cross_origin$' -count=1 -v`, and `go test ./internal/cli -run 'TestReadStripsUserinfoFromPayload$|TestReadHelpContent$' -count=1 -v` -> all PASS (malformed non-Location fallback, gzip valid/transparent/wire controls, controlled DNS IDN fixture, cross-origin redirect, existing userinfo/help content).
+- ran: `gofmt -l internal/read/fetch_test.go internal/cli/read_test.go` -> no output (clean).
+- ran: `go test ./internal/read ./internal/cli -count=1` -> exit 1 only for the intended red tests listed above; all other read and cli tests pass (read 2.015s, cli 5.613s).
+- ran: `task check` -> exit 201; build passed, egress and search pass, read/cli fail only on the intended red tests above (read 2.022s, cli 5.611s).
+- ran: `cp` originals to `/tmp/0518/0520/*.orig` and `diff -u ...` (no git, scratch only) -> fetch_test.go +315/-129, read_test.go +170/-1; only the two approved test files and this log changed.
