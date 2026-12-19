@@ -36,3 +36,4 @@ go.work.sum
 
 .DS_Store
 proxies.txt
+/work/

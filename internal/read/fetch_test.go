@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
@@ -138,6 +139,29 @@ func fetchErr(t *testing.T, err error) *read.Error {
 	return rerr
 }
 
+// wantFailureMessage asserts message names rendered (the redacted target)
+// and carries one of the class markers beyond that target, so words in the
+// fixture path cannot satisfy it. forbidden lists raw detail that must not
+// leak.
+func wantFailureMessage(t *testing.T, label, message, rendered string, forbidden []string, markers ...string) {
+	t.Helper()
+	if !strings.Contains(message, rendered) {
+		t.Fatalf("%s: message %q lacks redacted target %q", label, message, rendered)
+	}
+	for _, raw := range forbidden {
+		if raw != "" && strings.Contains(message, raw) {
+			t.Fatalf("%s: message %q leaks raw detail %q", label, message, raw)
+		}
+	}
+	rest := strings.ToLower(strings.Replace(message, rendered, "", 1))
+	for _, marker := range markers {
+		if strings.Contains(rest, strings.ToLower(marker)) {
+			return
+		}
+	}
+	t.Fatalf("%s: diagnostic %q beyond target names none of %q", label, rest, markers)
+}
+
 func mustFetcher(t *testing.T, namedURL string) *read.Fetcher {
 	t.Helper()
 	f, err := read.NewFetcher(true, namedURL)
@@ -145,6 +169,42 @@ func mustFetcher(t *testing.T, namedURL string) *read.Fetcher {
 		t.Fatalf("NewFetcher: %v", err)
 	}
 	return f
+}
+
+func basicAuthValue(user, pass string) string {
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
+}
+
+// newLoopback2Server serves handler on 127.0.0.2, a different host from
+// the ordinary 127.0.0.1 httptest server, for cross-host redirect fixtures.
+func newLoopback2Server(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(handler)
+	ln, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Fatalf("binding 127.0.0.2: %v", err)
+	}
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// downgradeFetcher builds a TLS fetcher whose first response redirects to
+// location; the https→http downgrade keeps the hop a genuine refusal for
+// redaction assertions without relying on a retired site allowlist.
+func downgradeFetcher(t *testing.T, location string) (*read.Fetcher, string) {
+	t.Helper()
+	srv := httptest.NewTLSServer(&probe{next: location})
+	t.Cleanup(srv.Close)
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	start := srv.URL + "/start"
+	f, err := read.NewFetcherWithTLSRoot(pool, true, start)
+	if err != nil {
+		t.Fatalf("NewFetcherWithTLSRoot: %v", err)
+	}
+	return f, start
 }
 
 func TestFetchFollowsSameHostRedirect(t *testing.T) {
@@ -208,43 +268,124 @@ func TestFetchSendsRefererOnSameOriginHop(t *testing.T) {
 	}
 }
 
-func TestFetchRefusesCrossSiteHop(t *testing.T) {
-	// A second loopback address plays the role of a different site: the
-	// named host is 127.0.0.1, the hop target is 127.0.0.2 — IP literals
-	// compare by exact host.
-	victim := &probe{}
-	srv2 := httptest.NewUnstartedServer(victim)
-	ln, err := net.Listen("tcp", "127.0.0.2:0")
-	if err != nil {
-		t.Fatalf("binding 127.0.0.2: %v", err)
-	}
-	srv2.Listener = ln
-	srv2.Start()
-	defer srv2.Close()
+func TestFetchFollowsCrossSiteHop(t *testing.T) {
+	target := &probe{body: []byte("ok")}
+	srv2 := newLoopback2Server(t, target)
 
 	first := &probe{next: srv2.URL + "/target"}
 	srv1 := httptest.NewServer(first)
 	defer srv1.Close()
 
 	f := mustFetcher(t, srv1.URL+"/start")
-	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
-	rerr := fetchErr(t, ferr)
-	if rerr.Code != read.CodeRedirectBlocked {
-		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	res, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	if ferr != nil {
+		t.Fatalf("a cross-site redirect must be followed: %v", ferr)
 	}
-	if rerr.Target != srv2.URL+"/target" {
-		t.Fatalf("the refusal must name the target, got %q", rerr.Target)
+	if res.FinalURL != srv2.URL+"/target" {
+		t.Fatalf("final_url %q, want %q", res.FinalURL, srv2.URL+"/target")
 	}
-	// The egress assertion: the refused hop is never dialled.
-	if atomic.LoadInt64(&victim.hits) != 0 {
-		t.Fatal("the refused hop must not be dialled")
+	if res.Status != http.StatusOK || string(res.Body) != "ok" {
+		t.Fatalf("result status %d body %q, want 200 and %q", res.Status, res.Body, "ok")
+	}
+	assertReadHeaders(t, "first hop", headersOf(t, first, 0), "")
+	assertReadHeaders(t, "cross-site hop", headersOf(t, target, 0), "")
+	if atomic.LoadInt64(&first.hits) != 1 || atomic.LoadInt64(&target.hits) != 1 {
+		t.Fatalf("hits %d/%d, want 1/1", first.hits, target.hits)
+	}
+}
+
+func TestFetchNamedCredentialsOwnHopAndRelativeNoInherit(t *testing.T) {
+	type seen struct{ path, auth, referer string }
+	var mu sync.Mutex
+	var reqs []seen
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs = append(reqs, seen{r.URL.Path, r.Header.Get("Authorization"), r.Referer()})
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/start":
+			http.Redirect(w, r, "/next", http.StatusFound)
+		case "/next":
+			_, _ = w.Write([]byte("ok"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	raw := strings.Replace(srv.URL, "http://", "http://user:sekret@", 1) + "/start"
+	f := mustFetcher(t, raw)
+	res, ferr := f.Fetch(context.Background(), raw)
+	if ferr != nil {
+		t.Fatalf("a credentialed named URL with a relative redirect must succeed: %v", ferr)
+	}
+	if res.FinalURL != srv.URL+"/next" {
+		t.Fatalf("final_url %q, want the stripped redirect target %q", res.FinalURL, srv.URL+"/next")
+	}
+	mu.Lock()
+	got := append([]seen(nil), reqs...)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("origin requests %v, want /start then /next", got)
+	}
+	if got[0].path != "/start" || got[0].auth != basicAuthValue("user", "sekret") || got[0].referer != "" {
+		t.Fatalf("named hop = %+v, want Basic auth on /start with no Referer", got[0])
+	}
+	if got[1].path != "/next" || got[1].auth != "" || got[1].referer != srv.URL+"/start" {
+		t.Fatalf("relative hop = %+v, want no Authorization and stripped same-origin Referer %q", got[1], srv.URL+"/start")
+	}
+}
+
+func TestFetchLocationCredentialsOwnHopAndRelativeNoInherit(t *testing.T) {
+	type seen struct{ path, auth, referer string }
+	var mu sync.Mutex
+	var reqs []seen
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs = append(reqs, seen{r.URL.Path, r.Header.Get("Authorization"), r.Referer()})
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/start":
+			http.Redirect(w, r, strings.Replace(srv.URL, "http://", "http://user:pw@", 1)+"/cred", http.StatusFound)
+		case "/cred":
+			http.Redirect(w, r, "/after", http.StatusFound)
+		case "/after":
+			_, _ = w.Write([]byte("ok"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	f := mustFetcher(t, srv.URL+"/start")
+	res, ferr := f.Fetch(context.Background(), srv.URL+"/start")
+	if ferr != nil {
+		t.Fatalf("explicit Location credentials with a relative redirect must succeed: %v", ferr)
+	}
+	if res.FinalURL != srv.URL+"/after" {
+		t.Fatalf("final_url %q, want the stripped redirect target %q", res.FinalURL, srv.URL+"/after")
+	}
+	mu.Lock()
+	got := append([]seen(nil), reqs...)
+	mu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("origin requests %v, want /start, /cred, /after", got)
+	}
+	if got[0].path != "/start" || got[0].auth != "" || got[0].referer != "" {
+		t.Fatalf("initial hop = %+v, want no Authorization or Referer", got[0])
+	}
+	if got[1].path != "/cred" || got[1].auth != basicAuthValue("user", "pw") || got[1].referer != srv.URL+"/start" {
+		t.Fatalf("Location hop = %+v, want explicit Basic auth and stripped Referer %q", got[1], srv.URL+"/start")
+	}
+	if got[2].path != "/after" || got[2].auth != "" || got[2].referer != srv.URL+"/cred" {
+		t.Fatalf("relative hop = %+v, want no inherited Authorization and stripped same-origin Referer %q", got[2], srv.URL+"/cred")
 	}
 }
 
 func TestFetchRefusesHTTPSDowngrade(t *testing.T) {
 	plain := &probe{}
-	srvPlain := httptest.NewServer(plain)
-	defer srvPlain.Close()
+	srvPlain := newLoopback2Server(t, plain)
 
 	tlsP := &probe{next: srvPlain.URL + "/x"}
 	tlsSrv := httptest.NewTLSServer(tlsP)
@@ -275,9 +416,10 @@ func TestFetchAllowsHTTPSUpgrade(t *testing.T) {
 	tlsSrv := httptest.NewTLSServer(tlsP)
 	defer tlsSrv.Close()
 
+	// The upgrade also crosses hosts: the named server is 127.0.0.2 and
+	// the TLS target is 127.0.0.1.
 	plain := &probe{next: tlsSrv.URL + "/to"}
-	srv := httptest.NewServer(plain)
-	defer srv.Close()
+	srv := newLoopback2Server(t, plain)
 
 	pool := x509.NewCertPool()
 	pool.AddCert(tlsSrv.Certificate())
@@ -298,45 +440,88 @@ func TestFetchAllowsHTTPSUpgrade(t *testing.T) {
 	}
 }
 
-func TestFetchFollowsAtMostFiveHops(t *testing.T) {
-	mux := http.NewServeMux()
-	// Success chain: /g0 → /g1 → … → /g5 (five hops) serving a body.
-	for i := 0; i < 5; i++ {
-		i := i
-		mux.HandleFunc(fmt.Sprintf("/g%d", i), func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, fmt.Sprintf("/g%d", i+1), http.StatusFound)
+func TestFetchFollowsAtMostFiveHopsAcrossHosts(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		hops       int
+		wantRefuse bool
+	}{
+		{name: "five hops across different hosts", hops: 5},
+		{name: "sixth hop across different hosts refused", hops: 6, wantRefuse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var srvA, srvB *httptest.Server
+			var mu sync.Mutex
+			var paths []string
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var idx int
+				if _, err := fmt.Sscanf(r.URL.Path, "/h%d", &idx); err != nil {
+					http.NotFound(w, r)
+					return
+				}
+				mu.Lock()
+				paths = append(paths, r.URL.Path)
+				mu.Unlock()
+				if idx == tc.hops {
+					_, _ = w.Write([]byte("ok"))
+					return
+				}
+				target := srvB.URL
+				if idx%2 == 1 {
+					target = srvA.URL
+				}
+				http.Redirect(w, r, fmt.Sprintf("%s/h%d", target, idx+1), http.StatusFound)
+			})
+			srvA = httptest.NewServer(handler)
+			defer srvA.Close()
+			srvB = newLoopback2Server(t, handler)
+
+			f := mustFetcher(t, srvA.URL+"/h0")
+			res, ferr := f.Fetch(context.Background(), srvA.URL+"/h0")
+			if tc.wantRefuse {
+				rerr := fetchErr(t, ferr)
+				if rerr.Code != read.CodeRedirectBlocked {
+					t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+				}
+				if !strings.Contains(rerr.Message, "6") {
+					t.Fatalf("the refusal must name the hop count: %q", rerr.Message)
+				}
+				wantTarget := srvA.URL + "/h6"
+				if rerr.Target != wantTarget {
+					t.Fatalf("refused Target %q, want the sixth hop %q", rerr.Target, wantTarget)
+				}
+			} else {
+				if ferr != nil {
+					t.Fatalf("five hops across different hosts must be followed: %v", ferr)
+				}
+				if res.FinalURL != srvB.URL+"/h5" {
+					t.Fatalf("final_url %q, want %q", res.FinalURL, srvB.URL+"/h5")
+				}
+				// A second URL on the same fetcher gets its own five hops.
+				if _, err := f.Fetch(context.Background(), srvA.URL+"/h0"); err != nil {
+					t.Fatalf("the five-hop budget must be per URL, not per invocation: %v", err)
+				}
+			}
+			mu.Lock()
+			got := append([]string(nil), paths...)
+			mu.Unlock()
+			wantPaths := make([]string, 0, 7)
+			if tc.wantRefuse {
+				for i := 0; i <= 5; i++ {
+					wantPaths = append(wantPaths, fmt.Sprintf("/h%d", i))
+				}
+			} else {
+				for i := 0; i <= 5; i++ {
+					wantPaths = append(wantPaths, fmt.Sprintf("/h%d", i))
+				}
+				for i := 0; i <= 5; i++ {
+					wantPaths = append(wantPaths, fmt.Sprintf("/h%d", i))
+				}
+			}
+			if !slices.Equal(got, wantPaths) {
+				t.Fatalf("origin paths %v, want %v", got, wantPaths)
+			}
 		})
-	}
-	final := &probe{body: []byte("ok")}
-	mux.Handle("/g5", final)
-	// Refusal chain: /h0 → … → /h5, and /h5's Location is the sixth hop.
-	for i := 0; i <= 5; i++ {
-		i := i
-		mux.HandleFunc(fmt.Sprintf("/h%d", i), func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, fmt.Sprintf("/h%d", i+1), http.StatusFound)
-		})
-	}
-
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-
-	f := mustFetcher(t, srv.URL+"/g0")
-	res, err := f.Fetch(context.Background(), srv.URL+"/g0")
-	if err != nil {
-		t.Fatalf("five hops must be followed: %v", err)
-	}
-	if res.FinalURL != srv.URL+"/g5" {
-		t.Fatalf("final_url %q, want %q", res.FinalURL, srv.URL+"/g5")
-	}
-
-	f2 := mustFetcher(t, srv.URL+"/h0")
-	_, ferr := f2.Fetch(context.Background(), srv.URL+"/h0")
-	rerr := fetchErr(t, ferr)
-	if rerr.Code != read.CodeRedirectBlocked {
-		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
-	}
-	if !strings.Contains(rerr.Message, "6") {
-		t.Fatalf("the refusal must name the hop count: %q", rerr.Message)
 	}
 }
 
@@ -475,18 +660,11 @@ func TestFetchExactlyAtBodyCap(t *testing.T) {
 	}
 }
 
-func TestFetchRefusesProtocolRelativeHop(t *testing.T) {
-	// "//host:port/x" inherits the current scheme and here crosses the
-	// site: same refusal as an absolute cross-site Location.
-	victim := &probe{}
-	srv2 := httptest.NewUnstartedServer(victim)
-	ln, err := net.Listen("tcp", "127.0.0.2:0")
-	if err != nil {
-		t.Fatalf("binding 127.0.0.2: %v", err)
-	}
-	srv2.Listener = ln
-	srv2.Start()
-	defer srv2.Close()
+func TestFetchFollowsProtocolRelativeCrossSiteHop(t *testing.T) {
+	// "//host:port/x" inherits the current scheme and here crosses to a
+	// different host, which the retired site allowlist must not block.
+	target := &probe{body: []byte("ok")}
+	srv2 := newLoopback2Server(t, target)
 
 	first := &probe{}
 	srv1 := httptest.NewServer(first)
@@ -494,16 +672,210 @@ func TestFetchRefusesProtocolRelativeHop(t *testing.T) {
 	first.next = "//127.0.0.2:" + portOf(t, srv2.URL) + "/target"
 
 	f := mustFetcher(t, srv1.URL+"/start")
-	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
-	rerr := fetchErr(t, ferr)
-	if rerr.Code != read.CodeRedirectBlocked {
-		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	res, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	if ferr != nil {
+		t.Fatalf("a protocol-relative cross-site hop must be followed: %v", ferr)
 	}
-	if rerr.Target != "http://127.0.0.2:"+portOf(t, srv2.URL)+"/target" {
-		t.Fatalf("the refusal must name the resolved target, got %q", rerr.Target)
+	want := "http://127.0.0.2:" + portOf(t, srv2.URL) + "/target"
+	if res.FinalURL != want {
+		t.Fatalf("final_url %q, want %q", res.FinalURL, want)
 	}
-	if atomic.LoadInt64(&victim.hits) != 0 {
-		t.Fatal("the refused hop must not be dialled")
+	if string(res.Body) != "ok" {
+		t.Fatalf("body %q, want %q", res.Body, "ok")
+	}
+	assertReadHeaders(t, "protocol-relative cross-site hop", headersOf(t, target, 0), "")
+	if atomic.LoadInt64(&first.hits) != 1 || atomic.LoadInt64(&target.hits) != 1 {
+		t.Fatalf("hits %d/%d, want 1/1", first.hits, target.hits)
+	}
+}
+
+func TestFetchCrossSiteRedirectDropsNamedCredentials(t *testing.T) {
+	type seen struct{ path, auth, referer string }
+	var mu sync.Mutex
+	var reqs []seen
+	target := newLoopback2Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs = append(reqs, seen{r.URL.Path, r.Header.Get("Authorization"), r.Referer()})
+		mu.Unlock()
+		_, _ = w.Write([]byte("ok"))
+	}))
+
+	first := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs = append(reqs, seen{r.URL.Path, r.Header.Get("Authorization"), r.Referer()})
+		mu.Unlock()
+		http.Redirect(w, r, target.URL+"/target", http.StatusFound)
+	})
+	srv := httptest.NewServer(first)
+	defer srv.Close()
+
+	raw := strings.Replace(srv.URL, "http://", "http://user:secret@", 1) + "/start"
+	f := mustFetcher(t, raw)
+	res, ferr := f.Fetch(context.Background(), raw)
+	if ferr != nil {
+		t.Fatalf("a credentialed cross-site redirect must be followed: %v", ferr)
+	}
+	if res.FinalURL != target.URL+"/target" {
+		t.Fatalf("final_url %q, want %q", res.FinalURL, target.URL+"/target")
+	}
+	mu.Lock()
+	got := append([]seen(nil), reqs...)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("origin requests %v, want /start then /target", got)
+	}
+	if got[0].path != "/start" || got[0].auth != basicAuthValue("user", "secret") || got[0].referer != "" {
+		t.Fatalf("named hop = %+v, want Basic auth and no Referer", got[0])
+	}
+	if got[1].path != "/target" || got[1].auth != "" || got[1].referer != "" {
+		t.Fatalf("cross-site hop = %+v, want no Authorization and no Referer", got[1])
+	}
+}
+
+func TestFetchSOCKSFollowsCrossSiteRedirect(t *testing.T) {
+	const namedPort = "48243"
+	var mu sync.Mutex
+	var hosts []string
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hosts = append(hosts, r.Host)
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/start":
+			http.Redirect(w, r, "http://127.0.0.2:"+namedPort+"/target", http.StatusFound)
+		case "/target":
+			_, _ = w.Write([]byte("ok"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer origin.Close()
+	_, originPort, err := net.SplitHostPort(origin.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := newTestSOCKS(t, "tunnel", namedPort+"="+originPort)
+	target := "http://127.0.0.1:" + namedPort + "/start"
+	f, err := read.NewFetcherWithProxy(true, []string{proxy.endpoint}, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, ferr := f.Fetch(context.Background(), target)
+	if ferr != nil {
+		t.Fatalf("a cross-site redirect through SOCKS must be followed: %v", ferr)
+	}
+	want := "http://127.0.0.2:" + namedPort + "/target"
+	if res.FinalURL != want || string(res.Body) != "ok" {
+		t.Fatalf("result final_url %q body %q, want %q and ok", res.FinalURL, res.Body, want)
+	}
+	if res.ProxyURL != proxy.endpoint || res.Rotations != 0 {
+		t.Fatalf("route %q with %d rotations, want %q and 0", res.ProxyURL, res.Rotations, proxy.endpoint)
+	}
+	mu.Lock()
+	gotHosts := append([]string(nil), hosts...)
+	mu.Unlock()
+	wantHosts := []string{"127.0.0.1:" + namedPort, "127.0.0.2:" + namedPort}
+	if !slices.Equal(gotHosts, wantHosts) {
+		t.Fatalf("origin Hosts %v, want %v", gotHosts, wantHosts)
+	}
+	if !slices.Contains(proxy.connects(), "127.0.0.1:"+namedPort) || !slices.Contains(proxy.connects(), "127.0.0.2:"+namedPort) {
+		t.Fatalf("SOCKS CONNECT targets %v, want both cross-site destinations", proxy.connects())
+	}
+}
+
+func TestFetchSOCKSFollowsCrossSiteHTTPSRedirect(t *testing.T) {
+	const namedPort = "48245"
+	cert, rootPEM := testReadTLSFixtureCertFor(t, "localhost", "127.0.0.1")
+	rootFile := filepath.Join(t.TempDir(), "root.pem")
+	if err := os.WriteFile(rootFile, rootPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	emptyRootsDir := t.TempDir()
+
+	type seen struct{ path, host, sni string }
+	var mu sync.Mutex
+	var reqs []seen
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sni := ""
+		if r.TLS != nil {
+			sni = r.TLS.ServerName
+		}
+		mu.Lock()
+		reqs = append(reqs, seen{r.URL.Path, r.Host, sni})
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/start":
+			http.Redirect(w, r, "https://localhost:"+namedPort+"/target", http.StatusFound)
+		case "/target":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, "ok")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	origin.EnableHTTP2 = true
+	origin.TLS = &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+	origin.StartTLS()
+	defer origin.Close()
+	_, originPort, err := net.SplitHostPort(origin.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := newTestSOCKS(t, "tunnel", namedPort+"="+originPort)
+	second := newTestSOCKS(t, "tunnel", namedPort+"="+originPort)
+	target := "https://127.0.0.1:" + namedPort + "/start"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFetchProxyHTTP2Child$")
+	cmd.Env = append(os.Environ(),
+		"BLIP_TEST_READ_H2_CHILD=1",
+		"BLIP_TEST_READ_H2_TARGET="+target,
+		"BLIP_TEST_READ_H2_FIRST="+first.endpoint,
+		"BLIP_TEST_READ_H2_SECOND="+second.endpoint,
+		"SSL_CERT_FILE="+rootFile,
+		"SSL_CERT_DIR="+emptyRootsDir,
+	)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("HTTPS SOCKS child failed: %v; stderr %q; stdout %q", err, stderr.String(), string(out))
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("HTTPS SOCKS child stderr %q, want empty", stderr.String())
+	}
+	var got fetchHTTP2ChildOutcome
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode child output %q: %v", string(out), err)
+	}
+	wantFinal := "https://localhost:" + namedPort + "/target"
+	if got.ErrorCode != "" || got.ErrorMessage != "" {
+		t.Fatalf("cross-site HTTPS SOCKS fetch failed: code %q message %q", got.ErrorCode, got.ErrorMessage)
+	}
+	if got.FinalURL != wantFinal || got.Status != http.StatusOK || got.Body != "ok" {
+		t.Fatalf("child result final_url %q status %d body %q, want %q, 200, ok", got.FinalURL, got.Status, got.Body, wantFinal)
+	}
+	if got.ProxyURL != first.endpoint || got.Rotations != 0 {
+		t.Fatalf("route %q with %d rotations, want %q and 0", got.ProxyURL, got.Rotations, first.endpoint)
+	}
+	if second.accepts.Load() != 0 {
+		t.Fatalf("alternate proxy accepted %d connections, want 0", second.accepts.Load())
+	}
+	mu.Lock()
+	gotReqs := append([]seen(nil), reqs...)
+	mu.Unlock()
+	if len(gotReqs) != 2 {
+		t.Fatalf("origin requests %+v, want /start then /target", gotReqs)
+	}
+	if gotReqs[0].path != "/start" || gotReqs[0].host != "127.0.0.1:"+namedPort {
+		t.Fatalf("initial request %+v, want /start on 127.0.0.1:%s", gotReqs[0], namedPort)
+	}
+	if gotReqs[1].path != "/target" || gotReqs[1].host != "localhost:"+namedPort || gotReqs[1].sni != "localhost" {
+		t.Fatalf("cross-site TLS request %+v, want /target on localhost:%s with SNI localhost", gotReqs[1], namedPort)
 	}
 }
 
@@ -527,10 +899,12 @@ func TestFetchHTTPErrorOnLocationlessRedirect(t *testing.T) {
 }
 
 func TestFetchRedactsTargetCredentials(t *testing.T) {
+	// A non-http(s) Location is still refused after the site allowlist is
+	// retired, so it carries the credential-redaction assertion.
 	first := &probe{}
 	srv1 := httptest.NewServer(first)
 	defer srv1.Close()
-	first.next = "http://user:pw@127.0.0.9/x"
+	first.next = "ftp://user:pw@127.0.0.9/x"
 
 	f := mustFetcher(t, srv1.URL+"/start")
 	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
@@ -583,6 +957,7 @@ func TestFetchUnreachableMessageHasNoUserInfo(t *testing.T) {
 	if !strings.Contains(rerr.Message, "127.0.0.1") {
 		t.Fatalf("Message must still name the target host, got %q", rerr.Message)
 	}
+	wantFailureMessage(t, "refused redirect target", rerr.Message, "http://127.0.0.1:1/x", []string{"token@"}, "refused")
 }
 
 func TestFetchMalformedLocationAfterHop(t *testing.T) {
@@ -617,14 +992,10 @@ func TestFetchMalformedLocationAfterHop(t *testing.T) {
 }
 
 func TestFetchHostOnlyLocationCanonical(t *testing.T) {
-	// A Location with no path still names a canonical target.
-	first := &probe{}
-	srv1 := httptest.NewServer(first)
-	defer srv1.Close()
-	first.next = "http://user:pw@127.0.0.9"
-
-	f := mustFetcher(t, srv1.URL+"/start")
-	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	// A Location with no path still names a canonical target; the
+	// https→http downgrade keeps it a genuine refusal.
+	f, start := downgradeFetcher(t, "http://user:pw@127.0.0.9")
+	_, ferr := f.Fetch(context.Background(), start)
 	rerr := fetchErr(t, ferr)
 	if rerr.Code != read.CodeRedirectBlocked {
 		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
@@ -659,13 +1030,9 @@ func TestFetchOpaqueLocationRefusedCleanly(t *testing.T) {
 func TestFetchTargetKeepsQueryDropsFragment(t *testing.T) {
 	// The agent must be able to fetch a refused target explicitly, so
 	// the query stays; a fragment is never transmitted and is dropped.
-	first := &probe{}
-	srv1 := httptest.NewServer(first)
-	defer srv1.Close()
-	first.next = "http://user:pw@127.0.0.9/x?token=abc#frag"
-
-	f := mustFetcher(t, srv1.URL+"/start")
-	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	// The https→http downgrade keeps the refused target an HTTP URL.
+	f, start := downgradeFetcher(t, "http://user:pw@127.0.0.9/x?token=abc#frag")
+	_, ferr := f.Fetch(context.Background(), start)
 	rerr := fetchErr(t, ferr)
 	if rerr.Code != read.CodeRedirectBlocked {
 		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
@@ -759,6 +1126,7 @@ func TestFetchUnreachableNamedURLRendered(t *testing.T) {
 	if strings.Contains(rerr.Message, "pw") {
 		t.Fatalf("Message must not carry credentials, got %q", rerr.Message)
 	}
+	wantFailureMessage(t, "refused named URL", rerr.Message, "http://127.0.0.1:1/x", nil, "refused")
 }
 
 func TestFetchFinalURLStripsUserinfo(t *testing.T) {
@@ -797,6 +1165,97 @@ func TestFetchUnreachableKeepsQueryDropsFragment(t *testing.T) {
 	}
 	if strings.Contains(rerr.Message, "#frag") {
 		t.Fatalf("Message must drop the fragment, got %q", rerr.Message)
+	}
+	wantFailureMessage(t, "refused with query", rerr.Message, "http://127.0.0.1:1/x?token=abc", []string{"#frag"}, "refused")
+}
+
+// Cases pinned by review 0049 (0048 triage): pins of already-decided
+// behaviour the reviews questioned.
+
+func TestFetchFailureMessageClasses(t *testing.T) {
+	credTarget := func(base string) (raw, rendered string) {
+		rendered = base + "/x?token=abc"
+		raw = strings.Replace(base, "://", "://user:secret@", 1) + "/x?token=abc#frag%20secret"
+		return raw, rendered
+	}
+	for _, tc := range []struct {
+		name    string
+		kind    string
+		markers []string
+		forbid  []string
+	}{
+		{name: "untrusted TLS certificate", kind: "tls", markers: []string{"tls"}, forbid: []string{"x509:"}},
+		{name: "plaintext HTTP answer to TLS ClientHello", kind: "scheme", markers: []string{"tls"}, forbid: []string{"server gave HTTP response", "HTTPS client"}},
+		{name: "plain short content-length", kind: "short", markers: []string{"interrupt", "incomplete", "transfer"}, forbid: []string{"EOF"}},
+		{name: "cancellation after request start", kind: "cancel", markers: []string{"cancel"}, forbid: []string{"context canceled"}},
+		{name: "deadline after request start", kind: "deadline", markers: []string{"timeout", "timed out", "deadline"}, forbid: []string{"context deadline exceeded"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var raw, rendered string
+			var ferr error
+			switch tc.kind {
+			case "tls":
+				origin := httptest.NewTLSServer(&probe{body: []byte("ok")})
+				defer origin.Close()
+				raw, rendered = credTarget(origin.URL)
+				_, ferr = mustFetcher(t, raw).Fetch(context.Background(), raw)
+			case "scheme":
+				raw, rendered = credTarget(schemeMismatchServer(t))
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_, ferr = mustFetcher(t, raw).Fetch(ctx, raw)
+			case "short":
+				origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					w.Header().Set("Content-Length", "100")
+					_, _ = io.WriteString(w, "short")
+				}))
+				defer origin.Close()
+				raw, rendered = credTarget(origin.URL)
+				_, ferr = mustFetcher(t, raw).Fetch(context.Background(), raw)
+			default:
+				started := make(chan struct{}, 1)
+				origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					<-r.Context().Done()
+				}))
+				defer origin.Close()
+				raw, rendered = credTarget(origin.URL)
+				f := mustFetcher(t, raw)
+				var ctx context.Context
+				var cancel context.CancelFunc
+				if tc.kind == "deadline" {
+					ctx, cancel = context.WithTimeout(context.Background(), 500*time.Millisecond)
+				} else {
+					ctx, cancel = context.WithCancel(context.Background())
+				}
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { _, err := f.Fetch(ctx, raw); done <- err }()
+				select {
+				case <-started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("handler did not start")
+				}
+				if tc.kind == "cancel" {
+					cancel()
+				}
+				select {
+				case ferr = <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("fetch did not return")
+				}
+			}
+			rerr := fetchErr(t, ferr)
+			if rerr.Code != read.CodeUnreachable {
+				t.Fatalf("code %q, want unreachable", rerr.Code)
+			}
+			forbidden := append([]string{"secret", "#frag", "frag%20"}, tc.forbid...)
+			wantFailureMessage(t, tc.name, rerr.Message, rendered, forbidden, tc.markers...)
+		})
 	}
 }
 
@@ -907,14 +1366,10 @@ func TestFetchFinalURLKeepsFragmentVerbatim(t *testing.T) {
 
 func TestFetchRedactsUserInfoEntirely(t *testing.T) {
 	// Redacted() keeps the username: a bearer token in userinfo is a
-	// credential and must not survive either.
-	first := &probe{}
-	srv1 := httptest.NewServer(first)
-	defer srv1.Close()
-	first.next = "http://token@127.0.0.9/x"
-
-	f := mustFetcher(t, srv1.URL+"/start")
-	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	// credential and must not survive either; the https→http downgrade
+	// keeps the hop a genuine refusal.
+	f, start := downgradeFetcher(t, "http://token@127.0.0.9/x")
+	_, ferr := f.Fetch(context.Background(), start)
 	rerr := fetchErr(t, ferr)
 	if rerr.Code != read.CodeRedirectBlocked {
 		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
@@ -979,29 +1434,108 @@ func TestFetchHopLimitRedactsCredentialedTarget(t *testing.T) {
 }
 
 func TestFetchRefusesUnspecifiedRedirectTarget(t *testing.T) {
-	// A hop to 0.0.0.0 is outside the named site (127.0.0.1): the policy
-	// refuses it, and a wrongly-followed dial would hit the loopback
-	// server, so hits must stay zero.
-	victim := &probe{}
-	srv := httptest.NewServer(victim)
-	defer srv.Close()
-
-	first := &probe{}
-	srv1 := httptest.NewServer(first)
-	defer srv1.Close()
-	first.next = strings.Replace(srv.URL, "127.0.0.1", "0.0.0.0", 1) + "/x"
-
-	f := mustFetcher(t, srv1.URL+"/start")
-	_, ferr := f.Fetch(context.Background(), srv1.URL+"/start")
+	// The initial public-class URL reaches the local origin through the
+	// SOCKS fixture; its redirect to 0.0.0.0 must be refused by the
+	// address guard before any second destination is dialled.
+	const namedPort = "48240"
+	var targetHits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "http://0.0.0.0:"+namedPort+"/x", http.StatusFound)
+			return
+		}
+		targetHits.Add(1)
+		_, _ = w.Write([]byte("bad"))
+	}))
+	defer origin.Close()
+	_, originPort, err := net.SplitHostPort(origin.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := newTestSOCKS(t, "tunnel", namedPort+"="+originPort)
+	target := "http://192.0.2.1:" + namedPort + "/start"
+	f, err := read.NewFetcherWithProxy(false, []string{proxy.endpoint}, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ferr := f.Fetch(context.Background(), target)
 	rerr := fetchErr(t, ferr)
-	if rerr.Code != read.CodeRedirectBlocked {
-		t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+	if rerr.Code != read.CodeBlockedTarget {
+		t.Fatalf("code %q, want blocked_target for the redirected unspecified destination", rerr.Code)
 	}
-	if !strings.Contains(rerr.Target, "0.0.0.0") {
-		t.Fatalf("the refusal must name the unspecified target, got %q", rerr.Target)
+	if !strings.Contains(rerr.Message, "0.0.0.0") {
+		t.Fatalf("the refusal must name the unspecified target, got %q", rerr.Message)
 	}
-	if atomic.LoadInt64(&victim.hits) != 0 {
+	if targetHits.Load() != 0 {
 		t.Fatal("the refused hop must not be dialled")
+	}
+	if got := proxy.connects(); len(got) != 1 || got[0] != "192.0.2.1:"+namedPort {
+		t.Fatalf("SOCKS CONNECT targets %v, want only the initial 192.0.2.1:%s", got, namedPort)
+	}
+}
+
+func TestFetchRedirectHopAppliesAddressGuard(t *testing.T) {
+	const namedPort = "48241"
+	const redirectTarget = "http://127.0.0.1:" + namedPort + "/target"
+	for _, tc := range []struct {
+		name         string
+		allowPrivate bool
+		wantCode     string
+	}{
+		{name: "without allowPrivate", allowPrivate: false, wantCode: read.CodeBlockedTarget},
+		{name: "with allowPrivate", allowPrivate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var targetHits atomic.Int32
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/start":
+					http.Redirect(w, r, redirectTarget, http.StatusFound)
+				case "/target":
+					targetHits.Add(1)
+					_, _ = w.Write([]byte("ok"))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer origin.Close()
+			_, originPort, err := net.SplitHostPort(origin.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxy := newTestSOCKS(t, "tunnel", namedPort+"="+originPort)
+			target := "http://192.0.2.1:" + namedPort + "/start"
+			f, err := read.NewFetcherWithProxy(tc.allowPrivate, []string{proxy.endpoint}, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fr, ferr := f.Fetch(context.Background(), target)
+			if tc.wantCode != "" {
+				rerr := fetchErr(t, ferr)
+				if rerr.Code != tc.wantCode {
+					t.Fatalf("code %q, want %q", rerr.Code, tc.wantCode)
+				}
+				if !strings.Contains(rerr.Message, "127.0.0.1:"+namedPort) {
+					t.Fatalf("the refusal must name the redirected target, got %q", rerr.Message)
+				}
+				if targetHits.Load() != 0 {
+					t.Fatal("the private redirect hop was dialled without allowPrivate")
+				}
+				if got := proxy.connects(); len(got) != 1 || got[0] != "192.0.2.1:"+namedPort {
+					t.Fatalf("SOCKS CONNECT targets %v, want only the initial destination", got)
+				}
+				return
+			}
+			if ferr != nil {
+				t.Fatalf("allowPrivate must permit the redirect hop: %v", ferr)
+			}
+			if fr.FinalURL != redirectTarget || string(fr.Body) != "ok" || targetHits.Load() != 1 {
+				t.Fatalf("opted-in result final_url %q body %q hits %d, want %q, ok, 1", fr.FinalURL, fr.Body, targetHits.Load(), redirectTarget)
+			}
+			if !slices.Contains(proxy.connects(), "127.0.0.1:"+namedPort) {
+				t.Fatalf("SOCKS CONNECT targets %v, want the opted-in redirect destination 127.0.0.1:%s", proxy.connects(), namedPort)
+			}
+		})
 	}
 }
 
@@ -1240,6 +1774,44 @@ func rawHeaderLineServer(t *testing.T, line string) string {
 		}
 	}()
 	return "http://" + ln.Addr().String() + "/a"
+}
+
+// schemeMismatchServer is a disposable raw loopback listener that receives
+// the TLS ClientHello record and answers with an ordinary HTTP response, so
+// net/http's client maps the TLS record header to its scheme-mismatch
+// sentinel. Accept and connection deadlines bound the fixture, and the
+// listener closes at test cleanup.
+func schemeMismatchServer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	if tcpLn, ok := ln.(*net.TCPListener); ok {
+		_ = tcpLn.SetDeadline(time.Now().Add(5 * time.Second))
+	}
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		var record [5]byte
+		if _, err := io.ReadFull(conn, record[:]); err != nil {
+			return
+		}
+		size := int(binary.BigEndian.Uint16(record[3:5]))
+		if record[0] != 22 || size == 0 || size > 16384 {
+			return
+		}
+		if _, err := io.CopyN(io.Discard, conn, int64(size)); err != nil {
+			return
+		}
+		_, _ = io.WriteString(conn, "HTTP/1.0 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+	}()
+	return "https://" + ln.Addr().String()
 }
 
 func TestFetchControlByteLocationRefused(t *testing.T) {
@@ -1610,11 +2182,8 @@ func TestFetchRouteTerminalRefusals(t *testing.T) {
 	})
 
 	t.Run("refused redirect", func(t *testing.T) {
-		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
-		defer target.Close()
-		_, targetPort, _ := net.SplitHostPort(target.Listener.Addr().String())
 		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, "http://192.0.2.9:"+targetPort, http.StatusFound)
+			http.Redirect(w, r, "ftp://192.0.2.9/elsewhere", http.StatusFound)
 		}))
 		defer origin.Close()
 		_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
@@ -1638,20 +2207,56 @@ func TestFetchRouteTerminalRefusals(t *testing.T) {
 		}
 	})
 
-	t.Run("local target resolution failure", func(t *testing.T) {
-		first := newTestSOCKS(t, "tunnel")
-		second := newTestSOCKS(t, "tunnel")
-		f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, "http://no-such-host.invalid/x")
-		if err != nil {
-			t.Fatal(err)
+	for _, tc := range []struct {
+		name   string
+		pooled bool
+	}{
+		{name: "direct"},
+		{name: "pooled terminal", pooled: true},
+	} {
+		t.Run("local target resolution failure/"+tc.name, func(t *testing.T) {
+			dnsAddr := newTestDNSServer(t, map[string]net.IP{})
+			const (
+				raw      = "http://user:secret@missing-0520.invalid:8080/x?token=abc#frag%20secret"
+				rendered = "http://missing-0520.invalid:8080/x?token=abc"
+			)
+			var first, second *testSOCKS
+			firstEndpoint, secondEndpoint := "", ""
+			if tc.pooled {
+				first = newTestSOCKS(t, "tunnel")
+				second = newTestSOCKS(t, "tunnel")
+				firstEndpoint, secondEndpoint = first.endpoint, second.endpoint
+			}
+			got := runReadIDNChild(t, raw, dnsAddr, firstEndpoint, secondEndpoint)
+			if got.ErrorCode != read.CodeUnreachable {
+				t.Fatalf("code %q, want unreachable (message %q)", got.ErrorCode, got.ErrorMessage)
+			}
+			wantFailureMessage(t, "local target resolution failure", got.ErrorMessage, rendered, []string{"secret", "#frag", "no such host"}, "dns", "resolve")
+			if got.Rotations != 0 || got.ProxyURL != firstEndpoint {
+				t.Fatalf("failure route %q with %d rotations, want %q with 0", got.ProxyURL, got.Rotations, firstEndpoint)
+			}
+			if tc.pooled && (first.accepts.Load() != 0 || second.accepts.Load() != 0) {
+				t.Fatalf("a locally unresolvable target reached SOCKS: accepts %d/%d", first.accepts.Load(), second.accepts.Load())
+			}
+		})
+	}
+
+	t.Run("single proxy hostname resolution failure", func(t *testing.T) {
+		dnsAddr := newTestDNSServer(t, map[string]net.IP{})
+		const (
+			proxy  = "socks5://missing-proxy.invalid:1080"
+			target = "http://127.0.0.1:54321/probe"
+		)
+		got := runReadIDNChild(t, target, dnsAddr, proxy, "")
+		if got.ErrorCode != read.CodeUnreachable {
+			t.Fatalf("code %q, want unreachable (message %q)", got.ErrorCode, got.ErrorMessage)
 		}
-		_, ferr := f.Fetch(context.Background(), "http://no-such-host.invalid/x")
-		var rerr *read.Error
-		if !errors.As(ferr, &rerr) || rerr.Code != read.CodeUnreachable {
-			t.Fatalf("want unreachable, got %v", ferr)
+		if got.ProxyURL != proxy || got.Rotations != 0 {
+			t.Fatalf("failure route %q with %d rotations, want the single proxy %q with 0", got.ProxyURL, got.Rotations, proxy)
 		}
-		if first.accepts.Load() != 0 || second.accepts.Load() != 0 {
-			t.Fatal("a locally unresolvable target reached SOCKS")
+		wantFailureMessage(t, "proxy hostname resolution failure", got.ErrorMessage, target, []string{"no such host", "missing-proxy.invalid"}, "dns", "resolv", "lookup")
+		if strings.Contains(strings.ToLower(got.ErrorMessage), "target dns") {
+			t.Fatalf("the DNS failure is the proxy hostname, not the numeric target: %q", got.ErrorMessage)
 		}
 	})
 
@@ -1744,6 +2349,281 @@ func TestFetchRouteRetryOnlyFailedHop(t *testing.T) {
 	}
 	if fr.FinalURL != origin.URL+"/final" {
 		t.Fatalf("final URL %q, want the redirect target", fr.FinalURL)
+	}
+}
+
+func TestFetchCredentialsOnPooledRetry(t *testing.T) {
+	const namedPort = "48242"
+	type seen struct{ path, auth, referer string }
+	setup := func(t *testing.T, namedURL string, handler http.Handler) (*read.Fetcher, *testSOCKS) {
+		t.Helper()
+		origin := httptest.NewServer(handler)
+		t.Cleanup(origin.Close)
+		_, originPort, err := net.SplitHostPort(origin.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := newTestSOCKS(t, "tunnel", namedPort+"="+originPort)
+		second := newTestSOCKS(t, "tunnel", namedPort+"="+originPort)
+		f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, namedURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f, second
+	}
+	wantPaths := func(t *testing.T, reqs []seen, want []string) {
+		t.Helper()
+		if len(reqs) != len(want) {
+			t.Fatalf("origin requests %+v, want paths %v", reqs, want)
+		}
+		for i := range want {
+			if reqs[i].path != want[i] {
+				t.Fatalf("request %d path %q, want %q (requests %+v)", i, reqs[i].path, want[i], reqs)
+			}
+		}
+	}
+
+	t.Run("named credentials retry same hop", func(t *testing.T) {
+		var mu sync.Mutex
+		var reqs []seen
+		var calls atomic.Int32
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			reqs = append(reqs, seen{r.URL.Path, r.Header.Get("Authorization"), r.Referer()})
+			mu.Unlock()
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte("ok"))
+		})
+		namedURL := "http://user:secret@127.0.0.1:" + namedPort + "/start"
+		f, second := setup(t, namedURL, handler)
+		res, ferr := f.Fetch(context.Background(), namedURL)
+		wantFinal := "http://127.0.0.1:" + namedPort + "/start"
+		if ferr != nil {
+			t.Fatalf("the named credentialed hop did not recover: %v", ferr)
+		}
+		if res.FinalURL != wantFinal || string(res.Body) != "ok" {
+			t.Fatalf("result final_url %q body %q, want %q and ok", res.FinalURL, res.Body, wantFinal)
+		}
+		if res.ProxyURL != second.endpoint || res.Rotations != 1 {
+			t.Fatalf("route %q with %d rotations, want %q and 1", res.ProxyURL, res.Rotations, second.endpoint)
+		}
+		mu.Lock()
+		got := append([]seen(nil), reqs...)
+		mu.Unlock()
+		wantPaths(t, got, []string{"/start", "/start"})
+		for i, req := range got {
+			if req.auth != basicAuthValue("user", "secret") || req.referer != "" {
+				t.Fatalf("attempt %d = %+v, want the named Basic auth and no Referer on both attempts", i, req)
+			}
+		}
+	})
+
+	t.Run("explicit Location credentials retry same hop", func(t *testing.T) {
+		var mu sync.Mutex
+		var reqs []seen
+		var hopCalls atomic.Int32
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			reqs = append(reqs, seen{r.URL.Path, r.Header.Get("Authorization"), r.Referer()})
+			mu.Unlock()
+			switch r.URL.Path {
+			case "/start":
+				http.Redirect(w, r, "http://user:pw@127.0.0.1:"+namedPort+"/hop", http.StatusFound)
+			case "/hop":
+				if hopCalls.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte("ok"))
+			default:
+				http.NotFound(w, r)
+			}
+		})
+		namedURL := "http://127.0.0.1:" + namedPort + "/start"
+		f, second := setup(t, namedURL, handler)
+		res, ferr := f.Fetch(context.Background(), namedURL)
+		wantFinal := "http://127.0.0.1:" + namedPort + "/hop"
+		if ferr != nil {
+			t.Fatalf("the explicit Location credentialed hop did not recover: %v", ferr)
+		}
+		if res.FinalURL != wantFinal || string(res.Body) != "ok" {
+			t.Fatalf("result final_url %q body %q, want %q and ok", res.FinalURL, res.Body, wantFinal)
+		}
+		if res.ProxyURL != second.endpoint || res.Rotations != 1 {
+			t.Fatalf("route %q with %d rotations, want %q and 1", res.ProxyURL, res.Rotations, second.endpoint)
+		}
+		mu.Lock()
+		got := append([]seen(nil), reqs...)
+		mu.Unlock()
+		wantPaths(t, got, []string{"/start", "/hop", "/hop"})
+		if got[0].auth != "" || got[0].referer != "" {
+			t.Fatalf("initial hop = %+v, want no Authorization or Referer", got[0])
+		}
+		for i := 1; i < len(got); i++ {
+			if got[i].auth != basicAuthValue("user", "pw") || got[i].referer != namedURL {
+				t.Fatalf("redirected attempt %d = %+v, want the Location Basic auth and same-origin Referer %q", i, got[i], namedURL)
+			}
+		}
+	})
+
+	t.Run("relative location does not inherit named credentials on retry", func(t *testing.T) {
+		var mu sync.Mutex
+		var reqs []seen
+		var hopCalls atomic.Int32
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			reqs = append(reqs, seen{r.URL.Path, r.Header.Get("Authorization"), r.Referer()})
+			mu.Unlock()
+			switch r.URL.Path {
+			case "/start":
+				http.Redirect(w, r, "/hop", http.StatusFound)
+			case "/hop":
+				if hopCalls.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte("ok"))
+			default:
+				http.NotFound(w, r)
+			}
+		})
+		namedURL := "http://user:secret@127.0.0.1:" + namedPort + "/start"
+		f, second := setup(t, namedURL, handler)
+		res, ferr := f.Fetch(context.Background(), namedURL)
+		wantFinal := "http://127.0.0.1:" + namedPort + "/hop"
+		if ferr != nil {
+			t.Fatalf("the relative redirect with retry did not recover: %v", ferr)
+		}
+		if res.FinalURL != wantFinal || string(res.Body) != "ok" {
+			t.Fatalf("result final_url %q body %q, want %q and ok", res.FinalURL, res.Body, wantFinal)
+		}
+		if res.ProxyURL != second.endpoint || res.Rotations != 1 {
+			t.Fatalf("route %q with %d rotations, want %q and 1", res.ProxyURL, res.Rotations, second.endpoint)
+		}
+		mu.Lock()
+		got := append([]seen(nil), reqs...)
+		mu.Unlock()
+		wantPaths(t, got, []string{"/start", "/hop", "/hop"})
+		wantReferer := "http://127.0.0.1:" + namedPort + "/start"
+		if got[0].auth != basicAuthValue("user", "secret") || got[0].referer != "" {
+			t.Fatalf("named hop = %+v, want the named Basic auth and no Referer", got[0])
+		}
+		for i := 1; i < len(got); i++ {
+			if got[i].auth != "" || got[i].referer != wantReferer {
+				t.Fatalf("relative attempt %d = %+v, want no inherited Authorization and stripped Referer %q", i, got[i], wantReferer)
+			}
+		}
+	})
+}
+
+func TestFetchIntermediateRetryKeepsFlatHopCount(t *testing.T) {
+	const namedPort = "48244"
+	for _, tc := range []struct {
+		name       string
+		hops       int
+		wantRefuse bool
+	}{
+		{name: "five hops with intermediate retry", hops: 5},
+		{name: "sixth hop refused after intermediate retry", hops: 6, wantRefuse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			paths := map[string]int{}
+			var seenPaths, seenHosts []string
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var idx int
+				if _, err := fmt.Sscanf(r.URL.Path, "/r%d", &idx); err != nil {
+					http.NotFound(w, r)
+					return
+				}
+				mu.Lock()
+				paths[r.URL.Path]++
+				count := paths[r.URL.Path]
+				seenPaths = append(seenPaths, r.URL.Path)
+				seenHosts = append(seenHosts, r.Host)
+				mu.Unlock()
+				if idx == 2 && count == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				if idx == tc.hops {
+					_, _ = w.Write([]byte("ok"))
+					return
+				}
+				host := "127.0.0.1"
+				if idx%2 == 0 {
+					host = "127.0.0.2"
+				}
+				http.Redirect(w, r, fmt.Sprintf("http://%s:%s/r%d", host, namedPort, idx+1), http.StatusFound)
+			})
+			origin := httptest.NewServer(handler)
+			defer origin.Close()
+			_, originPort, err := net.SplitHostPort(origin.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			first := newTestSOCKS(t, "tunnel", namedPort+"="+originPort)
+			second := newTestSOCKS(t, "tunnel", namedPort+"="+originPort)
+			target := "http://127.0.0.1:" + namedPort + "/r0"
+			f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, ferr := f.Fetch(context.Background(), target)
+			if tc.wantRefuse {
+				if ferr == nil {
+					t.Fatalf("the sixth hop was followed and succeeded; want redirect_blocked naming hop 6 (final_url %q)", res.FinalURL)
+				}
+				rerr := fetchErr(t, ferr)
+				if rerr.Code != read.CodeRedirectBlocked {
+					t.Fatalf("code %q, want redirect_blocked", rerr.Code)
+				}
+				if !strings.Contains(rerr.Message, "6") {
+					t.Fatalf("the refusal must name the flat sixth hop: %q", rerr.Message)
+				}
+				wantTarget := "http://127.0.0.1:" + namedPort + "/r6"
+				if rerr.Target != wantTarget {
+					t.Fatalf("refused Target %q, want %q", rerr.Target, wantTarget)
+				}
+				if res == nil || res.ProxyURL != second.endpoint || res.Rotations != 1 {
+					t.Fatalf("failure route %#v, want %q with 1 rotation", res, second.endpoint)
+				}
+			} else {
+				if ferr != nil {
+					t.Fatalf("the intermediate retry must not reset the five-hop budget: %v", ferr)
+				}
+				wantFinal := "http://127.0.0.2:" + namedPort + "/r5"
+				if res.FinalURL != wantFinal || string(res.Body) != "ok" {
+					t.Fatalf("result final_url %q body %q, want %q and ok", res.FinalURL, res.Body, wantFinal)
+				}
+				if res.ProxyURL != second.endpoint || res.Rotations != 1 {
+					t.Fatalf("route %q with %d rotations, want %q and 1", res.ProxyURL, res.Rotations, second.endpoint)
+				}
+			}
+			mu.Lock()
+			gotPaths := append([]string(nil), seenPaths...)
+			gotHosts := append([]string(nil), seenHosts...)
+			mu.Unlock()
+			wantPaths := []string{"/r0", "/r1", "/r2", "/r2", "/r3", "/r4", "/r5"}
+			wantHosts := []string{
+				"127.0.0.1:" + namedPort,
+				"127.0.0.2:" + namedPort,
+				"127.0.0.1:" + namedPort,
+				"127.0.0.1:" + namedPort,
+				"127.0.0.2:" + namedPort,
+				"127.0.0.1:" + namedPort,
+				"127.0.0.2:" + namedPort,
+			}
+			if !slices.Equal(gotPaths, wantPaths) {
+				t.Fatalf("origin paths %v, want %v (no completed hop replayed, failed hop retried once)", gotPaths, wantPaths)
+			}
+			if !slices.Equal(gotHosts, wantHosts) {
+				t.Fatalf("origin Hosts %v, want %v", gotHosts, wantHosts)
+			}
+		})
 	}
 }
 
@@ -1944,7 +2824,7 @@ func TestFetchRouteAdvanceCompositions(t *testing.T) {
 		defer origin.Close()
 		refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			atomic.AddInt32(&contacts[1], 1)
-			http.Redirect(w, r, "http://192.0.2.9/elsewhere", http.StatusFound)
+			http.Redirect(w, r, "ftp://192.0.2.9/elsewhere", http.StatusFound)
 		}))
 		defer refusing.Close()
 		third := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2061,111 +2941,154 @@ func readGzipResponse(w http.ResponseWriter, body []byte, declared int) {
 func TestFetchGzipBodyOutcomes(t *testing.T) {
 	validPayload := `<!doctype html><html><body><p>Valid gzip payload.</p></body></html>`
 	alternatePayload := `<!doctype html><html><body><p>Alternate gzip payload.</p></body></html>`
-	complete := testReadGzipBytes(t, validPayload)
-	truncated := append([]byte(nil), complete[:len(complete)-4]...)
+	valid := testReadGzipBytes(t, validPayload)
 	alternate := testReadGzipBytes(t, alternatePayload)
+	truncated := append([]byte(nil), valid[:len(valid)-4]...)
+	corrupt := append([]byte(nil), valid...)
+	corrupt[len(corrupt)-8] ^= 0xff
+	malformed := []byte("this is a fully delivered malformed gzip header long enough for gzip.ErrHeader")
 	type reply struct {
 		body     []byte
 		declared int
 	}
-	for _, tc := range []struct {
-		name               string
-		replies            []reply
-		wantErrCode        string
-		wantBody           string
-		wantProxy          int
-		wantRotations      int
-		wantCalls          int
-		wantFirstConnects  int
-		wantSecondConnects int
+	type gcase struct {
+		name     string
+		replies  []reply
+		wantBody string
+		wantCode string
+		poolOnly bool
+	}
+	cases := []gcase{
+		{name: "valid control", replies: []reply{{valid, len(valid)}}, wantBody: validPayload},
+		{name: "malformed gzip header", replies: []reply{{malformed, len(malformed)}}, wantCode: "invalid_response"},
+		{name: "corrupted gzip checksum", replies: []reply{{corrupt, len(corrupt)}}, wantCode: "invalid_response"},
+		{name: "complete gzip missing trailer", replies: []reply{{truncated, len(truncated)}, {alternate, len(alternate)}}},
+		{name: "gzip four-byte wire shortfall", replies: []reply{{truncated, len(truncated) + 4}, {alternate, len(alternate)}}, wantBody: alternatePayload, poolOnly: true},
+	}
+	routes := []struct {
+		name    string
+		proxies int
 	}{
-		{
-			name: "valid gzip control", replies: []reply{{complete, len(complete)}},
-			wantBody: validPayload, wantProxy: 0, wantRotations: 0, wantCalls: 1, wantFirstConnects: 1, wantSecondConnects: 0,
-		},
-		{
-			name: "complete gzip missing four trailer bytes", replies: []reply{{truncated, len(truncated)}, {alternate, len(alternate)}},
-			wantErrCode: read.CodeUnreachable, wantCalls: 1, wantFirstConnects: 1, wantSecondConnects: 0,
-		},
-		{
-			name: "gzip four-byte wire shortfall", replies: []reply{{truncated, len(truncated) + 4}, {alternate, len(alternate)}},
-			wantBody: alternatePayload, wantProxy: 1, wantRotations: 1, wantCalls: 2, wantFirstConnects: 1, wantSecondConnects: 1,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var mu sync.Mutex
-			calls := 0
-			acceptEnc := make([]string, 0, tc.wantCalls)
-			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		{name: "direct"},
+		{name: "single SOCKS", proxies: 1},
+		{name: "two-entry SOCKS", proxies: 2},
+	}
+	for _, route := range routes {
+		for _, tc := range cases {
+			if tc.poolOnly && route.proxies != 2 {
+				continue
+			}
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				var mu sync.Mutex
+				calls := 0
+				acceptEnc := make([]string, 0, 2)
+				origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					n := calls
+					calls++
+					acceptEnc = append(acceptEnc, r.Header.Get("Accept-Encoding"))
+					mu.Unlock()
+					reply := tc.replies[len(tc.replies)-1]
+					if n < len(tc.replies) {
+						reply = tc.replies[n]
+					}
+					readGzipResponse(w, reply.body, reply.declared)
+				}))
+				defer origin.Close()
+				_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
+				target := origin.URL + "/x"
+				var first, second *testSOCKS
+				var proxied []string
+				if route.proxies > 0 {
+					first = newTestSOCKS(t, "tunnel", port)
+					proxied = append(proxied, first.endpoint)
+				}
+				if route.proxies > 1 {
+					second = newTestSOCKS(t, "tunnel", port)
+					proxied = append(proxied, second.endpoint)
+				}
+				endpoints := []string{""}
+				var f *read.Fetcher
+				var err error
+				if len(proxied) == 0 {
+					f, err = read.NewFetcher(true, target)
+				} else {
+					endpoints = proxied
+					f, err = read.NewFetcherWithProxy(true, proxied, target)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				fr, ferr := f.Fetch(context.Background(), target)
 				mu.Lock()
-				n := calls
-				calls++
-				acceptEnc = append(acceptEnc, r.Header.Get("Accept-Encoding"))
+				gotCalls := calls
+				gotAcceptEnc := append([]string(nil), acceptEnc...)
 				mu.Unlock()
-				reply := tc.replies[len(tc.replies)-1]
-				if n < len(tc.replies) {
-					reply = tc.replies[n]
+				wantProxy, wantRotations, wantCalls, wantSecond := 0, 0, 1, 0
+				wantFirst := 0
+				if route.proxies > 0 {
+					wantFirst = 1
 				}
-				readGzipResponse(w, reply.body, reply.declared)
-			}))
-			defer origin.Close()
-			_, port, _ := net.SplitHostPort(origin.Listener.Addr().String())
-			first := newTestSOCKS(t, "tunnel", port)
-			second := newTestSOCKS(t, "tunnel", port)
-			target := origin.URL + "/gzip"
-			f, err := read.NewFetcherWithProxy(true, []string{first.endpoint, second.endpoint}, target)
-			if err != nil {
-				t.Fatal(err)
-			}
-			fr, ferr := f.Fetch(context.Background(), target)
-			mu.Lock()
-			gotCalls := calls
-			gotAcceptEnc := append([]string(nil), acceptEnc...)
-			mu.Unlock()
-			firstConnects := len(first.connects())
-			secondConnects := len(second.connects())
-			endpoints := []string{first.endpoint, second.endpoint}
-			if tc.wantErrCode != "" {
-				if ferr == nil {
-					t.Fatalf("expected %s, got success via %q with %d rotations after %d origin calls and %d/%d endpoint connections (body %q)", tc.wantErrCode, fr.ProxyURL, fr.Rotations, gotCalls, firstConnects, secondConnects, fr.Body)
+				wantCode := tc.wantCode
+				if tc.wantBody != "" {
+					wantCode = ""
 				}
-				rerr := fetchErr(t, ferr)
-				if rerr.Code != tc.wantErrCode {
-					t.Fatalf("code %q, want %q", rerr.Code, tc.wantErrCode)
+				if tc.name == "complete gzip missing trailer" {
+					wantCode = read.CodeUnreachable
+					if route.proxies == 2 {
+						wantCode = "invalid_response"
+					}
 				}
-				wantMessage := "reading " + target + ": the response body could not be read"
-				if rerr.Message != wantMessage {
-					t.Fatalf("message %q, want %q", rerr.Message, wantMessage)
+				if tc.name == "gzip four-byte wire shortfall" {
+					wantProxy, wantRotations, wantCalls, wantSecond = 1, 1, 2, 1
 				}
-				if fr == nil || fr.ProxyURL != endpoints[0] || fr.Rotations != 0 {
-					t.Fatalf("failure metadata %#v, want the first endpoint with 0 rotations", fr)
+				if wantCode == "" {
+					if ferr != nil || fr == nil || string(fr.Body) != tc.wantBody {
+						t.Fatalf("result %#v with error %v, want body %q", fr, ferr, tc.wantBody)
+					}
+				} else {
+					if ferr == nil {
+						t.Fatalf("expected %s, got success body %q via %q", wantCode, fr.Body, fr.ProxyURL)
+					}
+					rerr := fetchErr(t, ferr)
+					if rerr.Code != wantCode {
+						t.Fatalf("code %q, want %q (message %q)", rerr.Code, wantCode, rerr.Message)
+					}
+					if tc.name == "complete gzip missing trailer" && route.proxies != 2 {
+						want := "reading " + target + ": the response body could not be read"
+						if rerr.Message != want {
+							t.Fatalf("transparent missing trailer message %q, want exact generic %q", rerr.Message, want)
+						}
+					} else {
+						wantFailureMessage(t, tc.name, rerr.Message, target, []string{"EOF"}, "gzip", "decod", "malform", "corrupt", "invalid")
+					}
 				}
-			} else {
-				if ferr != nil {
-					t.Fatalf("unexpected error: %v", ferr)
+				if fr == nil || fr.ProxyURL != endpoints[wantProxy] || fr.Rotations != wantRotations {
+					t.Fatalf("route metadata %#v, want %q with %d rotations", fr, endpoints[wantProxy], wantRotations)
 				}
-				if string(fr.Body) != tc.wantBody {
-					t.Fatalf("body %q, want %q", fr.Body, tc.wantBody)
+				if gotCalls != wantCalls {
+					t.Fatalf("origin calls %d, want %d", gotCalls, wantCalls)
 				}
-				if fr.ProxyURL != endpoints[tc.wantProxy] || fr.Rotations != tc.wantRotations {
-					t.Fatalf("winning endpoint %q with %d rotations, want %q with %d", fr.ProxyURL, fr.Rotations, endpoints[tc.wantProxy], tc.wantRotations)
+				firstConnects, secondConnects := 0, 0
+				if first != nil {
+					firstConnects = len(first.connects())
 				}
-			}
-			if gotCalls != tc.wantCalls {
-				t.Fatalf("origin calls %d, want %d", gotCalls, tc.wantCalls)
-			}
-			if firstConnects != tc.wantFirstConnects {
-				t.Fatalf("first endpoint connections %d, want %d", firstConnects, tc.wantFirstConnects)
-			}
-			if secondConnects != tc.wantSecondConnects {
-				t.Fatalf("alternate endpoint connections %d, want %d", secondConnects, tc.wantSecondConnects)
-			}
-			for _, got := range gotAcceptEnc {
-				if got != "gzip" {
-					t.Fatalf("Accept-Encoding %q, want Go's gzip", got)
+				if second != nil {
+					secondConnects = len(second.connects())
 				}
-			}
-		})
+				if firstConnects != wantFirst || secondConnects != wantSecond {
+					t.Fatalf("endpoint connections %d/%d, want %d/%d", firstConnects, secondConnects, wantFirst, wantSecond)
+				}
+				if route.proxies == 2 && wantCode == "invalid_response" && second.accepts.Load() != 0 {
+					t.Fatalf("confirmed corruption contacted alternate %d times", second.accepts.Load())
+				}
+				for _, got := range gotAcceptEnc {
+					if got != "gzip" {
+						t.Fatalf("Accept-Encoding %q, want Go's gzip", got)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -2401,9 +3324,19 @@ func testReadTLSFixtureCertFor(t *testing.T, dnsNames ...string) (tls.Certificat
 	if err != nil {
 		t.Fatal(err)
 	}
+	var names []string
+	var ips []net.IP
+	for _, name := range dnsNames {
+		if ip := net.ParseIP(name); ip != nil {
+			ips = append(ips, ip)
+		} else {
+			names = append(names, name)
+		}
+	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
-		DNSNames:              dnsNames,
+		DNSNames:              names,
+		IPAddresses:           ips,
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(time.Hour),
 		IsCA:                  true,
@@ -2725,7 +3658,10 @@ func TestFetchIDNChild(t *testing.T) {
 	target := os.Getenv("BLIP_TEST_READ_IDN_TARGET")
 	first := os.Getenv("BLIP_TEST_READ_IDN_FIRST")
 	second := os.Getenv("BLIP_TEST_READ_IDN_SECOND")
-	route := []string{first}
+	route := make([]string, 0, 2)
+	if first != "" {
+		route = append(route, first)
+	}
 	if second != "" {
 		route = append(route, second)
 	}
@@ -2738,7 +3674,13 @@ func TestFetchIDNChild(t *testing.T) {
 			},
 		}
 	}
-	f, err := read.NewFetcherWithProxy(true, route, target)
+	var f *read.Fetcher
+	var err error
+	if len(route) == 0 {
+		f, err = read.NewFetcher(true, target)
+	} else {
+		f, err = read.NewFetcherWithProxy(true, route, target)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
@@ -2769,6 +3711,35 @@ func TestFetchIDNChild(t *testing.T) {
 		os.Exit(2)
 	}
 	os.Exit(0)
+}
+
+func runReadIDNChild(t *testing.T, target, dnsAddr, first, second string, extraEnv ...string) fetchHTTP2ChildOutcome {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFetchIDNChild$")
+	cmd.Env = append(os.Environ(),
+		"BLIP_TEST_READ_IDN_CHILD=1",
+		"BLIP_TEST_READ_IDN_TARGET="+target,
+		"BLIP_TEST_READ_IDN_FIRST="+first,
+		"BLIP_TEST_READ_IDN_SECOND="+second,
+		"BLIP_TEST_READ_IDN_DNS="+dnsAddr,
+	)
+	cmd.Env = append(cmd.Env, extraEnv...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("read child failed: %v; stderr %q; stdout %q", err, stderr.String(), string(out))
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("read child stderr %q, want empty", stderr.String())
+	}
+	var got fetchHTTP2ChildOutcome
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode child output %q: %v", string(out), err)
+	}
+	return got
 }
 
 // assertNumericLoopbackTarget pins one checked numeric SOCKS CONNECT target:
@@ -2946,31 +3917,10 @@ func TestFetchPoolPreservesIDNAAuthority(t *testing.T) {
 				secondEndpoint = second.endpoint
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFetchIDNChild$")
-			cmd.Env = append(os.Environ(),
-				"BLIP_TEST_READ_IDN_CHILD=1",
-				"BLIP_TEST_READ_IDN_TARGET="+target,
-				"BLIP_TEST_READ_IDN_FIRST="+first.endpoint,
-				"BLIP_TEST_READ_IDN_SECOND="+secondEndpoint,
-				"BLIP_TEST_READ_IDN_DNS="+dnsAddr,
+			got := runReadIDNChild(t, target, dnsAddr, first.endpoint, secondEndpoint,
 				"SSL_CERT_FILE="+rootFile,
 				"SSL_CERT_DIR="+emptyRootsDir,
 			)
-			var stderr bytes.Buffer
-			cmd.Stderr = &stderr
-			out, runErr := cmd.Output()
-			if runErr != nil {
-				t.Fatalf("IDNA read child failed: %v; stderr %q; stdout %q", runErr, stderr.String(), string(out))
-			}
-			if stderr.Len() != 0 {
-				t.Fatalf("IDNA read child stderr %q, want empty", stderr.String())
-			}
-			var got fetchHTTP2ChildOutcome
-			if err := json.Unmarshal(out, &got); err != nil {
-				t.Fatalf("decode child output %q: %v", string(out), err)
-			}
 
 			mu.Lock()
 			observed := append([]seenRequest(nil), seen...)

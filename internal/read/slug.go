@@ -532,15 +532,18 @@ func looksLikeAutolink(s string) bool {
 // and rides the same cascade. The truncation flag is the cascade's own
 // outcome, never merely the fact that the cascade ran: a body that lands
 // exactly at the cap by the fit measure (its terminator's newline is the
-// accepted overshoot) drops and cuts nothing, so it is not truncated.
-func assemble(preamble string, sections []mdSection, maxChars int) (string, bool) {
+// accepted overshoot) drops and cuts nothing, so it is not truncated. The
+// returned total is the complete uncapped joined width the fit test
+// measured, reused by the default HTML view for full_chars.
+func assemble(preamble string, sections []mdSection, maxChars int) (string, bool, int) {
 	parts := chunks(sections)
-	if joinedTotal(preamble, parts) <= maxChars {
+	total := joinedTotal(preamble, parts)
+	if total <= maxChars {
 		// The whole body fits the cap: nothing was dropped or cut.
-		return joinParts(preamble, parts, ""), false
+		return joinParts(preamble, parts, ""), false, total
 	}
 	r := capCascade(preamble, parts, maxChars, true)
-	return r.content("sections"), r.truncated()
+	return r.content("sections"), r.truncated(), total
 }
 
 func chunks(sections []mdSection) []string {
@@ -604,11 +607,9 @@ func (r capResult) content(noun string) string {
 // still sit after it; when every item drops and the prefix alone exceeds
 // the cap, the prefix is the remaining oversize item and rides the same
 // cascade. Items are the parts the view joins blank-line separated.
-// firstHeaded says the first item is a section chunk or passage, known to
-// start with a heading line: only such an item's heading line is
-// privileged, so a headless passage's "# " first line is data and is cut
-// like any other line. Callers whose items are section chunks pass true;
-// --for passes the top-ranked passage's own nature.
+// firstHeaded says the first item is a section chunk, known to start with
+// a heading line: only such an item's heading line is privileged. Callers
+// whose items are section chunks pass true.
 func capCascade(prefix string, items []string, maxChars int, firstHeaded bool) capResult {
 	r := capResult{prefix: prefix}
 	prefixWidth := partWidth(prefix)
@@ -679,12 +680,12 @@ func capCascade(prefix string, items []string, maxChars int, firstHeaded bool) c
 // code block is atomic at every level: it is never cut inside, so a fence
 // that does not fit drops whole and is counted as a dropped paragraph,
 // leaving the heading line (or only the marker for a headingless body).
-// headed says the item is a section chunk or passage, known to start with
-// a heading line: only then is that line privileged and never cut, so an
-// item whose heading line alone exceeds the cap is dropped whole, ok
-// false. A headingless item - the default view's preamble or a --for
-// preamble passage - privileges no line: a first line that looks like a
-// heading is data, cut like any other line, so nothing can vanish. Every
+// headed says the item is a section chunk, known to start with a heading
+// line: only then is that line privileged and never cut, so an item whose
+// heading line alone exceeds the cap is dropped whole, ok false. A
+// headingless item - the default view's preamble - privileges no line: a
+// first line that looks like a heading is data, cut like any other line, so
+// nothing can vanish. Every
 // item rides the one cascade: paragraphs, then whole lines, then runes,
 // the rune level only when not even one whole line fits. fits reports
 // whether a candidate text of the given rune width fits the cap; a zero
@@ -856,9 +857,20 @@ func hasFence(block string) bool {
 	return false
 }
 
+// firstLine splits s at its first newline, trimming the heading line and
+// leaving the body as written: a body line's trailing CRs and indent are
+// classification data (a would-be closer with two CRs, a delimiter's valid
+// indent), never edge whitespace for this split.
+func firstLine(s string) (string, string) {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return strings.TrimSpace(s[:i]), s[i+1:]
+	}
+	return strings.TrimSpace(s), ""
+}
+
 // splitHeadingLine splits an item into its heading line and body when it
-// starts with an ATX heading: a section chunk and a section passage both
-// carry their heading line first, and that line is never cut.
+// starts with an ATX heading: a section chunk carries its heading line
+// first, and that line is never cut.
 func splitHeadingLine(text string) (heading, body string, ok bool) {
 	line, rest := firstLine(text)
 	if _, _, isHeading := atxHeading(line); !isHeading {

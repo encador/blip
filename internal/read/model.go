@@ -11,37 +11,52 @@ type Section struct {
 	Chars int    `json:"chars"`
 }
 
-// Link is one main-content link. The links list is populated by the M4
-// --links view; the key is always emitted, empty by default.
+// Link is one main-content link, emitted only by the --links view; its
+// array is [] when the page has no retained anchors.
 type Link struct {
 	Text string `json:"text"`
 	URL  string `json:"url"`
 }
 
-// Document is the extracted payload for one URL (DESIGN §7): metadata,
-// the markdown body and the outline of the document model. Sections and
-// Links are always emitted and empty by default; M4's view flags
-// populate them. NeedsJS is a fixed bool key on every URL object, false
-// by default, and true on a below-threshold body whose page carries
-// scripts: the agent's escalation hint, never a discard. The CLI adds
-// ProxyURL when the invocation selected an explicit proxy.
+// contentData is the optional embedded body payload: the default and
+// --section views carry content, chars and full_chars, while the array-only
+// views leave the pointer nil so every key is absent (even when zero).
+type contentData struct {
+	Content   string `json:"content"`
+	Chars     int    `json:"chars"`
+	FullChars int    `json:"full_chars"`
+}
+
+// setContent attaches the selected body payload to a body view. fullChars
+// is the complete selected body's rune count before the cap, independent of
+// the emitted content and its markers.
+func (d *Document) setContent(content string, fullChars int) {
+	d.contentData = &contentData{Content: content, Chars: runeCount(content), FullChars: fullChars}
+}
+
+// Document is the extracted payload for one URL (DESIGN §7): the common
+// metadata plus only the selected view's data keys. NeedsJS is a fixed
+// bool key on every URL object, false by default, and true on a
+// below-threshold body whose page carries scripts: the agent's escalation
+// hint, never a discard. An applicable array is non-nil so it emits []
+// when empty; an unselected array is nil and omitted via omitzero. The
+// CLI adds ProxyURL when the invocation selected an explicit proxy.
 type Document struct {
-	URL         string    `json:"url"`
-	FinalURL    string    `json:"final_url"`
-	Title       string    `json:"title"`
-	Published   any       `json:"published"`
-	Modified    any       `json:"modified"`
-	Lang        string    `json:"lang"`
-	ContentType string    `json:"content_type"`
-	Extraction  string    `json:"extraction"`
-	Chars       int       `json:"chars"`
-	Truncated   bool      `json:"truncated"`
-	NeedsJS     bool      `json:"needs_js"`
-	Content     string    `json:"content"`
-	Outline     []Section `json:"outline"`
-	Sections    []Section `json:"sections"`
-	Links       []Link    `json:"links"`
-	ProxyURL    string    `json:"proxy_url,omitempty"`
+	URL         string `json:"url"`
+	FinalURL    string `json:"final_url"`
+	Title       string `json:"title"`
+	Published   any    `json:"published"`
+	Modified    any    `json:"modified"`
+	Lang        string `json:"lang"`
+	ContentType string `json:"content_type"`
+	Extraction  string `json:"extraction"`
+	Truncated   bool   `json:"truncated"`
+	NeedsJS     bool   `json:"needs_js"`
+	*contentData
+	Outline  []Section `json:"outline,omitzero"`
+	Sections []Section `json:"sections,omitzero"`
+	Links    []Link    `json:"links,omitzero"`
+	ProxyURL string    `json:"proxy_url,omitempty"`
 }
 
 // Extraction failure codes (DESIGN §7 taxonomy).
@@ -57,5 +72,4 @@ const (
 // View failure codes (DESIGN §7 taxonomy, DECISIONS 2026-11-25).
 const (
 	CodeNoSection = "no_section"
-	CodeNoMatch   = "no_match"
 )

@@ -20,9 +20,9 @@ import (
 // exits by its taxonomy code, and a multi-URL run whose entries all failed
 // reports one aggregate instead.
 const (
-	exitReadNoContent   = 3 // needs_js, empty, no_section or no_match: nothing extractable
+	exitReadNoContent   = 3 // needs_js, empty or no_section: nothing extractable
 	exitReadUnreachable = 4 // the target could not be reached
-	exitReadUpstream    = 5 // http_error, too_large, redirect_blocked or unsupported_type
+	exitReadUpstream    = 5 // http_error, too_large, redirect_blocked, invalid_response or unsupported_type
 	exitReadAllFailed   = 7 // every URL failed: no entry produced content
 
 	// maxReadStdinBytes bounds a `read -` URL list (DESIGN §7): one byte
@@ -57,7 +57,6 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	allowPrivate := fs.Bool("allow-private", false, "permit loopback, private, link-local and other non-public targets (shared-address, benchmarking, reserved and multicast ranges)")
 	outline := fs.Bool("outline", false, "only the heading outline")
 	sections := fs.StringArray("section", nil, "one section by id or heading text; repeatable")
-	forQuery := fs.String("for", "", "rank passages against the query")
 	links := fs.Bool("links", false, "main-content links only")
 	resolveProxy := proxyFlags(fs)
 	if err := fs.Parse(args); err != nil {
@@ -75,20 +74,20 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, codeInvalidFlag, fmt.Sprintf("invalid --max-chars %d: want a non-negative number of characters", *maxChars))
 	}
 
-	// The four view flags are mutually exclusive (DESIGN §7), and an empty
-	// --for query or --section value names nothing to select.
-	view, viewMsg := readView(fs, *outline, *sections, *forQuery, *links)
+	// The three view flags are mutually exclusive (DESIGN §7), and an empty
+	// --section value names nothing to select.
+	view, viewMsg := readView(fs, *outline, *sections, *links)
 	if viewMsg != "" {
 		return fail(stderr, codeInvalidFlag, viewMsg)
 	}
 
-	// One ordered route and one site rule are shared across the invocation.
+	// One ordered route is shared across the invocation.
 	route, err := resolveProxy()
 	if err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 
-	urls, usageMsg := readNamedURLs(fs.Args())
+	urls, usageMsg := readNamedURLs(ctx, fs.Args())
 	if usageMsg != "" {
 		return fail(stderr, codeInvalidFlag, usageMsg)
 	}
@@ -105,11 +104,12 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	entries := make([]any, 0, len(urls))
 	produced := 0
 	for _, raw := range urls {
-		// One credential-free name feeds the fetch, the extraction and the
-		// payload (DESIGN §7): the stripped URL is what the caller named,
-		// and no userinfo reaches stdout, stderr or the Referer.
+		// The named URL drives the fetch so URL credentials authenticate
+		// their own request; the credential-free rendering feeds extraction
+		// and the payload (DESIGN §7), so no userinfo reaches stdout, stderr
+		// or the Referer.
 		named := read.StripUserinfo(raw)
-		doc, fr, rerr := readOne(ctx, fetcher, named, view, *maxChars)
+		doc, fr, rerr := readOne(ctx, fetcher, raw, named, view, *maxChars)
 		if rerr != nil {
 			if single {
 				return failAs(stderr, readExitCode(rerr.Code), rerr.Code, rerr.Message)
@@ -139,21 +139,20 @@ func runRead(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// readView selects the invocation's view from the four flags and reports a
-// usage message for the shapes that are refused: any two view flags at once,
-// an empty --section value, and an empty --for query. The bool flags select
-// on their value, so an explicitly false --outline or --links selects
-// nothing; --section and --for select on being passed, because their empty
-// value is refused below. The flags' fixed order is the reporting order.
-func readView(fs *pflag.FlagSet, outline bool, sections []string, forQuery string, links bool) (read.View, string) {
+// readView selects the invocation's view from the three flags and reports a
+// usage message for the shapes that are refused: any two view flags at once
+// and an empty --section value. The bool flags select on their value, so an
+// explicitly false --outline or --links selects nothing; --section selects
+// on being passed, because its empty value is refused below. The flags'
+// fixed order is the reporting order.
+func readView(fs *pflag.FlagSet, outline bool, sections []string, links bool) (read.View, string) {
 	selected := map[string]bool{
 		"outline": outline,
 		"section": fs.Changed("section"),
-		"for":     fs.Changed("for"),
 		"links":   links,
 	}
-	set := make([]string, 0, 4)
-	for _, name := range []string{"outline", "section", "for", "links"} {
+	set := make([]string, 0, 3)
+	for _, name := range []string{"outline", "section", "links"} {
 		if selected[name] {
 			set = append(set, "--"+name)
 		}
@@ -171,17 +170,11 @@ func readView(fs *pflag.FlagSet, outline bool, sections []string, forQuery strin
 		}
 		trimmed = append(trimmed, section)
 	}
-	forQuery = strings.TrimSpace(forQuery)
-	if fs.Changed("for") && forQuery == "" {
-		return read.View{}, "invalid --for: want a non-empty query"
-	}
 	switch {
 	case outline:
 		return read.View{Kind: read.ViewOutline}, ""
 	case len(trimmed) > 0:
 		return read.View{Kind: read.ViewSection, Sections: trimmed}, ""
-	case fs.Changed("for"):
-		return read.View{Kind: read.ViewFor, ForQuery: forQuery}, ""
 	case links:
 		return read.View{Kind: read.ViewLinks}, ""
 	}
@@ -191,10 +184,13 @@ func readView(fs *pflag.FlagSet, outline bool, sections []string, forQuery strin
 // readNamedURLs returns the URLs one read invocation names: the positional
 // arguments, or one URL per stdin line when the only argument is "-". A
 // non-empty usageMsg reports the shapes that are refused.
-func readNamedURLs(args []string) (urls []string, usageMsg string) {
+func readNamedURLs(ctx context.Context, args []string) (urls []string, usageMsg string) {
 	if len(args) == 1 && args[0] == "-" {
-		body, tooLarge, err := readCappedStdin(os.Stdin, maxReadStdinBytes)
+		body, tooLarge, err := readCappedStdin(ctx, os.Stdin, maxReadStdinBytes)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, "interrupted while reading URLs from stdin"
+			}
 			return nil, fmt.Sprintf("cannot read URLs from stdin: %v", err)
 		}
 		if tooLarge {
@@ -228,12 +224,13 @@ func readNamedURLs(args []string) (urls []string, usageMsg string) {
 	return urls, ""
 }
 
-// readOne fetches one URL and extracts it under the invocation's view; the
-// failure is the read library's taxonomy error, or an unreachable one for an
-// error outside it. The returned result carries the entry's route metadata
-// on success and failure alike.
-func readOne(ctx context.Context, fetcher *read.Fetcher, named string, view read.View, maxChars int) (*read.Document, *read.FetchResult, *read.Error) {
-	fr, err := fetcher.Fetch(ctx, named)
+// readOne fetches one URL under its original named spelling and extracts it
+// under the credential-free rendering; the failure is the read library's
+// taxonomy error, or an unreachable one for an error outside it. The
+// returned result carries the entry's route metadata on success and failure
+// alike.
+func readOne(ctx context.Context, fetcher *read.Fetcher, rawURL, named string, view read.View, maxChars int) (*read.Document, *read.FetchResult, *read.Error) {
+	fr, err := fetcher.Fetch(ctx, rawURL)
 	if err != nil {
 		return nil, fr, readError(err)
 	}
@@ -259,11 +256,11 @@ func readExitCode(code string) int {
 	switch code {
 	case read.CodeBlockedTarget:
 		return exitError
-	case read.CodeNeedsJS, read.CodeEmpty, read.CodeNoSection, read.CodeNoMatch:
+	case read.CodeNeedsJS, read.CodeEmpty, read.CodeNoSection:
 		return exitReadNoContent
 	case read.CodeUnreachable:
 		return exitReadUnreachable
-	case read.CodeHTTPError, read.CodeTooLarge, read.CodeRedirectBlocked, read.CodeUnsupportedType:
+	case read.CodeHTTPError, read.CodeTooLarge, read.CodeRedirectBlocked, read.CodeInvalidResponse, read.CodeUnsupportedType:
 		return exitReadUpstream
 	default:
 		return exitReadUnreachable

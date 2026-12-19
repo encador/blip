@@ -1,4 +1,4 @@
-// Read's site rule and the shared guarded transports (DESIGN §7, §11).
+// The shared guarded transports (DESIGN §7, §11).
 
 package egress
 
@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"golang.org/x/net/proxy"
-	"golang.org/x/net/publicsuffix"
 )
 
 // ErrPrivate marks a dial refused by the private-address guard: the target
@@ -138,51 +137,6 @@ func ReadResponseBody(resp *http.Response, limit int64, framedGzip bool) (body [
 		return nil, BodyInterrupted(framed.err), err
 	}
 	return body, false, nil
-}
-
-// SiteRule derives the read allowlist from the hosts the caller named
-// (DESIGN §7/§11.3): an IP literal is allowed by exact host; a name-host
-// allows every host within its registrable domain (eTLD+1,
-// golang.org/x/net/publicsuffix); a host whose registrable domain cannot
-// be derived (unknown suffix, single label) is allowed by exact host only.
-func SiteRule(hosts ...string) Rule {
-	rule := Rule{Hosts: make([]string, 0, len(hosts))}
-	for _, host := range hosts {
-		if net.ParseIP(host) != nil {
-			rule.Hosts = append(rule.Hosts, host)
-			continue
-		}
-		domain, ok := registrableDomain(host)
-		if !ok {
-			rule.Hosts = append(rule.Hosts, host)
-			continue
-		}
-		rule.domains = append(rule.domains, domain)
-	}
-	return rule
-}
-
-// registrableDomain derives a name host's eTLD+1, reporting false when the
-// host has no known registrable domain. The public suffix list's implicit
-// "*" rule gives every multi-label name an eTLD+1 (it would derive
-// "myhost.internal" from "myhost.internal"), which would widen a single
-// named host into a whole unregistered suffix; only a suffix the list
-// actually carries counts, so a name matched by the implicit rule alone
-// falls back to exact-host. The implicit rule is visible as a non-ICANN
-// public suffix that is the name's last label (a listed private-section
-// suffix such as "github.io" spans more than one label).
-func registrableDomain(host string) (string, bool) {
-	norm := normaliseHost(host)
-	domain, err := publicsuffix.EffectiveTLDPlusOne(norm)
-	if err != nil {
-		return "", false
-	}
-	if suffix, icann := publicsuffix.PublicSuffix(norm); !icann {
-		if i := strings.LastIndexByte(norm, '.'); i < 0 || suffix == norm[i+1:] {
-			return "", false
-		}
-	}
-	return domain, true
 }
 
 // NewDirectTransport applies the caller's authority rule and checks resolved

@@ -1,9 +1,6 @@
-// The read views (DESIGN §7, job 0063): the default view is Extract
-// unchanged; --outline and --links are the task 1 views, --section and
-// --for (chunked and ranked in rank.go) are task 2. Every view draws its
-// payload from one shared output budget, allocated navigation-first
-// (DESIGN §7, 2026-11-28): the outline, then the view's sections metadata,
-// then the main field from the remainder.
+// The read views (DESIGN §7): the default view is the body cascade with
+// content, chars and full_chars; --outline, --section and --links each
+// carry only their selected data under one per-URL rune budget.
 package read
 
 import (
@@ -19,17 +16,14 @@ const (
 	ViewDefault ViewKind = iota
 	ViewOutline
 	ViewSection
-	ViewFor
 	ViewLinks
 )
 
-// View is one read invocation's view selection (DESIGN §7): the kind,
-// the repeatable --section values in argument order, and the --for
-// query.
+// View is one read invocation's view selection (DESIGN §7): the kind and
+// the repeatable --section values in argument order.
 type View struct {
 	Kind     ViewKind
 	Sections []string
-	ForQuery string
 }
 
 // ExtractView is Extract with a view selection. The default view is
@@ -62,29 +56,22 @@ func ExtractView(rawURL string, fr *FetchResult, v View, maxChars int) (*Documen
 			return nil, err
 		}
 		return sectionPayload(ex, v.Sections, rawURL, fr, maxChars)
-	case ViewFor:
-		ex, err := buildExtraction(fr)
-		if err != nil {
-			return nil, err
-		}
-		return forPayload(ex, rawURL, fr, v.ForQuery, maxChars)
 	}
 	return nil, &Error{Code: "not_implemented", Message: "read view is not implemented"}
 }
 
-// The shared output budget's marker nouns (DESIGN §7, 2026-11-28): every
-// field reports its own omissions, the outline's entries and the view's
-// sections metadata entries apart from the main field's items.
+// The shared output budget's marker nouns (DESIGN §7): section metadata
+// entries and the body's omitted items report apart.
 const (
 	outlineEntries = "outline entries"
 	sectionEntries = "section entries"
 )
 
 // budget is one view's shared output budget: the cap bounds the whole
-// returned payload, allocated navigation-first. The outline draws first,
-// then the view's sections metadata entries, then the main field from the
-// remainder. Each allocation records its own omission marker, in that
-// order; no marker is ever charged against the cap.
+// returned payload. The section view draws its selected-section metadata
+// entries first, then the body cascade takes the remainder. Each allocation
+// records its own omission marker; no marker is ever charged against the
+// cap. Array-only views ignore the budget's marker list.
 type budget struct {
 	remaining int
 	markers   []string
@@ -118,9 +105,8 @@ func (b *budget) drawEntries(noun string, entries []Section) int {
 
 // compose joins the main field's payload with the field markers the budget
 // recorded: the markers follow the payload each on its own line, the
-// outline's first, and are never charged against the cap. A payload the
-// cascade left empty leaves the markers as the whole content, the outline
-// view's shape.
+// body's first, and are never charged against the cap. A payload the
+// cascade left empty leaves the markers as the whole content.
 func (b *budget) compose(payload string) string {
 	if len(b.markers) == 0 {
 		return payload
@@ -135,132 +121,80 @@ func entryWeight(s Section) int {
 	return runeCount(s.ID) + runeCount(s.Title) + len(strconv.Itoa(s.Level)) + len(strconv.Itoa(s.Chars))
 }
 
-// defaultPayload is the default view's payload: the outline draws first,
-// then the body's content cascade takes the remainder.
+// defaultPayload is the default view's payload: the full cap goes to the
+// body's content cascade, while an exact decoded passthrough body that fits
+// is emitted byte for byte; full_chars always counts the complete selected
+// body before the cap.
 func defaultPayload(ex *extraction, rawURL string, fr *FetchResult, maxChars int) *Document {
-	b := newBudget(maxChars)
-	keptOutline := b.drawEntries(outlineEntries, ex.outline)
-	content, truncated := assemble(ex.preamble, ex.sections, b.remaining)
+	var content string
+	var truncated bool
+	var fullChars int
+	if ex.passthrough != "" {
+		fullChars = runeCount(ex.passthrough)
+		if fullChars <= maxChars {
+			content = ex.passthrough
+		} else {
+			preview, cut, _ := assemble(ex.preamble, ex.sections, maxChars)
+			content = preview
+			truncated = cut || content != ex.passthrough
+		}
+	} else {
+		content, truncated, fullChars = assemble(ex.preamble, ex.sections, maxChars)
+	}
 
 	doc := ex.document(rawURL, fr)
-	doc.Outline = ex.outline[:keptOutline]
-	doc.Content = b.compose(content)
-	doc.Chars = runeCount(doc.Content)
-	doc.Truncated = truncated || b.truncated
+	doc.setContent(content, fullChars)
+	doc.Truncated = truncated
 	return doc
 }
 
-// outlinePayload is the --outline view: the outline entries unchanged,
-// content empty unless the cap dropped some, sections and links empty. The
-// view's payload is the outline alone, so it draws the whole cap.
+// outlinePayload is the --outline view: the whole-entry prefix under the
+// full cap by entry weights, no marker prose, and outline as the only
+// data key.
 func outlinePayload(ex *extraction, rawURL string, fr *FetchResult, maxChars int) *Document {
 	b := newBudget(maxChars)
 	kept := b.drawEntries(outlineEntries, ex.outline)
 
 	doc := ex.document(rawURL, fr)
-	doc.Outline = ex.outline[:kept]
-	doc.Content = b.compose("")
-	doc.Chars = runeCount(doc.Content)
+	doc.Outline = make([]Section, kept)
+	copy(doc.Outline, ex.outline[:kept])
 	doc.Truncated = b.truncated
 	return doc
 }
 
-// linksPayload is the --links view: the outline draws first, then the
-// main-content links in document order from the remainder, content empty
-// unless the remainder cut some. The remainder bounds the cumulative
-// text+url chars per entry: whole trailing links drop, and a single link
-// alone over the remainder is cut within it - the cut lands on the text
-// first, the URL intact whenever it fits, and a URL alone over the
-// remainder is rune-cut with the text emptied - so no entry is ever
-// emitted over the remainder. A non-positive remainder draws nothing: every
-// link drops whole and the marker counts them all.
+// linksPayload is the --links view: the full cap goes to the longest
+// document-order prefix of whole entries weighted by text plus URL runes.
+// An entry is never clipped and a non-fitting entry stops the prefix with
+// no skip-ahead; the array is [] when none fits or the page has no links,
+// and truncated is the sole omission signal.
 func linksPayload(ex *extraction, rawURL string, fr *FetchResult, maxChars int) *Document {
-	b := newBudget(maxChars)
-	keptOutline := b.drawEntries(outlineEntries, ex.outline)
-	maxChars = b.remaining
-
-	weights := make([]int, len(ex.links))
-	for i, l := range ex.links {
-		weights[i] = runeCount(l.Text) + runeCount(l.URL)
-	}
 	links := make([]Link, 0, len(ex.links))
 	used := 0
-	for _, w := range weights {
+	for _, l := range ex.links {
+		w := runeCount(l.Text) + runeCount(l.URL)
 		if used+w > maxChars {
 			break
 		}
 		used += w
-		links = append(links, ex.links[len(links)])
-	}
-
-	var payload string
-	var markers []string
-	if len(links) < len(ex.links) {
-		droppedChars := 0
-		for _, w := range weights[len(links):] {
-			droppedChars += w
-		}
-		switch {
-		case maxChars <= 0:
-			// A non-positive remainder produces nothing: a cut within zero
-			// chars would emit a phantom empty text+url entry, so every link
-			// drops whole and the marker counts them all.
-			markers = append(markers, omissionMarker("links", len(ex.links), droppedChars))
-		case len(links) > 0:
-			markers = append(markers, omissionMarker("links", len(ex.links)-len(links), droppedChars))
-		default:
-			// Not even the first link fits: cut it within, the text first,
-			// within what the outline left of the cap.
-			cutText, cutURL, cut := cutLink(ex.links[0], maxChars)
-			links = append(links, Link{Text: cutText, URL: cutURL})
-			droppedChars -= weights[0]
-			if len(ex.links) > 1 {
-				markers = append(markers, omissionMarker("links", len(ex.links)-1, droppedChars))
-			}
-			if cut > 0 {
-				markers = append(markers, fmt.Sprintf("… %d chars omitted", cut))
-			}
-		}
-	}
-
-	if len(markers) > 0 {
-		payload = joinParts("", []string{strings.Join(markers, "\n")}, "")
+		links = append(links, l)
 	}
 
 	doc := ex.document(rawURL, fr)
-	doc.Outline = ex.outline[:keptOutline]
 	doc.Links = links
-	doc.Content = b.compose(payload)
-	doc.Chars = runeCount(doc.Content)
-	doc.Truncated = payload != "" || b.truncated
+	doc.Truncated = len(links) < len(ex.links)
 	return doc
-}
-
-// cutLink cuts one link alone over the cap: the cut lands on the text
-// first, the URL intact whenever it fits, and a URL alone over the cap is
-// rune-cut with the text emptied. It returns the kept text and URL and the
-// chars cut from the entry.
-func cutLink(l Link, maxChars int) (text, url string, cutChars int) {
-	urlRunes := []rune(l.URL)
-	textRunes := []rune(l.Text)
-	if len(urlRunes) <= maxChars {
-		room := maxChars - len(urlRunes)
-		if room >= len(textRunes) {
-			return l.Text, l.URL, 0
-		}
-		return string(textRunes[:room]), l.URL, len(textRunes) - room
-	}
-	return "", string(urlRunes[:maxChars]), len(textRunes) + len(urlRunes) - maxChars
 }
 
 // sectionPayload is the --section view: every argument matched against
 // the outline (id first, then the first exact title), all-or-nothing,
 // and the matched sections in document order with their markdown chunks
-// joined in the same order. The outline and the matched entries' sections
-// metadata draw first; the remainder bounds the joined content (M3's
-// assemble rule, so the joins are charged too) and drops whole matched
-// sections from the end; a single matched section alone over the remainder
-// is cut within it by the cascade, never emitted uncut.
+// joined in the same order. Only the matched entries' sections metadata
+// draw first; the remainder bounds the joined content (M3's assemble rule,
+// so the joins are charged too) and drops whole matched sections from the
+// end. A single matched section alone over the remainder is cut within it
+// by the cascade, never emitted uncut. Metadata is emitted paired with the
+// retained chunks, including an internally cut first chunk; body omission
+// markers precede metadata omission markers.
 func sectionPayload(ex *extraction, args []string, rawURL string, fr *FetchResult, maxChars int) (*Document, error) {
 	matched := make([]bool, len(ex.sections))
 	var missing []string
@@ -288,8 +222,6 @@ func sectionPayload(ex *extraction, args []string, rawURL string, fr *FetchResul
 	}
 
 	b := newBudget(maxChars)
-	keptOutline := b.drawEntries(outlineEntries, ex.outline)
-
 	var chosen []int
 	var candidates []Section
 	for i, ok := range matched {
@@ -299,27 +231,30 @@ func sectionPayload(ex *extraction, args []string, rawURL string, fr *FetchResul
 		chosen = append(chosen, i)
 		candidates = append(candidates, ex.outline[i])
 	}
-	// The full candidate list is fitted before the main field: the entries
-	// of the matched sections draw from the remainder, whole trailing
-	// entries dropping and being counted apart from the chunks the cascade
-	// then drops.
-	chosen = chosen[:b.drawEntries(sectionEntries, candidates)]
-
+	// The complete matched body, deduplicated in document order with no
+	// preamble or unselected sections, is measured before either metadata or
+	// content allocation; the join rules and terminator are the cascade's.
 	parts := make([]string, len(chosen))
 	for i, idx := range chosen {
 		parts[i] = ex.sections[idx].chunk
 	}
+	fullChars := joinedTotal("", parts)
+
+	// The full candidate list is fitted before the main field: the entries
+	// of the matched sections draw from the cap, whole trailing entries
+	// dropping and being counted apart from the chunks the cascade then
+	// drops.
+	chosen = chosen[:b.drawEntries(sectionEntries, candidates)]
+	parts = parts[:len(chosen)]
 	r := capCascade("", parts, b.remaining, true)
 
 	doc := ex.document(rawURL, fr)
-	doc.Outline = ex.outline[:keptOutline]
 	sections := make([]Section, len(r.parts))
 	for i := range r.parts {
 		sections[i] = ex.outline[chosen[i]]
 	}
 	doc.Sections = sections
-	doc.Content = b.compose(r.content("sections"))
-	doc.Chars = runeCount(doc.Content)
+	doc.setContent(b.compose(r.content("sections")), fullChars)
 	doc.Truncated = r.truncated() || b.truncated
 	return doc, nil
 }
@@ -342,68 +277,11 @@ func matchSection(ex *extraction, arg string) int {
 	return -1
 }
 
-// forPayload is the --for view: BM25-ranked passages (positive only, up
-// to three), each reported under its parent section entry, the passages
-// joined in rank order with their heading lines. All scores zero is
-// no_match, never a document-order fallback. The outline and the passages'
-// parent entries draw first; the remainder bounds the joined passage
-// content (M3's assemble rule) and drops whole passages from the rank tail;
-// a single passage alone over the remainder is cut within it by the
-// cascade.
-func forPayload(ex *extraction, rawURL string, fr *FetchResult, query string, maxChars int) (*Document, error) {
-	ranked := rankPassages(passageChunks(ex), query)
-	if len(ranked) == 0 {
-		echo, truncated := truncateEcho(query)
-		message := fmt.Sprintf("no passage matched %q", echo)
-		if truncated {
-			message += fmt.Sprintf(" (query truncated at %d runes)", maxEchoRunes)
-		}
-		return nil, &Error{Code: CodeNoMatch, Message: message}
-	}
-
-	b := newBudget(maxChars)
-	keptOutline := b.drawEntries(outlineEntries, ex.outline)
-
-	// The passages' parent entries are the view's sections metadata: they
-	// weigh their own serialized runes with the passage's own length for
-	// chars, and the full candidate list is fitted before the passages take
-	// the remainder.
-	candidates := make([]Section, len(ranked))
-	for i, p := range ranked {
-		candidates[i] = p.parent
-		candidates[i].Chars = runeCount(p.text)
-	}
-	ranked = ranked[:b.drawEntries(sectionEntries, candidates)]
-
-	parts := make([]string, len(ranked))
-	for i, p := range ranked {
-		parts[i] = p.text
-	}
-	// The first item is the one the cascade cuts within, so its nature - a
-	// section passage carries its heading line, a headless preamble passage
-	// does not - decides whether a "# " first line is privileged.
-	firstHeaded := len(ranked) > 0 && ranked[0].headed
-	r := capCascade("", parts, b.remaining, firstHeaded)
-
-	doc := ex.document(rawURL, fr)
-	doc.Outline = ex.outline[:keptOutline]
-	sections := make([]Section, len(r.parts))
-	for i := range r.parts {
-		sections[i] = ranked[i].parent
-		sections[i].Chars = runeCount(r.parts[i])
-	}
-	doc.Sections = sections
-	doc.Content = b.compose(r.content("passages"))
-	doc.Chars = runeCount(doc.Content)
-	doc.Truncated = r.truncated() || b.truncated
-	return doc, nil
-}
-
 // maxEchoRunes bounds every error message's echo of caller input
 // (DESIGN §6).
 const maxEchoRunes = 200
 
-// truncateEcho cuts a query echo at maxEchoRunes and reports whether it cut.
+// truncateEcho cuts an error echo at maxEchoRunes and reports whether it cut.
 func truncateEcho(s string) (string, bool) {
 	runes := []rune(s)
 	if len(runes) <= maxEchoRunes {

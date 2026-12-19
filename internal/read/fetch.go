@@ -1,11 +1,14 @@
 // Package read is blip's one-shot page fetch and extraction (DESIGN §7).
 //
 // This file is the fetch engine: one GET per URL, manual redirects under
-// the call's site rule, the private-address guard and the 5 MiB body cap.
+// the hop policy, the private-address guard and the 5 MiB body cap.
 package read
 
 import (
+	"compress/flate"
+	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -15,6 +18,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -30,6 +34,7 @@ const (
 	CodeBlockedTarget   = "blocked_target"
 	CodeTooLarge        = "too_large"
 	CodeHTTPError       = "http_error"
+	CodeInvalidResponse = "invalid_response"
 	CodeUnreachable     = "unreachable"
 )
 
@@ -72,13 +77,12 @@ type FetchResult struct {
 	Rotations   int
 }
 
-// Fetcher applies one call's egress rule: the sites of every URL the
-// caller named, plus redirect hops within those sites. It is built once
-// per `read` invocation and carries that invocation's ordered route: the
-// current endpoint serves every hop until a qualifying failure advances
-// the pool (DESIGN §7).
+// Fetcher applies one call's hop policy: the private-address guard, the
+// redirect refusals and the body cap. It is built once per `read`
+// invocation and carries that invocation's ordered route: the current
+// endpoint serves every hop until a qualifying failure advances the pool
+// (DESIGN §7).
 type Fetcher struct {
-	rule           egress.Rule
 	client         *http.Client
 	transports     []http.RoundTripper
 	connTransports []*http.Transport
@@ -107,22 +111,20 @@ func NewFetcherWithTLSRoot(rootCAs *x509.CertPool, allowPrivate bool, namedURLs 
 	return newFetcher(rootCAs, allowPrivate, nil, namedURLs)
 }
 
-// newFetcher parses the named URLs, derives the call's site rule from their
-// hosts and builds the ordered route every fetch of the call shares.
+// newFetcher validates the named URLs and builds the ordered route every
+// fetch of the call shares. Read imposes no host allowlist: its authority
+// callback permits every destination and the address guard and hop policy
+// decide what may be reached.
 func newFetcher(rootCAs *x509.CertPool, allowPrivate bool, route []string, namedURLs []string) (*Fetcher, error) {
-	hosts := make([]string, 0, len(namedURLs))
 	for i, raw := range namedURLs {
-		u, err := parseHTTPURL(raw)
-		if err != nil {
+		if _, err := parseHTTPURL(raw); err != nil {
 			// The raw input may carry credentials, so the error names
 			// the argument by position and the reason, nothing more.
 			return nil, fmt.Errorf("read: named URL %d is not a usable http(s) URL", i+1)
 		}
-		hosts = append(hosts, u.Hostname())
 	}
 
-	rule := egress.SiteRule(hosts...)
-	allows := func(host, _ string) bool { return rule.Allows(host) }
+	allows := func(string, string) bool { return true }
 	transports := make([]http.RoundTripper, 0, max(len(route), 1))
 	connTransports := make([]*http.Transport, 0, max(len(route), 1))
 	endpoints := make([]string, 0, max(len(route), 1))
@@ -157,7 +159,7 @@ func newFetcher(rootCAs *x509.CertPool, allowPrivate bool, route []string, named
 		// Fetch follows redirects manually under the per-hop policy.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return &Fetcher{rule: rule, client: client, transports: transports, connTransports: connTransports, endpoints: endpoints}, nil
+	return &Fetcher{client: client, transports: transports, connTransports: connTransports, endpoints: endpoints}, nil
 }
 
 // parseHTTPURL accepts only a parseable http(s) URL with a host.
@@ -175,11 +177,13 @@ func parseHTTPURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// Fetch fetches one URL, following at most five redirect hops, each hop
-// within the named sites (exact IP literal or eTLD+1), http→https only,
-// Referer on same-origin hops only, the private-address guard on every
-// dial, the 5 MiB body cap. The returned result carries the entry's route
-// metadata; on error only ProxyURL and Rotations are meaningful.
+// Fetch fetches one URL, following at most five redirect hops across
+// any http(s) origin; hops must be http(s), never downgrade https→http,
+// and are refused before a request when malformed or over the limit.
+// Referer is sent on same-origin hops only, the private-address guard
+// applies on every dial and the body is capped at 5 MiB. The returned
+// result carries the entry's route metadata; on error only ProxyURL and
+// Rotations are meaningful.
 func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error) {
 	u, err := parseHTTPURL(rawURL)
 	if err != nil {
@@ -229,12 +233,17 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 				rotations += f.advance()
 				continue
 			}
-			return f.routeMeta(rotations), &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: the request failed", targetName(u))}
+			return f.routeMeta(rotations), requestFailure(u, err)
 		}
 
 		location := resp.Header.Get("Location")
 		if isRedirect(resp.StatusCode) && location != "" {
-			next, perr := u.Parse(location)
+			// Resolve against a copy without userinfo so a relative reference
+			// cannot inherit the previous hop's credentials; an explicit
+			// Location userinfo stays on the target for that hop only.
+			base := *u
+			base.User = nil
+			next, perr := base.Parse(location)
 			resp.Body.Close()
 			if perr != nil || next.Hostname() == "" {
 				return f.routeMeta(rotations), badLocationRefusal(u)
@@ -248,7 +257,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 			}
 			referer = ""
 			if sameOrigin(u, next) {
-				referer = strippedURLName(u)
+				referer = refererName(u)
 			}
 			u = next
 			continue
@@ -278,7 +287,8 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 				rotations += f.advance()
 				continue
 			}
-			return f.routeMeta(rotations), &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: the response body could not be read", targetName(u))}
+			framedGzip := hasAlternate && strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip")
+			return f.routeMeta(rotations), bodyFailure(u, resp, err, interrupted, framedGzip)
 		}
 		if len(body) > bodyCap {
 			return f.routeMeta(rotations), &Error{Code: CodeTooLarge, Message: fmt.Sprintf("%s: body exceeds %d bytes", targetName(u), bodyCap)}
@@ -292,6 +302,107 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*FetchResult, error
 			Rotations:   rotations,
 		}, nil
 	}
+}
+
+// requestFailure renders a safe transport diagnostic for a failure before a
+// response exists. Raw transport errors are never copied; unknown or
+// ambiguous causes keep the generic fallback.
+func requestFailure(u *url.URL, err error) *Error {
+	name := targetName(u)
+	switch {
+	case errors.Is(err, context.Canceled):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: request canceled", name)}
+	case errors.Is(err, context.DeadlineExceeded):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: request deadline exceeded", name)}
+	case isTimeout(err):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: request timed out", name)}
+	case isDNSFailure(err):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: DNS resolution failed", name)}
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: connection refused", name)}
+	case isTLSFailure(err):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: TLS failure", name)}
+	default:
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("fetching %s: the request failed", name)}
+	}
+}
+
+// bodyFailure maps a response-body read error after the rotation decision.
+// Explicit cancellation, deadline and timeout are more specific than the
+// interruption flag; known gzip decoder failures are invalid_response. In
+// the transparent route an EOF-shaped error cannot distinguish gzip
+// corruption from a wire interruption, so it keeps the generic fallback.
+func bodyFailure(u *url.URL, resp *http.Response, err error, interrupted, framedGzip bool) *Error {
+	name := targetName(u)
+	switch {
+	case errors.Is(err, context.Canceled):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: request canceled", name)}
+	case errors.Is(err, context.DeadlineExceeded):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: request deadline exceeded", name)}
+	case isTimeout(err):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: request timed out", name)}
+	case isGzipDecodeFailure(err, framedGzip, interrupted):
+		return &Error{Code: CodeInvalidResponse, Message: fmt.Sprintf("reading %s: the response contains invalid gzip data", name)}
+	case resp.Uncompressed && isEOFShaped(err):
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: the response body could not be read", name)}
+	case interrupted:
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: response transfer interrupted", name)}
+	default:
+		return &Error{Code: CodeUnreachable, Message: fmt.Sprintf("reading %s: the response body could not be read", name)}
+	}
+}
+
+// isTimeout matches a net.Error timeout bounded to a transport failure.
+func isTimeout(err error) bool {
+	var nerr net.Error
+	return errors.As(err, &nerr) && nerr.Timeout()
+}
+
+// isDNSFailure matches the local resolver failure shape and the SOCKS
+// target-resolution sentinel.
+func isDNSFailure(err error) bool {
+	if errors.Is(err, egress.ErrTargetDNS) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr)
+}
+
+// isTLSFailure matches identifiable standard TLS handshake failures.
+func isTLSFailure(err error) bool {
+	if errors.Is(err, http.ErrSchemeMismatch) {
+		return true
+	}
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return true
+	}
+	var recordErr tls.RecordHeaderError
+	if errors.As(err, &recordErr) {
+		return true
+	}
+	var alertErr tls.AlertError
+	return errors.As(err, &alertErr)
+}
+
+// isGzipDecodeFailure matches typed gzip and deflate decoder failures, plus
+// an incomplete stream on the explicit framed gzip path when the body helper
+// reports no transfer interruption.
+func isGzipDecodeFailure(err error, framedGzip, interrupted bool) bool {
+	if errors.Is(err, gzip.ErrHeader) || errors.Is(err, gzip.ErrChecksum) {
+		return true
+	}
+	var corrupt flate.CorruptInputError
+	if errors.As(err, &corrupt) {
+		return true
+	}
+	return framedGzip && !interrupted && errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// isEOFShaped reports an ambiguous end-of-stream error from a transparent
+// gzip decode.
+func isEOFShaped(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // doHop runs one request on the current endpoint. With an alternate
@@ -362,17 +473,14 @@ func (f *Fetcher) advance() int {
 }
 
 // refuseHop applies the redirect policy to one hop before it is requested:
-// http(s) only, no https→http downgrade, and the target host inside the
-// call's site rule. It returns "" when the hop may be followed.
+// http(s) only and no https→http downgrade. It returns "" when the hop may
+// be followed.
 func (f *Fetcher) refuseHop(cur, next *url.URL) string {
 	if next.Scheme != "http" && next.Scheme != "https" {
 		return fmt.Sprintf("redirect to non-http(s) target %s", targetName(next))
 	}
 	if cur.Scheme == "https" && next.Scheme == "http" {
 		return fmt.Sprintf("refusing https→http downgrade to %s", targetName(next))
-	}
-	if !f.rule.Allows(next.Hostname()) {
-		return fmt.Sprintf("hop to %s is outside the named sites", targetName(next))
 	}
 	return ""
 }
@@ -402,15 +510,24 @@ func targetName(u *url.URL) string {
 // finalURLName renders the URL after the chain for FetchResult.FinalURL:
 // the URL with its userinfo stripped and everything else intact — path,
 // query and fragment. A fragment is informational and never transmitted,
-// but final_url reports the URL as it was named. The same-origin Referer
-// uses the same credential-free rendering.
+// but final_url reports the URL as it was named.
 func finalURLName(u *url.URL) string {
 	return strippedURLName(u)
 }
 
+// refererName renders the previous URL for a same-origin Referer: no
+// userinfo and no fragment, keeping the path and query spelling.
+func refererName(u *url.URL) string {
+	c := *u
+	c.User = nil
+	c.Fragment = ""
+	c.RawFragment = ""
+	return c.String()
+}
+
 // strippedURLName renders u with its userinfo removed and everything else
-// intact: the one credential-free rendering shared by final_url and the
-// same-origin Referer, so a bearer token in userinfo never reaches either.
+// intact: the credential-free rendering for final_url and the payload url, so
+// a bearer token in userinfo never reaches either.
 func strippedURLName(u *url.URL) string {
 	c := *u
 	c.User = nil

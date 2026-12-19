@@ -57,8 +57,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
-	if *help {
-		fmt.Fprint(stdout, helpDocument())
+	if *help || len(args) == 0 {
+		fmt.Fprint(stdout, helpDocument(colorEnabled(stdout)))
 		return exitOK
 	}
 	if *version {
@@ -75,6 +75,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runSearch(ctx, positional[1:], stdout, stderr)
 	case "read":
 		return runRead(ctx, positional[1:], stdout, stderr)
+	case "skill":
+		return runSkill(positional[1:], stdout, stderr)
 	default:
 		return runUnknownCommand(positional, stdout, stderr)
 	}
@@ -88,7 +90,7 @@ func runUnknownCommand(args []string, stdout, stderr io.Writer) int {
 		return fail(stderr, codeInvalidFlag, err.Error())
 	}
 	if *help {
-		fmt.Fprint(stdout, helpDocument())
+		fmt.Fprint(stdout, helpDocument(colorEnabled(stdout)))
 		return exitOK
 	}
 	name := args[0]
@@ -99,11 +101,36 @@ func runUnknownCommand(args []string, stdout, stderr io.Writer) int {
 }
 
 // readCappedStdin reads at most cap bytes plus one so either command can
-// detect overflow without buffering the entire input.
-func readCappedStdin(r io.Reader, cap int) (body []byte, tooLarge bool, err error) {
-	body, err = io.ReadAll(io.LimitReader(r, int64(cap)+1))
-	if err != nil {
-		return nil, false, err
+// detect overflow without buffering the entire input. The read runs in one
+// goroutine with a single buffered result handoff: cancellation stops the wait
+// without closing or polling the reader, and the result send never blocks
+// even after the caller returns. A read that completed wins over cancellation
+// so already collected input follows the normal validation and request path.
+func readCappedStdin(ctx context.Context, r io.Reader, cap int) (body []byte, tooLarge bool, err error) {
+	type result struct {
+		body     []byte
+		tooLarge bool
+		err      error
 	}
-	return body, len(body) > cap, nil
+	done := make(chan result, 1)
+	go func() {
+		body, err := io.ReadAll(io.LimitReader(r, int64(cap)+1))
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		done <- result{body: body, tooLarge: len(body) > cap}
+	}()
+
+	select {
+	case out := <-done:
+		return out.body, out.tooLarge, out.err
+	case <-ctx.Done():
+		select {
+		case out := <-done:
+			return out.body, out.tooLarge, out.err
+		default:
+			return nil, false, ctx.Err()
+		}
+	}
 }
