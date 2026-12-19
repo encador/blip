@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"runtime/debug"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -62,7 +63,9 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return exitOK
 	}
 	if *version {
-		fmt.Fprintf(stdout, "blip %s\ncommit %s\ndate %s\n", build.Version, build.Commit, build.Date)
+		info, _ := debug.ReadBuildInfo()
+		resolvedVersion, resolvedCommit, resolvedDate := build.Resolve(info)
+		fmt.Fprintf(stdout, "blip %s\ncommit %s\ndate %s\n", resolvedVersion, resolvedCommit, resolvedDate)
 		return exitOK
 	}
 
