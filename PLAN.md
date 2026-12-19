@@ -38,6 +38,7 @@ recorded at `095a0bc`.
 | M27 | Search quote validation and bare help | Reject literal ASCII double quotes before proxy resolution, explain both search restrictions, and show complete help on bare `blip` ([job 0491](work/0491-reject-search-double-quotes.architect/job.md)) | done |
 | M28 | Agent skill and help | Compact terminal-aware help indexes, useful command references, binary-owned guide, and explicit wrapper installation/removal with path reporting ([job 0500](work/0500-skill-and-help.architect/job.md)) | done |
 | M29 | Read and skill output follow-ups | Interrupt pipe-fed commands, keep read/search streams clean, redact Referer fragments, distinguish read failures, preserve decoded text and report `full_chars`, and print skill management outcomes as plain text ([job 0511](work/0511-read-stress-followups.architect/job.md)) | done |
+| M30 | Embedded build version | Report Go's embedded version, commit and timestamp in `--version`, with explicit overrides and honest missing values | done |
 
 ## Open Issues
 
@@ -598,3 +599,13 @@ that return bodies, and makes explicit skill management output plain text.
 S7, the existing BOM issue, a second rerun-budget field, and any JSON
 compatibility mode for skill management are outside scope. Acceptance is
 `task check` and the scoped disposable offline candidate checks in the job.
+
+## M30 — Embedded build version
+
+Use Go's embedded build information for `blip --version`, preserving explicit
+linker overrides and the three-line output. Acceptance is `task check` and
+bounded offline checkout builds with normal metadata, no VCS metadata, and
+explicit overrides. All passed on integration at `c6db018`: the normal build
+matched `go version -m`, the no-VCS build printed `unknown` for all fields, and
+the override build honored all three explicit values. No release was installed
+or published.

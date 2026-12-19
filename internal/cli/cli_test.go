@@ -47,7 +47,7 @@ func runHelp(t *testing.T, args ...string) string {
 }
 
 func TestVersionPrintsBuildInfo(t *testing.T) {
-	if got, want := runHelp(t, "--version"), "blip dev\ncommit dev\ndate dev\n"; got != want {
+	if got, want := runHelp(t, "--version"), "blip unknown\ncommit unknown\ndate unknown\n"; got != want {
 		t.Fatalf("--version output %q, want %q", got, want)
 	}
 }
