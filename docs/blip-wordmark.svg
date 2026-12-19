@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="56" viewBox="0 0 144 56" role="img" aria-labelledby="title">
+  <title id="title">Blip</title>
+  <rect width="144" height="56" rx="12" fill="#17242d"/>
+  <circle cx="28" cy="28" r="11" fill="none" stroke="#81e6c0" stroke-width="2"/>
+  <circle cx="28" cy="28" r="4" fill="#81e6c0"/>
+  <text x="51" y="39" fill="#ffffff" font-family="sans-serif" font-size="32" font-weight="700">Blip</text>
+</svg>
