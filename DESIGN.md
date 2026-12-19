@@ -45,9 +45,15 @@ teardown, use the old binary separately before replacing it.
 
 The commands are `blip search`, `blip read`, and `blip skill`. `--help` is
 available at the top level and on each command and skill subcommand;
-`--version` is top-level only. Version prints three text lines:
-`blip <version>`, `commit <commit>`, `date <date>` (ldflags-injected, with
-development defaults).
+`--version` is top-level only. It exits 0 with empty stderr and prints three
+text lines: `blip <version>`, `commit <commit>`, and `date <date>`. The defaults
+come from Go's embedded build information: the main-module version verbatim
+(including pseudo-versions and `+dirty`), the full `vcs.revision`, and `vcs.time`
+(the commit timestamp, not a build or release date). An explicit nonempty
+linker override takes precedence for its own field. Missing values are
+`unknown`; `(devel)` also means no module version. The command does not infer
+Git data from the version or look anything up at runtime. See [PLAN.md](PLAN.md#m30--embedded-build-version)
+for delivery status.
 
 Bare `blip` and top-level `--help` print the same compact index: the three
 commands, global flags, and pointers to command help and `blip skill show`.
