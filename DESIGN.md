@@ -1,11 +1,7 @@
 # blip — design contract
 
-This is the M23 redesign contract. See [PLAN.md](PLAN.md) for its delivery
-status and [job 0430](work/0430-ddg-lite.architect/job.md) for acceptance.
 The previous app is recorded at `095a0bc`. Sections 8–10 are retired; section
-numbers are retained for references in code and history. M26's approved
-`read` contract is described here; see [PLAN.md](PLAN.md#m26--focused-read-output-and-cross-site-redirects)
-for delivery status.
+numbers are retained for references in code and history.
 
 blip is a stateless Go CLI for AI agents: search the web through
 DuckDuckGo Lite, or read a named resource as Markdown or verbatim text
@@ -52,8 +48,7 @@ come from Go's embedded build information: the main-module version verbatim
 (the commit timestamp, not a build or release date). An explicit nonempty
 linker override takes precedence for its own field. Missing values are
 `unknown`; `(devel)` also means no module version. The command does not infer
-Git data from the version or look anything up at runtime. See [PLAN.md](PLAN.md#m30--embedded-build-version)
-for delivery status.
+Git data from the version or look anything up at runtime.
 
 Bare `blip` and top-level `--help` print the same compact index: the three
 commands, global flags, and pointers to command help and `blip skill show`.
@@ -326,8 +321,8 @@ stderr error object, which carries no addresses and no new fields.
 **The view flags (`--outline`, `--section`, `--links`) are mutually
 exclusive.** Combining different active views is exit `2`; an explicitly
 false boolean view flag selects nothing. `--max-chars` composes with any
-view. An agent that wants two views makes two calls. `--for` was removed
-in M26 and is rejected as an unknown flag.
+view. An agent that wants two views makes two calls. `--for` is rejected
+as an unknown flag.
 
 When `read` emits a stdout payload, it is a JSON array with one object per
 URL, in input order, even for one URL:
@@ -431,7 +426,7 @@ not absolute depth); `--links` resolves against the userinfo-stripped
 `final_url`, not `<base href>`; a section ends at the next heading of
 any level (no subtree selection).
 
-**View payloads and cap composition** (M26): each successful URL object
+**View payloads and cap composition**: each successful URL object
 keeps the common metadata, `truncated` and applicable routing fields, plus
 only the data keys for the selected view. A selected array is `[]` when
 empty; unselected keys are absent. Each URL gets its own budget in runes,
@@ -590,10 +585,10 @@ floor and `go.sum` records module integrity.
 
 `x/net/html` has no DOM node size limit. The read pipeline pre-scans with
 `html.NewTokenizer` to enforce the start-tag guard in §7 before building a
-DOM. See [PLAN.md](PLAN.md#open-issues) for the tracked IDNA advisory.
+DOM.
 
 ## 13. Deferred
 
 Browser navigation, PDF text extraction, caching, completion and other
-interfaces are outside M23. Search does not fetch articles; use `read`
-explicitly on chosen links.
+interfaces are outside the current CLI's scope. Search does not fetch
+articles; use `read` explicitly on chosen links.
