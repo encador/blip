@@ -1,8 +1,12 @@
 # blip — project instructions for agents
 
+Use [GitHub Issues](https://github.com/encador/blip/issues) as the project
+backlog. Start approved jobs from `main` on an issue-linked feature branch
+and deliver them through a pull request for human review and merge.
+
 Go project. From the repository root, run `task check` as the acceptance gate
 when validating changes to implementation, tests, dependencies, the Go
-toolchain, or build tooling, and at every runner task close and milestone
+toolchain, or build tooling, and at every runner task close and architect job
 close. In newly drafted jobs, cite `task check` rather than copying its
 underlying Go commands.
 
