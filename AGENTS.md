@@ -6,9 +6,10 @@ and deliver them through a pull request for human review and merge.
 
 Go project. From the repository root, run `task check` as the acceptance gate
 when validating changes to implementation, tests, dependencies, the Go
-toolchain, or build tooling, and at every runner task close and architect job
-close. In newly drafted jobs, cite `task check` rather than copying its
-underlying Go commands.
+toolchain, or build tooling, and at every runner task close. Require a passing
+`task check` on the final delivery candidate before publishing a job's PR.
+In newly drafted jobs, cite `task check` rather than copying its underlying
+Go commands.
 
 Do not run the gate just to answer questions, plan work, draft or revise an
 unstarted job, or make a standalone docs-only edit. Use targeted checks as
